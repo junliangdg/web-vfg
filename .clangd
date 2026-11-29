@@ -1,0 +1,5 @@
+If:
+  PathMatch: 'src/.*\.(cpp|h)'
+CompileFlags:
+  CompilationDatabase: build/clangd
+  Add: [-std=c++20]

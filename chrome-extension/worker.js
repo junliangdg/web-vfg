@@ -5,6 +5,10 @@ let nativePort;
 let requestId = 0;
 let lifecycle = Promise.resolve();
 let following;
+const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], showStats: null }).then(preferences => {
+  if (preferences.enabled) following = newTracker(preferences.enabledOrigins);
+  return preferences;
+});
 const pending = new Map();
 const streams = new Map();
 
@@ -24,7 +28,7 @@ function connect() {
     nativePort = undefined;
     for (const request of pending.values()) {
       clearTimeout(request.timer);
-      request.reject(Error(`无法连接本机后台，请运行 install-native-host.ps1。${detail ? ' ' + detail : ''}`));
+      request.reject(Error(`无法连接本机后台，请双击安装包里的 Install-Web-VFG.cmd 完成安装。${detail ? ' ' + detail : ''}`));
     }
     pending.clear();
   });
@@ -50,7 +54,7 @@ function nativeRequest(message) {
   });
 }
 
-async function inspectTab(tabId, { vsr, hdr, playingOnly } = {}, tree) {
+async function inspectTab(tabId, { playingOnly } = {}, tree) {
   tree ??= await chrome.webNavigation.getAllFrames({ tabId });
   const top = tree?.find(frame => frame.frameId === 0);
   if (!top || !/^https?:/.test(top.url)) throw Error('页面不可用。');
@@ -60,7 +64,7 @@ async function inspectTab(tabId, { vsr, hdr, playingOnly } = {}, tree) {
     const target = { documentId };
     const injected = await chrome.scripting.executeScript({ files: ['frame-player.js'], target: { tabId, documentIds: [documentId] } }).catch(() => null);
     if (!injected?.length) return null;
-    const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', vsr, hdr, playingOnly }, target).catch(() => null);
+    const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', playingOnly }, target).catch(() => null);
     return info && { ...info, documentId };
   }));
   return frames.filter(Boolean).sort((first, second) => Number(second.canStop) - Number(first.canStop) ||
@@ -68,16 +72,14 @@ async function inspectTab(tabId, { vsr, hdr, playingOnly } = {}, tree) {
 }
 
 async function start(message) {
-  const { tabId, documentId, replaceSessionId, vsr, hdr, losslessHevc, stats } = message;
+  const { tabId, documentId, replaceSessionId, playingOnly, stats } = message;
   if (!Number.isInteger(tabId) || typeof documentId !== 'string') throw Error('播放器页面已改变。');
   const target = { documentId };
-  const options = { vsr: vsr === true, hdr: hdr === true };
   const video = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', checkReadability: true,
-    playingOnly: message.playingOnly, ...options }, target);
+    playingOnly }, target);
   if (!video?.canStart) throw Error(video?.status || '播放器已改变，请重新播放后再试。');
   const response = await nativeRequest({
-    action: 'start', owner: `${tabId}:${documentId}`, origin: video.origin, replaceSessionId, ...options,
-    dynamic: true,
+    action: 'start', owner: `${tabId}:${documentId}`, origin: video.origin, replaceSessionId,
   });
   if (response.busy) return { busy: true };
   const registration = { tabId, documentId, origin: video.origin, ticket: response.ticket, port: response.port,
@@ -85,8 +87,7 @@ async function start(message) {
   streams.set(response.sessionId, registration);
   try {
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
-      sessionId: response.sessionId, dynamic: true, playingOnly: message.playingOnly,
-      losslessHevc: losslessHevc === true && !vsr && !hdr, stats: stats === true }, target);
+      sessionId: response.sessionId, playingOnly, stats: stats === true }, target);
     if (!result || result.error) throw Error(result?.error || '播放器已改变，请重试。');
     return { status: result.status };
   } catch (error) {
@@ -103,23 +104,29 @@ function enqueue(callback) {
   return operation;
 }
 
+function newTracker(origins) {
+  return { tabs: new Map(), sites: new Set(origins), status: '正在等待可读取的视频。' };
+}
+
 async function followedSite(tracker, tab) {
   if (!tracker || !tab?.url || !/^https?:/.test(tab.url)) return;
   const { origin, protocol, hostname } = new URL(tab.url);
-  const options = tracker.sites.get(origin);
-  if (options && (tracker.tabs.get(tab.id) === origin ||
-      await chrome.permissions.contains({ origins: [`${protocol}//${hostname}/*`] }))) return options;
+  return tracker.sites.has(origin) && (tracker.tabs.get(tab.id) === origin ||
+    await chrome.permissions.contains({ origins: [`${protocol}//${hostname}/*`] }));
 }
 
 async function followVideo(tracker, preferredTab) {
   if (following !== tracker) return;
+  clearTimeout(tracker.timer);
+  let watch = false;
   try {
     const tab = preferredTab ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
-    const options = await followedSite(tracker, tab);
-    if (!options) return;
+    if (!await followedSite(tracker, tab)) return;
+    watch = true;
     const tree = await chrome.webNavigation.getAllFrames({ tabId: tab.id });
     const top = tree?.find(frame => frame.frameId === 0);
     if (!top || new URL(top.url).origin !== new URL(tab.url).origin) return;
+    const preferences = await preferencesReady;
     const active = await nativeRequest({ action: 'status' });
     if (active.state === 'stopping') return;
     const current = tree.find(frame => active.owner === `${tab.id}:${frame.documentId}`);
@@ -128,60 +135,82 @@ async function followVideo(tracker, preferredTab) {
       const usable = await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-following' }, { documentId: current.documentId }).catch(() => false);
       if (usable) return;
     }
-    const candidate = await inspectTab(tab.id, { ...options, playingOnly: true }, tree);
+    const candidate = await inspectTab(tab.id, { playingOnly: true }, tree);
     tracker.status = candidate.status || '正在等待可读取的视频。';
     if (!candidate.canStart) return;
     if (!preferredTab && !(await chrome.tabs.query({ active: true, lastFocusedWindow: true })).some(front => front.id === tab.id)) return;
-    await start({ tabId: tab.id, documentId: candidate.documentId, replaceSessionId: active.sessionId, playingOnly: true, ...options });
+    await start({ tabId: tab.id, documentId: candidate.documentId, replaceSessionId: active.sessionId, playingOnly: true, stats: preferences.showStats });
   } catch (error) {
     tracker.status = error.message;
   } finally {
-    if (following === tracker) setTimeout(() => void enqueue(() => followVideo(tracker)), 1600);
+    if (watch && following === tracker) tracker.timer = setTimeout(() => void enqueue(() => followVideo(tracker)), 1600);
   }
 }
 
+function wakeFollow() {
+  void enqueue(async () => {
+    await preferencesReady;
+    if (following) await followVideo(following);
+  }).catch(() => {});
+}
+
 async function handle(message) {
+  const preferences = await preferencesReady;
+  if (message.type === 'preferences') return { enabled: preferences.enabled, showStats: preferences.showStats };
   if (message.type === 'inspect') return inspectTab(message.tabId, message);
   if (message.type === 'status') {
-    const active = await nativeRequest({ action: 'status' });
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
-    const followOptions = await followedSite(following, tab);
-    return { ...active, following: !!followOptions, followOptions, followStatus: following?.status };
+    const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: error.message }));
+    return { ...active, enabled: preferences.enabled, following: !!(await followedSite(following, tab)), followStatus: following?.status };
   }
   if (message.type === 'follow') {
     const tab = await chrome.tabs.get(message.tabId);
     if (!/^https?:/.test(tab.url || '')) throw Error('此页面无法检测网页视频。');
     const origin = new URL(tab.url).origin;
-    following = { tabs: new Map(following?.tabs), sites: new Map(following?.sites), status: '正在等待可读取的视频。' };
+    const enabledOrigins = [...new Set([...preferences.enabledOrigins, origin])];
+    await chrome.storage.local.set({ enabled: true, enabledOrigins });
+    preferences.enabled = true;
+    preferences.enabledOrigins = enabledOrigins;
+    following ??= newTracker(enabledOrigins);
+    following.sites.add(origin);
     following.tabs.set(tab.id, origin);
-    following.sites.set(origin, { vsr: message.vsr === true, hdr: message.hdr === true,
-      stats: message.stats === true,
-      losslessHevc: message.losslessHevc === true && !message.vsr && !message.hdr });
     await followVideo(following, tab);
     return {};
   }
   if (message.type === 'stats') {
-    const tab = await chrome.tabs.get(message.tabId);
-    const options = await followedSite(following, tab);
+    if (message.migrate && preferences.showStats !== null) return { showStats: preferences.showStats };
     const enabled = message.enabled === true;
-    if (options) options.stats = enabled;
-    if (!nativePort) return {};
-    const active = await nativeRequest({ action: 'status' });
-    if (active.owner?.startsWith(`${tab.id}:`)) {
-      const documentId = active.owner.slice(String(tab.id).length + 1);
-      await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-stats', enabled }, { documentId }).catch(() => {});
+    await chrome.storage.local.set({ showStats: enabled });
+    preferences.showStats = enabled;
+    const active = nativePort && await nativeRequest({ action: 'status' }).catch(() => null);
+    if (active?.owner) {
+      const [tabId, documentId] = active.owner.split(':');
+      await chrome.tabs.sendMessage(Number(tabId), { type: 'webvfg-frame-stats', enabled }, { documentId }).catch(() => {});
     }
-    return {};
+    return { showStats: enabled };
   }
   if (message.type === 'stop') {
+    await chrome.storage.local.set({ enabled: false });
+    preferences.enabled = false;
+    clearTimeout(following?.timer);
     following = undefined;
-    const active = await nativeRequest({ action: 'status' });
-    return nativeRequest({ action: 'stop', sessionId: active.sessionId });
+    const active = await nativeRequest({ action: 'status' }).catch(() => null);
+    return active?.sessionId ? nativeRequest({ action: 'stop', sessionId: active.sessionId }) : {};
   }
   throw Error('不支持的操作。');
 }
 
 chrome.tabs.onRemoved.addListener(tabId => { following?.tabs.delete(tabId); });
+chrome.tabs.onActivated.addListener(wakeFollow);
+chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
+  if (tab.active && change.status === 'complete') wakeFollow();
+});
+chrome.windows.onFocusChanged.addListener(windowId => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) wakeFollow();
+});
+chrome.runtime.onStartup.addListener(wakeFollow);
+chrome.runtime.onInstalled.addListener(wakeFollow);
+wakeFollow();
 
 chrome.runtime.onConnect.addListener(channel => {
   const prefix = 'webvfg-frames:';

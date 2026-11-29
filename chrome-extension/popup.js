@@ -1,15 +1,12 @@
 const startButton = document.querySelector('#start');
 const restoreButton = document.querySelector('#restore');
 const statusText = document.querySelector('#status');
-const vsr = document.querySelector('#vsr');
-const hdr = document.querySelector('#hdr');
-const losslessHevc = document.querySelector('#losslessHevc');
 const stats = document.querySelector('#stats');
-const effects = [vsr, hdr, losslessHevc];
-const savedEffects = Object.fromEntries(effects.map(({ id }) => [id, localStorage.getItem(`webvfg.effect.${id}`) === 'true']));
+const enabledState = document.querySelector('#enabled-state');
 let tab;
 let selection;
 let active;
+let enabled = false;
 let busy = false;
 let refreshId = 0;
 let actionError;
@@ -24,15 +21,10 @@ function render() {
   const currentTab = active?.owner?.startsWith(`${tab.id}:`);
   const currentDocument = active?.owner === `${tab.id}:${selection?.documentId}`;
   const switching = active?.state !== 'idle' && active?.sessionId && !currentDocument;
+  enabledState.textContent = enabled ? '自动增强已开启 · 上限 2560×1440 / 45 FPS' : '自动增强已关闭';
   startButton.textContent = switching && selection?.canStart ? '切换并增强' : selection?.canStart ? '增强当前视频' : '自动检测并增强';
   startButton.disabled = busy || !active || !/^https?:/.test(tab.url || '') || currentDocument || active.following || active.state === 'stopping';
-  restoreButton.disabled = busy || !(selection?.canStop || currentTab || active?.following);
-  const locked = busy || currentDocument || !!active?.following;
-  for (const option of effects) {
-    option.checked = (active?.followOptions ?? savedEffects)[option.id] === true;
-    option.disabled = locked;
-  }
-  losslessHevc.disabled ||= vsr.checked || hdr.checked;
+  restoreButton.disabled = busy || !(enabled || selection?.canStop || currentTab);
   statusText.textContent = actionError || (active?.following && !currentDocument ? active.followStatus : switching ?
     currentTab ? '检测到播放器变更，可切换到当前视频。' :
       '另一个标签页正在增强。检测到当前视频后会自动接管。' :
@@ -42,15 +34,17 @@ function render() {
 async function refresh() {
   const id = ++refreshId;
   const [page, backend] = await Promise.allSettled([
-    request({ type: 'inspect', tabId: tab.id, vsr: vsr.checked, hdr: hdr.checked }),
+    request({ type: 'inspect', tabId: tab.id }),
     request({ type: 'status', tabId: tab.id }),
   ]);
   if (id !== refreshId || busy) return;
   selection = page.status === 'fulfilled' ? page.value : undefined;
   active = backend.status === 'fulfilled' ? backend.value : undefined;
+  if (active) enabled = active.enabled;
   render();
-  if (backend.status === 'rejected' || page.status === 'rejected') {
-    statusText.textContent = actionError || (backend.status === 'rejected' ? backend.reason.message : 'Chrome 不允许在此页面读取视频。');
+  if (backend.status === 'rejected' || active?.unavailable || page.status === 'rejected') {
+    statusText.textContent = actionError || active?.unavailable ||
+      (backend.status === 'rejected' ? backend.reason.message : 'Chrome 不允许在此页面读取视频。');
   }
 }
 
@@ -71,8 +65,7 @@ async function run(action) {
 
 startButton.addEventListener('click', () => run(async () => {
   const { protocol, hostname } = new URL(tab.url);
-  const operation = request({ type: 'follow', tabId: tab.id, ...savedEffects, stats: stats.checked,
-    losslessHevc: savedEffects.losslessHevc && !savedEffects.vsr && !savedEffects.hdr });
+  const operation = request({ type: 'follow', tabId: tab.id });
   void chrome.permissions.request({ origins: [`${protocol}//${hostname}/*`] }).catch(() => {});
   await operation;
 }));
@@ -85,31 +78,23 @@ restoreButton.addEventListener('click', () => run(async () => {
   ]);
 }));
 
-stats.checked = localStorage.getItem('webvfg.showStats') === 'true';
 stats.addEventListener('change', () => {
-  localStorage.setItem('webvfg.showStats', String(stats.checked));
-  if (tab) void request({ type: 'stats', tabId: tab.id, enabled: stats.checked }).catch(error => {
+  if (tab) void request({ type: 'stats', enabled: stats.checked }).catch(error => {
     statusText.textContent = error.message;
   });
 });
 
-for (const option of effects) {
-  option.checked = savedEffects[option.id];
-  option.addEventListener('change', () => {
-    savedEffects[option.id] = option.checked;
-    localStorage.setItem(`webvfg.effect.${option.id}`, String(option.checked));
-    if ((option === vsr || option === hdr) && option.checked) {
-      savedEffects.losslessHevc = losslessHevc.checked = false;
-      localStorage.setItem('webvfg.effect.losslessHevc', 'false');
-    }
-    actionError = undefined;
-    void refresh();
-  });
-}
-
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) throw Error('没有可用的 Chrome 标签页。');
+  const preferences = await request({ type: 'preferences' });
+  enabled = preferences.enabled;
+  const legacy = localStorage.getItem('webvfg.showStats');
+  if (preferences.showStats === null && legacy !== null) {
+    preferences.showStats = (await request({ type: 'stats', enabled: legacy === 'true', migrate: true })).showStats;
+  }
+  stats.checked = preferences.showStats === true;
+  render();
   await refresh();
   setInterval(refresh, 1600);
 })().catch(error => { statusText.textContent = error.message; });

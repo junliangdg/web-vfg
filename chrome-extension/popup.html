@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8">
-<title>Web VFG</title>
+<title>Web VFG · 网页视频插帧</title>
 <style>
   body { width: 310px; padding: 10px; font: 14px system-ui; }
   label, input { display: block; width: 100%; box-sizing: border-box; }
@@ -11,12 +11,11 @@
   button { margin-right: 5px; }
 </style>
 <div id="options">
-  <label><input type="checkbox" id="vsr" disabled>RTX VSR（最高 1.5×）</label>
-  <label><input type="checkbox" id="hdr" disabled>RTX Video HDR</label>
-  <label><input type="checkbox" id="losslessHevc" disabled>无损 HEVC 回显（仅 VFG，实验）</label>
+  <p>异步取帧 · RTX 插帧 · 无损 HEVC 回显</p>
+  <p id="enabled-state">正在读取设置…</p>
   <label><input type="checkbox" id="stats">在视频上显示性能统计</label>
 </div>
-<button id="start" disabled>增强当前视频</button><button id="restore" disabled>恢复原视频</button>
+<button id="start" disabled>增强当前视频</button><button id="restore" disabled>关闭并恢复原视频</button>
 <p id="status" role="status">正在查找 HTML 视频…</p>
 <script src="popup.js"></script>
 </html>

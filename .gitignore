@@ -1,3 +1,4 @@
 /build/
 /captures/
 /tools/__pycache__/
+/CMakeUserPresets.json

@@ -1,0 +1,100 @@
+name: Windows MVP
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Validate extension and scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem chrome-extension -Filter '*.js' | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE) { throw "Invalid JavaScript: $($_.Name)" }
+          }
+          node tools/check-mvp-policy.mjs
+          if ($LASTEXITCODE) { throw 'MVP source policy or saved settings regression.' }
+          python -m py_compile tools/install-vfg-runtime.py
+          if ($LASTEXITCODE) { throw 'Invalid VFG runtime preparation script.' }
+      - name: Build offline Windows package with VFG runtime
+        shell: pwsh
+        run: ./tools/package-windows.ps1
+      - name: Verify native-only offline package
+        shell: pwsh
+        run: |
+          $version = (Get-Content build/release-windows/chrome-extension/manifest.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Release tag must match the CMake project version v$version."
+          }
+          $path = (Resolve-Path "build/releases/web-vfg-$version-windows-x64.zip").Path
+          $archive = [IO.Compression.ZipFile]::OpenRead($path)
+          try {
+            $manifest = $archive.GetEntry('chrome-extension/manifest.json')
+            if (!$manifest) { throw 'Missing packaged Chrome extension manifest.' }
+            $reader = [IO.StreamReader]::new($manifest.Open())
+            try {
+              if (($reader.ReadToEnd() | ConvertFrom-Json).version -cne $version) {
+                throw "Packaged Chrome extension must have version $version."
+              }
+            } finally {
+              $reader.Dispose()
+            }
+            if (($archive.Entries.Name -like 'npp*.dll') -or
+                !$archive.GetEntry('build/sdk-cache/nvvfx/libs/nvngxruntime.dll')) {
+              throw 'The offline package must exclude NPP DLLs and include nvngxruntime.dll.'
+            }
+            if ($archive.Entries.FullName -match '^build/(python|backend-deps)/|[.]py[co]?$|(^|/)python[^/]*[.](exe|dll|zip)$') {
+              throw 'The offline package must not contain Python or Python dependencies.'
+            }
+            foreach ($name in 'webvfg-native-host.exe', 'vfg-frames.exe') {
+              if (!$archive.GetEntry("build/native-player/Release/$name")) {
+                throw "Missing packaged native executable: $name"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
+        with:
+          name: web-vfg-windows-x64
+          path: build/releases/web-vfg-*-windows-x64.zip*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-vfg-windows-x64
+          path: release
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes

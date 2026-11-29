@@ -21,33 +21,33 @@ public:
         if (library_) FreeLibrary(library_);
     }
 
-    void Initialize(ID3D11Device* device, ID3D11Texture2D* texture, UINT width, UINT height) {
+    void initialize(ID3D11Device* device, ID3D11Texture2D* texture, UINT width, UINT height) {
         library_ = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library_) throw std::runtime_error("NVIDIA NVENC driver library unavailable.");
         using CreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
         const auto create = reinterpret_cast<CreateInstance>(GetProcAddress(library_, "NvEncodeAPICreateInstance"));
         if (!create) throw std::runtime_error("NVIDIA NVENC driver API unavailable.");
         api_.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-        CheckStatus(create(&api_), "Load NVENC API");
+        checkStatus(create(&api_), "Load NVENC API");
 
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS session{};
         session.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         session.apiVersion = NVENCAPI_VERSION;
         session.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
         session.device = device;
-        CheckStatus(api_.nvEncOpenEncodeSessionEx(&session, &encoder_), "Open NVENC D3D11 session");
+        checkStatus(api_.nvEncOpenEncodeSessionEx(&session, &encoder_), "Open NVENC D3D11 session");
 
         NV_ENC_CAPS_PARAM caps{};
         caps.version = NV_ENC_CAPS_PARAM_VER;
         caps.capsToQuery = NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE;
         int supported{};
-        CheckStatus(api_.nvEncGetEncodeCaps(encoder_, NV_ENC_CODEC_HEVC_GUID, &caps, &supported), "Query NVENC HEVC lossless support");
+        checkStatus(api_.nvEncGetEncodeCaps(encoder_, NV_ENC_CODEC_HEVC_GUID, &caps, &supported), "Query NVENC HEVC lossless support");
         if (!supported) throw std::runtime_error("NVENC HEVC lossless encoding is unavailable.");
 
         NV_ENC_PRESET_CONFIG preset{};
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
-        CheckStatus(api_.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID, NV_ENC_PRESET_P4_GUID,
+        checkStatus(api_.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID, NV_ENC_PRESET_P4_GUID,
                     NV_ENC_TUNING_INFO_LOSSLESS, &preset), "Get NVENC lossless preset");
         auto& config = preset.presetCfg;
         config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
@@ -81,7 +81,7 @@ public:
         init.frameRateDen = 1;
         init.enablePTD = 1;
         init.encodeConfig = &config;
-        CheckStatus(api_.nvEncInitializeEncoder(encoder_, &init), "Initialize NVENC lossless HEVC");
+        checkStatus(api_.nvEncInitializeEncoder(encoder_, &init), "Initialize NVENC lossless HEVC");
 
         NV_ENC_REGISTER_RESOURCE reg{};
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
@@ -91,16 +91,16 @@ public:
         reg.height = height;
         reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-        CheckStatus(api_.nvEncRegisterResource(encoder_, &reg), "Register the NV12 GPU texture");
+        checkStatus(api_.nvEncRegisterResource(encoder_, &reg), "Register the NV12 GPU texture");
         resource_ = reg.registeredResource;
 
         NV_ENC_CREATE_BITSTREAM_BUFFER createBits{};
         createBits.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        CheckStatus(api_.nvEncCreateBitstreamBuffer(encoder_, &createBits), "Allocate NVENC bitstream");
+        checkStatus(api_.nvEncCreateBitstreamBuffer(encoder_, &createBits), "Allocate NVENC bitstream");
         bits_ = createBits.bitstreamBuffer;
     }
 
-    std::vector<std::byte> Sequence() {
+    std::vector<std::byte> sequence() {
         std::vector<std::byte> bytes(4096);
         uint32_t size{};
         NV_ENC_SEQUENCE_PARAM_PAYLOAD request{};
@@ -108,16 +108,16 @@ public:
         request.spsppsBuffer = bytes.data();
         request.inBufferSize = static_cast<uint32_t>(bytes.size());
         request.outSPSPPSPayloadSize = &size;
-        CheckStatus(api_.nvEncGetSequenceParams(encoder_, &request), "Read NVENC HEVC parameter sets");
+        checkStatus(api_.nvEncGetSequenceParams(encoder_, &request), "Read NVENC HEVC parameter sets");
         bytes.resize(size);
         return bytes;
     }
 
-    std::vector<std::byte> Encode(UINT width, UINT height, bool keyframe) {
+    std::vector<std::byte> encode(UINT width, UINT height, bool keyframe) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = resource_;
-        CheckStatus(api_.nvEncMapInputResource(encoder_, &map), "Map NVENC texture");
+        checkStatus(api_.nvEncMapInputResource(encoder_, &map), "Map NVENC texture");
         NV_ENC_LOCK_BITSTREAM result{};
         try {
             NV_ENC_PIC_PARAMS pic{};
@@ -129,10 +129,10 @@ public:
             pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
             pic.outputBitstream = bits_;
             if (keyframe) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
-            CheckStatus(api_.nvEncEncodePicture(encoder_, &pic), "Encode lossless HEVC frame");
+            checkStatus(api_.nvEncEncodePicture(encoder_, &pic), "Encode lossless HEVC frame");
             result.version = NV_ENC_LOCK_BITSTREAM_VER;
             result.outputBitstream = bits_;
-            CheckStatus(api_.nvEncLockBitstream(encoder_, &result), "Read NVENC bitstream");
+            checkStatus(api_.nvEncLockBitstream(encoder_, &result), "Read NVENC bitstream");
             const auto* start = static_cast<const std::byte*>(result.bitstreamBufferPtr);
             std::vector<std::byte> bytes(start, start + result.bitstreamSizeInBytes);
             api_.nvEncUnlockBitstream(encoder_, bits_);
@@ -146,7 +146,7 @@ public:
     }
 
 private:
-    void CheckStatus(NVENCSTATUS status, const char* operation) const {
+    void checkStatus(NVENCSTATUS status, const char* operation) const {
         if (status == NV_ENC_SUCCESS) return;
         const auto detail = encoder_ ? api_.nvEncGetLastErrorString(encoder_) : nullptr;
         throw std::runtime_error(std::format("{} failed ({}): {}", operation, int(status), detail ? detail : ""));

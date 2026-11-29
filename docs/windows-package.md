@@ -1,0 +1,17 @@
+# Web VFG Windows x64 安装指南
+
+1. 将 ZIP 完整解压到固定目录，双击 `Install-Web-VFG.cmd`。按提示打开包内 `build/sdk-cache/nvvfx/licenses` 中的 NVIDIA 许可协议和 AI 产品专用条款，接受时输入 `ACCEPT`。插帧运行库随包提供，安装可离线完成。本机后台为当前 Windows 用户注册。
+2. 在 Chrome 的 `chrome://extensions` 页面开启「开发者模式」，点击「加载已解压的扩展程序」，选择包内的 `chrome-extension` 文件夹。
+3. 刷新视频页，以 1× 播放。在扩展弹窗点击「增强当前视频」或「自动检测并增强」，并允许站点访问。点「关闭并恢复原视频」时，扩展会关闭已启用网站的自动增强。
+
+需要 Windows x64、Chrome 148 或更新版本，以及 Ada Lovelace 或 Blackwell 架构的 NVIDIA GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。请使用兼容 NVIDIA Maxine VFX 插帧（VFG）和 NVENC 无损 HEVC 的 NVIDIA 驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
+
+安装和播放无需 Python。支持浏览器能读取的非 DRM SDR 视频，源视频上限为 2560×1440、45 FPS，包含边界。符合条件时，扩展在原网页内插帧，保留原播放器音频和控件。Chrome 会按需启动本机后台。
+
+升级前先关闭增强和 Chrome。将新包解压到原安装位置，再双击安装入口并重载扩展。使用同一个 Chrome 配置和扩展位置可保留设置。
+
+卸载时先在 Chrome 扩展管理页移除扩展，再从安装目录注销本机后台。随后可删除解压目录。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\runtime\install-native-host.ps1 -Uninstall
+```

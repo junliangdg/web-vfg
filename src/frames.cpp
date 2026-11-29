@@ -1,43 +1,40 @@
 #include "nvidia.h"
-#include "shared_nv12.h"
+#include "lossless_hevc.h"
 
-#include <d3dcompiler.h>
-#include <d3d11_3.h>
+#include <d3d11_1.h>
 #include <windows.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <cstddef>
-#include <cstring>
 #include <format>
-#include <fstream>
 #include <filesystem>
 #include <iostream>
-#include <memory>
 #include <stdexcept>
 #include <string>
-#include <string_view>
-#include <vector>
+#include <unordered_map>
 
-#if WEBVFG_HAS_NVENC
-#include "lossless_hevc.h"
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+#include <fstream>
 #endif
+
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
-void Check(HRESULT result, const char* operation) {
+void check(HRESULT result, const char* operation) {
     if (FAILED(result)) throw std::runtime_error(std::format("{} failed (0x{:08X}).", operation, unsigned(result)));
 }
 
 constexpr DWORD i420Input = 8;
 constexpr DWORD profileFrame = 16;
+constexpr UINT maxLongEdge = 2560;
+constexpr UINT maxShortEdge = 1440;
 
-bool Transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
+bool transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
     auto* bytes = static_cast<std::byte*>(buffer);
     while (remaining) {
         DWORD done{};
@@ -52,7 +49,6 @@ bool Transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
 class SharedPixels {
 public:
     SharedPixels(const wchar_t* name, DWORD size) {
-        if (!name) return;
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name);
         if (!mapping_) throw std::runtime_error("Unable to create the local frame mapping.");
         if (GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -74,408 +70,212 @@ private:
     HANDLE mapping_{};
 };
 
-ComPtr<ID3D11Texture2D> Texture(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format, UINT bind) {
+ComPtr<ID3D11Texture2D> texture(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format, UINT bind) {
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
     desc.Height = height;
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
     desc.Format = format;
     desc.BindFlags = bind;
-    desc.Usage = bind ? D3D11_USAGE_DEFAULT : D3D11_USAGE_STAGING;
-    desc.CPUAccessFlags = bind ? 0 : D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> texture;
-    Check(device->CreateTexture2D(&desc, nullptr, &texture), "Create live frame texture");
+    check(device->CreateTexture2D(&desc, nullptr, &texture), "Create live frame texture");
     return texture;
 }
 
-class PackOutput {
+class Nv12Converter {
 public:
-    PackOutput(ID3D11Device* device, bool hdr, bool hevc) {
-        constexpr char shader[] = R"(
-Texture2D<float4> rgb : register(t0);
-static const float3 sdrWeights = float3(0.2126, 0.7152, 0.0722);
-float4 Fullscreen(uint index : SV_VertexID) : SV_Position {
-    float2 uv = float2((index << 1) & 2, index & 2);
-    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-float2 SdrUv(int2 chroma) {
-    float3 mean = (rgb.Load(int3(chroma, 0)).rgb + rgb.Load(int3(chroma + int2(1, 0), 0)).rgb +
-                   rgb.Load(int3(chroma + int2(0, 1), 0)).rgb + rgb.Load(int3(chroma + 1, 0)).rgb) * 0.25;
-    float luma = dot(mean, sdrWeights);
-    return float2((mean.b - luma) / 1.8556, (mean.r - luma) / 1.5748) + (128.0 / 255.0);
-}
-float PackSdr(float4 pos : SV_Position) : SV_Target {
-    uint width, height;
-    rgb.GetDimensions(width, height);
-    int2 pixel = int2(pos.xy);
-    if (pixel.y < int(height)) return dot(rgb.Load(int3(pixel, 0)).rgb, sdrWeights);
-    float2 uv = SdrUv(int2(pixel.x & ~1, (pixel.y - height) * 2));
-    return pixel.x & 1 ? uv.y : uv.x;
-}
-float4 PackHdr(float4 pos : SV_Position) : SV_Target {
-    // NGX scRGB is linear BT.709 with 1.0 at 80 nits. Encode a BT.2020 PQ transport texture.
-    const float3x3 toBt2020 = float3x3(0.627404, 0.329283, 0.043313,
-                                      0.069097, 0.919540, 0.011362,
-                                      0.016391, 0.088013, 0.895595);
-    float3 relative = saturate(mul(toBt2020, rgb.Load(int3(int2(pos.xy), 0)).rgb) * (80.0 / 10000.0));
-    float3 power = pow(relative, 2610.0 / 16384.0);
-    return float4(pow((3424.0 / 4096.0 + 2413.0 / 128.0 * power) /
-                      (1 + 2392.0 / 128.0 * power), 2523.0 / 32.0), 1);
-}
-float SdrY(float4 pos : SV_Position) : SV_Target {
-    return dot(rgb.Load(int3(int2(pos.xy), 0)).rgb, sdrWeights);
-}
-float2 SdrChroma(float4 pos : SV_Position) : SV_Target {
-    return SdrUv(int2(pos.xy) * 2);
-}
-)";
-        const auto compile = [&](const char* entry, const char* profile) {
-            ComPtr<ID3DBlob> code, errors;
-            const auto result = D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, entry, profile,
-                                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
-            if (FAILED(result) && errors) throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
-            Check(result, "Compile frame packing shader");
-            return code;
-        };
-        const auto vert = compile("Fullscreen", "vs_5_0");
-        const auto frag = compile(hdr ? "PackHdr" : "PackSdr", "ps_5_0");
-        Check(device->CreateVertexShader(vert->GetBufferPointer(), vert->GetBufferSize(), nullptr, &vertex_), "Create frame packing vertex shader");
-        Check(device->CreatePixelShader(frag->GetBufferPointer(), frag->GetBufferSize(), nullptr, &pixel_), "Create frame packing pixel shader");
-        if (hevc) {
-            const auto luma = compile("SdrY", "ps_5_0");
-            const auto chroma = compile("SdrChroma", "ps_5_0");
-            Check(device->CreatePixelShader(luma->GetBufferPointer(), luma->GetBufferSize(), nullptr, &luma_), "Create NV12 luma shader");
-            Check(device->CreatePixelShader(chroma->GetBufferPointer(), chroma->GetBufferSize(), nullptr, &chroma_), "Create NV12 chroma shader");
+    Nv12Converter(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* output, UINT width, UINT height) {
+        check(device->QueryInterface(IID_PPV_ARGS(&device_)), "Get D3D11 video device");
+        check(context->QueryInterface(IID_PPV_ARGS(&context_)), "Get D3D11 video context");
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+        content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        content.InputWidth = content.OutputWidth = width;
+        content.InputHeight = content.OutputHeight = height;
+        content.InputFrameRate = content.OutputFrameRate = {60, 1};
+        content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        check(device_->CreateVideoProcessorEnumerator(&content, &enumerator_), "Enumerate D3D11 video conversion");
+        ComPtr<ID3D11VideoProcessorEnumerator1> formats;
+        check(enumerator_.As(&formats), "Get D3D11 video color conversion support");
+        BOOL supported{};
+        constexpr auto rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        constexpr auto yuv = DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+        check(formats->CheckVideoProcessorFormatConversion(DXGI_FORMAT_R8G8B8A8_UNORM, rgb, DXGI_FORMAT_NV12, yuv, &supported),
+              "Check full-range BT.709 NV12 conversion");
+        if (!supported) throw std::runtime_error("The GPU does not support full-range BT.709 NV12 conversion.");
+
+        check(device_->CreateVideoProcessor(enumerator_.Get(), 0, &processor_), "Create D3D11 NV12 converter");
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+        outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        check(device_->CreateVideoProcessorOutputView(output, enumerator_.Get(), &outputDesc, &output_), "Create NV12 output view");
+        context_->VideoProcessorSetStreamAutoProcessingMode(processor_.Get(), 0, FALSE);
+        context_->VideoProcessorSetStreamFrameFormat(processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        context_->VideoProcessorSetStreamColorSpace1(processor_.Get(), 0, rgb);
+        context_->VideoProcessorSetOutputColorSpace1(processor_.Get(), yuv);
+        const RECT area{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        context_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE, &area);
+        context_->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE, &area);
+        context_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE, &area);
+    }
+
+    void convert(ID3D11Texture2D* texture) {
+        auto& input = inputs_[texture];
+        if (!input) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+            desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            check(device_->CreateVideoProcessorInputView(texture, enumerator_.Get(), &desc, &input), "Create video input view");
         }
-    }
-
-    void Draw(ID3D11DeviceContext* context, ID3D11ShaderResourceView* input, ID3D11RenderTargetView* output, UINT width, UINT rows) const {
-        DrawPlane(context, input, output, width, rows, pixel_.Get());
-    }
-
-    void ToNv12(ID3D11DeviceContext* context, ID3D11ShaderResourceView* input, ID3D11RenderTargetView* y,
-                ID3D11RenderTargetView* uv, UINT width, UINT height) const {
-        DrawPlane(context, input, y, width, height, luma_.Get());
-        DrawPlane(context, input, uv, width / 2, height / 2, chroma_.Get());
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = input.Get();
+        // Write both planes in a single video blit. Separate render passes can leave UV unwritten.
+        check(context_->VideoProcessorBlt(processor_.Get(), output_.Get(), 0, 1, &stream), "Convert RGB to NV12 on GPU");
     }
 
 private:
-    void DrawPlane(ID3D11DeviceContext* context, ID3D11ShaderResourceView* input, ID3D11RenderTargetView* output,
-                   UINT width, UINT rows, ID3D11PixelShader* pixel) const {
-        context->ClearState();
-        const D3D11_VIEWPORT area{0, 0, float(width), float(rows), 0, 1};
-        context->RSSetViewports(1, &area);
-        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->VSSetShader(vertex_.Get(), nullptr, 0);
-        context->PSSetShader(pixel, nullptr, 0);
-        context->PSSetShaderResources(0, 1, &input);
-        context->OMSetRenderTargets(1, &output, nullptr);
-        context->Draw(3, 0);
-        context->OMSetRenderTargets(0, nullptr, nullptr);
-        input = nullptr;
-        context->PSSetShaderResources(0, 1, &input);
-    }
-
-    ComPtr<ID3D11VertexShader> vertex_;
-    ComPtr<ID3D11PixelShader> pixel_, luma_, chroma_;
+    ComPtr<ID3D11VideoDevice> device_;
+    ComPtr<ID3D11VideoContext1> context_;
+    ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;
+    ComPtr<ID3D11VideoProcessor> processor_;
+    ComPtr<ID3D11VideoProcessorOutputView> output_;
+    std::unordered_map<ID3D11Texture2D*, ComPtr<ID3D11VideoProcessorInputView>> inputs_;
 };
 
-constexpr DWORD timedPrefixSize = 20;
-constexpr DWORD uploadPrefixSize = 32;
-
 using Clock = std::chrono::steady_clock;
-float Milliseconds(Clock::time_point since) {
+float milliseconds(Clock::time_point since) {
     return std::chrono::duration<float, std::milli>(Clock::now() - since).count();
 }
 
-void Run(HANDLE in, HANDLE out, NvidiaOptions options, const wchar_t* mappingName, DWORD prefixSize, bool hevc, bool stages,
-         bool profileOnRequest) {
-#if !WEBVFG_HAS_NVENC
-    if (hevc) throw std::runtime_error("Rebuild vfg-frames with NVENC_ROOT for lossless HEVC.");
-#endif
+void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* mappingName) {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                             nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "Create D3D11 live frame device");
-    const auto input = Texture(device.Get(), options.inputWidth, options.inputHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
+    const auto input = texture(device.Get(), options.inputWidth, options.inputHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
                                D3D11_BIND_SHADER_RESOURCE);
-    const auto yuv = Texture(device.Get(), options.inputWidth, options.inputHeight, DXGI_FORMAT_NV12, D3D11_BIND_SHADER_RESOURCE);
+    const auto yuv = texture(device.Get(), options.inputWidth, options.inputHeight, DXGI_FORMAT_NV12, D3D11_BIND_SHADER_RESOURCE);
     ComPtr<ID3D11ShaderResourceView> view;
-    Check(device->CreateShaderResourceView(input.Get(), nullptr, &view), "Create live input view");
+    check(device->CreateShaderResourceView(input.Get(), nullptr, &view), "Create live input view");
     std::array<ComPtr<ID3D11Texture2D>, 3> planarTextures;
     std::array<ComPtr<ID3D11ShaderResourceView>, 3> planarViews;
-    std::unique_ptr<NvidiaPipeline> pipeline;
-    if (options.packedHdr) {
-        try {
-            pipeline = std::make_unique<NvidiaPipeline>(device.Get(), context.Get(), options);
-            std::cerr << "Maxine TrueHDR -> VSR -> VFG (HDR10 CUDA)\n";
-        } catch (const std::exception& error) {
-            std::cerr << "Packed HDR pipeline unavailable, trying NGX: " << error.what() << '\n';
-            options.packedHdr = false;
-        }
-    }
-    if (!pipeline) pipeline = std::make_unique<NvidiaPipeline>(device.Get(), context.Get(), options);
-    const auto format = options.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-    const UINT bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE |
-        ((options.vsr || options.hdr) ? D3D11_BIND_UNORDERED_ACCESS : 0);
-    const auto rows = options.hdr ? options.outputHeight : options.outputHeight * 3 / 2;
-    const auto wireFormat = options.hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8_UNORM;
-    const auto stride = options.outputWidth * (options.hdr ? 4u : 1u);
-    const auto frameSize = stride * rows;
-    ComPtr<ID3D11Texture2D> output, packed;
-    std::array<ComPtr<ID3D11Texture2D>, 2> staging;
-    ComPtr<ID3D11RenderTargetView> packedView;
-    ComPtr<ID3D11ShaderResourceView> outputView;
-    std::unique_ptr<PackOutput> pack;
-    if (!options.packedHdr) {
-        if (!hevc) {
-            output = Texture(device.Get(), options.outputWidth, options.outputHeight, format, bind);
-            packed = Texture(device.Get(), options.outputWidth, rows, wireFormat, D3D11_BIND_RENDER_TARGET);
-            Check(device->CreateRenderTargetView(packed.Get(), nullptr, &packedView), "Create packed output view");
-            Check(device->CreateShaderResourceView(output.Get(), nullptr, &outputView), "Create frame output view");
-            for (auto& slot : staging) slot = Texture(device.Get(), options.outputWidth, rows, wireFormat, 0);
-        }
-        pack = std::make_unique<PackOutput>(device.Get(), options.hdr, hevc);
-    }
-#if WEBVFG_HAS_NVENC
-    ComPtr<ID3D11Texture2D> encodeTexture;
-    ComPtr<ID3D11RenderTargetView1> encodeY, encodeUv;
+    NvidiaPipeline pipeline(device.Get(), context.Get(), options);
+    const auto encodeTexture = texture(device.Get(), options.inputWidth, options.inputHeight, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
+    Nv12Converter converter(device.Get(), context.Get(), encodeTexture.Get(), options.inputWidth, options.inputHeight);
     LosslessHevc encoder;
+    encoder.initialize(device.Get(), encodeTexture.Get(), options.inputWidth, options.inputHeight);
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
     std::ofstream reference;
+    ComPtr<ID3D11Texture2D> referenceTexture;
     unsigned referenceFrames = 0;
-    if (hevc) {
-        const auto plane = [&](ID3D11Device3* device3, DXGI_FORMAT format, UINT index, ID3D11RenderTargetView1** view) {
-            D3D11_RENDER_TARGET_VIEW_DESC1 desc{};
-            desc.Format = format;
-            desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-            desc.Texture2D.PlaneSlice = index;
-            Check(device3->CreateRenderTargetView1(encodeTexture.Get(), &desc, view), "Create HEVC NV12 plane view");
-        };
-        encodeTexture = Texture(device.Get(), options.outputWidth, options.outputHeight, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
-        ComPtr<ID3D11Device3> device3;
-        Check(device.As(&device3), "Get D3D11 plane view API");
-        plane(device3.Get(), DXGI_FORMAT_R8_UNORM, 0, encodeY.GetAddressOf());
-        plane(device3.Get(), DXGI_FORMAT_R8G8_UNORM, 1, encodeUv.GetAddressOf());
-        encoder.Initialize(device.Get(), encodeTexture.Get(), options.outputWidth, options.outputHeight);
-        std::array<wchar_t, 32768> dump{};
-        const auto length = GetEnvironmentVariableW(L"WEBVFG_HEVC_REFERENCE", dump.data(), static_cast<DWORD>(dump.size()));
-        if (length && length < dump.size()) {
-            reference.open(std::filesystem::path(dump.data()), std::ios::binary | std::ios::trunc);
-            if (!reference) throw std::runtime_error("Unable to open the HEVC test reference file.");
-            packed = Texture(device.Get(), options.outputWidth, rows, wireFormat, D3D11_BIND_RENDER_TARGET);
-            Check(device->CreateRenderTargetView(packed.Get(), nullptr, &packedView), "Create packed HEVC reference view");
-            staging[0] = Texture(device.Get(), options.outputWidth, rows, wireFormat, 0);
-            referenceFrames = 32;
-        }
+    std::array<wchar_t, 32768> dump{};
+    const auto length = GetEnvironmentVariableW(L"WEBVFG_HEVC_REFERENCE", dump.data(), static_cast<DWORD>(dump.size()));
+    if (length && length < dump.size()) {
+        reference.open(std::filesystem::path(dump.data()), std::ios::binary | std::ios::trunc);
+        if (!reference) throw std::runtime_error("Unable to open the HEVC test reference file.");
+        D3D11_TEXTURE2D_DESC desc{};
+        encodeTexture->GetDesc(&desc);
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(device->CreateTexture2D(&desc, nullptr, &referenceTexture), "Create HEVC reference staging texture");
+        referenceFrames = 32;
     }
 #endif
-    const DWORD maxInputBytes = options.inputWidth * options.inputHeight * 4;
-    const DWORD slotSize = hevc ? 0 : 2 * frameSize + (options.hdr ? 2 : 1) * prefixSize;
-    SharedPixels shared(mappingName, maxInputBytes + 2 * slotSize);
-    std::vector<std::byte> frame(shared.data ? 0 : maxInputBytes);
-    std::vector<std::byte> result(shared.data ? 0 : frameSize * 2);
-    auto* inputPixels = shared.data ? shared.data : frame.data();
-    std::array<uint32_t, 2> outputSize{options.outputWidth, options.outputHeight};
-    if (!Transfer(out, outputSize.data(), sizeof(outputSize), true)) return;
-#if WEBVFG_HAS_NVENC
-    if (hevc) {
-        auto sequence = encoder.Sequence();
-        auto size = static_cast<uint32_t>(sequence.size());
-        if (!Transfer(out, &size, sizeof(size), true) || !Transfer(out, sequence.data(), size, true)) return;
-    }
-#endif
+    SharedPixels shared(mappingName, options.inputWidth * options.inputHeight * 4);
+    std::array<uint32_t, 2> outputSize{options.inputWidth, options.inputHeight};
+    if (!transfer(out, outputSize.data(), sizeof(outputSize), true)) return;
+    auto sequence = encoder.sequence();
+    auto sequenceSize = static_cast<uint32_t>(sequence.size());
+    if (!transfer(out, &sequenceSize, sizeof(sequenceSize), true) ||
+        !transfer(out, sequence.data(), sequenceSize, true)) return;
 
+    const auto* inputPixels = shared.data;
     uint32_t flags{};
-    while (Transfer(in, &flags, sizeof(flags), false)) {
+    while (transfer(in, &flags, sizeof(flags), false)) {
         const bool nv12 = (flags & 2) != 0;
         const bool i420 = (flags & i420Input) != 0;
-        const DWORD allowed = (shared.data ? 7u : 3u) | i420Input | (profileOnRequest ? profileFrame : 0u);
+        const DWORD allowed = 3u | i420Input | profileFrame;
         if ((flags & ~allowed) || (nv12 && i420)) throw std::runtime_error("Invalid live frame flags.");
-        auto* outputPixels = shared.data && !hevc ? shared.data + maxInputBytes + ((flags & 4) >> 2) * slotSize : result.data();
-        const auto payload = [&](uint32_t index) {
-            const auto prefix = shared.data ? (options.hdr ? index + 1 : 1) * prefixSize : 0;
-            return outputPixels + index * frameSize + prefix;
-        };
-        const auto inputBytes = nv12 || i420 ? options.inputWidth * options.inputHeight * 3 / 2 : maxInputBytes;
-        if (!shared.data && !Transfer(in, inputPixels, inputBytes, false)) return;
         const auto vfgAt = Clock::now();
-        const bool measure = options.measureVfg && (!profileOnRequest || (flags & profileFrame));
-        if (options.measureVfg) pipeline->MeasureVfg(measure);
-        if (flags & 1) pipeline->Reset();
+        const bool measure = (flags & profileFrame) != 0;
+        pipeline.measureVfg(measure);
+        if (flags & 1) pipeline.reset();
         FramePair pair;
         float uploadMs = -1.0f;
         if (nv12) {
             context->UpdateSubresource(yuv.Get(), 0, nullptr, inputPixels, options.inputWidth, 0);
-            if (measure) uploadMs = Milliseconds(vfgAt);
-            pair = pipeline->PushNv12(yuv.Get(), 0, 0, 0, VideoMatrix::bt709, false, true);
+            if (measure) uploadMs = milliseconds(vfgAt);
+            pair = pipeline.pushNv12(yuv.Get());
         } else if (i420) {
             const auto* plane = inputPixels;
             for (size_t index = 0; index < planarTextures.size(); ++index) {
                 const UINT planeStride = index ? options.inputWidth / 2 : options.inputWidth;
                 const UINT lines = index ? options.inputHeight / 2 : options.inputHeight;
                 if (!planarTextures[index]) {
-                    planarTextures[index] = Texture(device.Get(), planeStride, lines, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE);
-                    Check(device->CreateShaderResourceView(planarTextures[index].Get(), nullptr, &planarViews[index]),
+                    planarTextures[index] = texture(device.Get(), planeStride, lines, DXGI_FORMAT_R8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+                    check(device->CreateShaderResourceView(planarTextures[index].Get(), nullptr, &planarViews[index]),
                           "Create I420 input plane");
                 }
                 context->UpdateSubresource(planarTextures[index].Get(), 0, nullptr, plane, planeStride, 0);
                 plane += planeStride * lines;
             }
-            if (measure) uploadMs = Milliseconds(vfgAt);
-            pair = pipeline->PushI420(planarViews[0].Get(), planarViews[1].Get(), planarViews[2].Get());
+            if (measure) uploadMs = milliseconds(vfgAt);
+            pair = pipeline.pushI420(planarViews[0].Get(), planarViews[1].Get(), planarViews[2].Get());
         } else {
             context->UpdateSubresource(input.Get(), 0, nullptr, inputPixels, options.inputWidth * 4, 0);
-            if (measure) uploadMs = Milliseconds(vfgAt);
-            pair = pipeline->PushRgb(view.Get(), true);
+            if (measure) uploadMs = milliseconds(vfgAt);
+            pair = pipeline.pushRgb(view.Get());
         }
-        float vfgMs = Milliseconds(vfgAt);
+        float vfgMs = milliseconds(vfgAt);
         uint32_t count = pair == FramePair::midpointAndAnchor ? 2 : 1;
-#if WEBVFG_HAS_NVENC
-        if (hevc) {
-            const auto vfg = pipeline->LastVfgTimings();
-            std::array<float, 5> timings{vfgMs, uploadMs, vfg.inputInteropMs, vfg.inferenceMs, vfg.midpointInteropMs};
-            const DWORD timingBytes = options.measureVfg ? sizeof(timings) : sizeof(vfgMs);
-            if (!Transfer(out, &count, sizeof(count), true) || !Transfer(out, timings.data(), timingBytes, true)) return;
-            for (uint32_t index = 0; index < count; ++index) {
-                const auto encodeAt = Clock::now();
-                auto* sdr = pipeline->SdrFrame(count == 2 && index == 0);
-                pack->ToNv12(context.Get(), sdr, encodeY.Get(), encodeUv.Get(), options.outputWidth, options.outputHeight);
-                auto bytes = encoder.Encode(options.outputWidth, options.outputHeight, (flags & 1) && index == 0);
-                float encodeMs = Milliseconds(encodeAt);
-                if (referenceFrames) {
-                    pack->Draw(context.Get(), sdr, packedView.Get(), options.outputWidth, rows);
-                    context->CopyResource(staging[0].Get(), packed.Get());
-                    D3D11_MAPPED_SUBRESOURCE mapped{};
-                    Check(context->Map(staging[0].Get(), 0, D3D11_MAP_READ, 0, &mapped), "Read HEVC test reference");
-                    const auto* source = static_cast<const char*>(mapped.pData);
-                    for (UINT row = 0; row < rows; ++row) reference.write(source + row * mapped.RowPitch, stride);
-                    context->Unmap(staging[0].Get(), 0);
-                    if (!--referenceFrames) reference.close();
-                }
-                auto size = static_cast<uint32_t>(bytes.size());
-                if (!Transfer(out, &size, sizeof(size), true) || !Transfer(out, &encodeMs, sizeof(encodeMs), true) ||
-                    !Transfer(out, bytes.data(), size, true)) return;
-            }
-            continue;
-        }
-#endif
-        if (options.packedHdr) {
-            pipeline->ReadPackedHdr(payload(count - 1), count == 2 ? payload(0) : nullptr);
-            if (measure) vfgMs = Milliseconds(vfgAt);
-        } else {
-            for (uint32_t index = 0; index < count; ++index) {
-                if (count == 2 && index == 0) pipeline->FinishMidpoint(output.Get());
-                else pipeline->FinishAnchor(output.Get());
-                pack->Draw(context.Get(), outputView.Get(), packedView.Get(), options.outputWidth, rows);
-                context->CopyResource(staging[index].Get(), packed.Get());
-            }
-            for (uint32_t index = 0; index < count; ++index) {
+        const auto vfg = pipeline.lastVfgTimings();
+        std::array<float, 5> timings{vfgMs, uploadMs, vfg.inputInteropMs, vfg.inferenceMs, vfg.midpointInteropMs};
+        if (!transfer(out, &count, sizeof(count), true) || !transfer(out, timings.data(), sizeof(timings), true)) return;
+        for (uint32_t index = 0; index < count; ++index) {
+            const auto encodeAt = Clock::now();
+            converter.convert(pipeline.sdrFrame(count == 2 && index == 0));
+            auto bytes = encoder.encode(options.inputWidth, options.inputHeight, (flags & 1) && index == 0);
+            float encodeMs = milliseconds(encodeAt);
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+            if (referenceFrames) {
+                context->CopyResource(referenceTexture.Get(), encodeTexture.Get());
                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                Check(context->Map(staging[index].Get(), 0, D3D11_MAP_READ, 0, &mapped), "Read live GPU output");
-                auto* destination = payload(index);
-                auto* source = static_cast<const std::byte*>(mapped.pData);
-                if (mapped.RowPitch == stride) {
-                    std::memcpy(destination, source, frameSize);
-                } else {
-                    for (UINT row = 0; row < rows; ++row) {
-                        std::memcpy(destination + row * stride, source + row * mapped.RowPitch, stride);
-                    }
+                check(context->Map(referenceTexture.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Read HEVC reference pixels");
+                const auto* pixels = static_cast<const char*>(mapped.pData);
+                for (UINT row = 0; row < options.inputHeight * 3 / 2; ++row) {
+                    reference.write(pixels + size_t(row) * mapped.RowPitch, options.inputWidth);
                 }
-                context->Unmap(staging[index].Get(), 0);
+                context->Unmap(referenceTexture.Get(), 0);
+                if (!--referenceFrames) reference.close();
             }
+#endif
+            auto size = static_cast<uint32_t>(bytes.size());
+            if (!transfer(out, &size, sizeof(size), true) || !transfer(out, &encodeMs, sizeof(encodeMs), true) ||
+                !transfer(out, bytes.data(), size, true)) return;
         }
-        if (!Transfer(out, &count, sizeof(count), true)) return;
-        if (stages) {
-            const auto vfg = pipeline->LastVfgTimings();
-            std::array<float, 5> timings{vfgMs, uploadMs, vfg.inputInteropMs, vfg.inferenceMs, vfg.midpointInteropMs};
-            const DWORD timingBytes = options.measureVfg ? sizeof(timings) : sizeof(vfgMs);
-            if (!Transfer(out, timings.data(), timingBytes, true)) return;
-        }
-        if (!shared.data && !Transfer(out, outputPixels, count * frameSize, true)) return;
     }
-}
-
-constexpr unsigned maxDimension = 4096;
-constexpr unsigned maxPixels = maxDimension * 2304;
-constexpr unsigned qhdShortEdge = 1440;
-
-void SetOutputSize(NvidiaOptions& options) {
-    options.outputWidth = options.inputWidth;
-    options.outputHeight = options.inputHeight;
-    if (std::min(options.inputWidth, options.inputHeight) >= qhdShortEdge) options.vsr = false;
-    if (!options.vsr) return;
-    const auto longest = std::max(options.inputWidth, options.inputHeight);
-    const auto pixels = options.inputWidth * options.inputHeight;
-    const auto scale = std::min({1.5, double(maxDimension) / longest, std::sqrt(double(maxPixels) / pixels)});
-    options.outputWidth = std::max(options.inputWidth, static_cast<UINT>(options.inputWidth * scale) & ~1u);
-    options.outputHeight = std::max(options.inputHeight, static_cast<UINT>(options.inputHeight * scale) & ~1u);
-    options.vsr = options.outputWidth != options.inputWidth || options.outputHeight != options.inputHeight;
 }
 }
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 5 && std::wstring_view(argv[1]) == L"--shared-nv12") {
-            return RunSharedNv12Worker(argv[2], argv[3], argv[4]);
-        }
-        if (argc != 4 && (argc < 6 || argc > 10)) {
-            throw std::runtime_error("Usage: vfg-frames SDK_DIRECTORY VSR(0|1) HDR(0|1) [WIDTH HEIGHT [MAPPING [timed [upload-timing [stages|stages-v2|hevc|hevc-v2|hevc-v3]]]]]");
-        }
-        NvidiaOptions options;
-        options.inputWidth = 1280;
-        options.inputHeight = 720;
-        options.logDir = L"build/webgpu-ngx";
-        options.vfxDir = argv[1];
-        options.vsr = std::wstring_view(argv[2]) == L"1";
-        options.hdr = std::wstring_view(argv[3]) == L"1";
-        if (argc >= 6) {
-            const auto dimension = [](const wchar_t* argument) {
-                const std::wstring text(argument);
-                if (text.empty() || text.find_first_not_of(L"0123456789") != std::wstring::npos) {
-                    throw std::runtime_error("Invalid VFG frame dimension.");
-                }
-                const auto value = std::stoul(text);
-                if (!value || value > maxDimension || (value & 1)) throw std::runtime_error("Invalid VFG frame dimension.");
-                return static_cast<UINT>(value);
-            };
-            options.inputWidth = dimension(argv[4]);
-            options.inputHeight = dimension(argv[5]);
-            if (options.inputWidth * options.inputHeight > maxPixels) {
-                throw std::runtime_error("Unsupported VFG frame size.");
+        if (argc != 5) throw std::runtime_error("Usage: vfg-frames SDK_DIRECTORY WIDTH HEIGHT MAPPING");
+        const auto dimension = [](const wchar_t* argument) {
+            const std::wstring text(argument);
+            if (text.empty() || text.find_first_not_of(L"0123456789") != std::wstring::npos) {
+                throw std::runtime_error("Invalid VFG frame dimension.");
             }
+            const auto value = std::stoul(text);
+            if (!value || value > maxLongEdge || (value & 1)) throw std::runtime_error("Invalid VFG frame dimension.");
+            return static_cast<UINT>(value);
+        };
+        const NvidiaOptions options{argv[1], dimension(argv[2]), dimension(argv[3])};
+        if (std::min(options.inputWidth, options.inputHeight) > maxShortEdge) {
+            throw std::runtime_error("Unsupported VFG frame size.");
         }
-        if (options.vsr || options.hdr) options.rtxDir = options.vfxDir;
-        const bool highResolution = std::min(options.inputWidth, options.inputHeight) >= qhdShortEdge;
-        if ((options.vsr && options.hdr) || highResolution) options.vfgQuality = VfgQuality::low;
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
-        const auto diagnostics = GetStdHandle(STD_ERROR_HANDLE);
-        SetStdHandle(STD_OUTPUT_HANDLE, diagnostics);
+        SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
         auto* oldOutput = std::wcout.rdbuf(std::wcerr.rdbuf());
-        SetOutputSize(options);
-        wchar_t backend[4]{};
-        const auto backendLength = GetEnvironmentVariableW(L"WEBVFG_RTX_PIPELINE", backend, 4);
-        options.packedHdr = options.vsr && options.hdr &&
-            !(backendLength == 3 && std::wstring_view(backend, backendLength) == L"ngx");
-        const std::wstring_view transport = argc >= 8 ? argv[7] : L"";
-        if (!transport.empty() && transport != L"timed") {
-            throw std::runtime_error("Invalid frame worker transport.");
-        }
-        const std::wstring_view upload = argc >= 9 ? argv[8] : L"";
-        if (argc >= 9 && (transport.empty() || upload != L"upload-timing")) {
-            throw std::runtime_error("Invalid frame worker upload format.");
-        }
-        const DWORD prefixSize = !upload.empty() ? uploadPrefixSize : transport.empty() ? sizeof(float) : timedPrefixSize;
-        const std::wstring_view mode = argc >= 10 ? argv[9] : L"";
-        const bool profileOnRequest = mode == L"hevc-v3" || mode == L"stages-v2";
-        options.measureVfg = profileOnRequest || mode == L"hevc-v2";
-        const bool hevc = mode == L"hevc" || mode == L"hevc-v2" || mode == L"hevc-v3";
-        const bool stages = mode == L"stages" || mode == L"stages-v2";
-        if (!mode.empty() && (upload.empty() || (!stages && !hevc))) {
-            throw std::runtime_error("Invalid frame worker output mode.");
-        }
-        if (hevc && (options.vsr || options.hdr)) throw std::runtime_error("Lossless HEVC requires VFG only.");
-        Run(GetStdHandle(STD_INPUT_HANDLE), output, options, argc >= 7 ? argv[6] : nullptr, prefixSize,
-            hevc, stages, profileOnRequest);
+        run(GetStdHandle(STD_INPUT_HANDLE), output, options, argv[4]);
         std::wcout.rdbuf(oldOutput);
         return 0;
     } catch (const std::exception& error) {
