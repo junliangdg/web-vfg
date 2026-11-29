@@ -268,31 +268,21 @@ ComPtr<ID3DBlob> compile(const char* entry, const char* target) {
     return output;
 }
 
-ComPtr<ID3D11Texture2D> makeTexture(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format, UINT bind) {
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
-    desc.Format = format;
-    desc.BindFlags = bind;
-    if (!bind) {
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    }
-    ComPtr<ID3D11Texture2D> result;
-    checkHr(device->CreateTexture2D(&desc, nullptr, &result), "Allocate processing texture");
-    return result;
-}
-
 struct Surface {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> out;
 };
 
-Surface makeSurface(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format,
-                    UINT bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET) {
+Surface makeSurface(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Format = format;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+
     Surface surface;
-    surface.texture = makeTexture(device, width, height, format, bind);
+    checkHr(device->CreateTexture2D(&desc, nullptr, &surface.texture), "Allocate processing texture");
     checkHr(device->CreateRenderTargetView(surface.texture.Get(), nullptr, &surface.out), "Create processing RTV");
     return surface;
 }
