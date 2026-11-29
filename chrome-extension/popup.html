@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Web VFG</title>
+<style>
+  body { width: 310px; padding: 10px; font: 14px system-ui; }
+  label, input { display: block; width: 100%; box-sizing: border-box; }
+  input { margin: 4px 0 10px; }
+  input[type=checkbox] { display: inline; width: auto; margin: 0 5px 0 0; }
+  #options { margin-bottom: 10px; }
+  button { margin-right: 5px; }
+</style>
+<div id="options">
+  <label><input type="checkbox" id="vsr" disabled>RTX VSR（最高 1.5×）</label>
+  <label><input type="checkbox" id="hdr" disabled>RTX Video HDR</label>
+  <label><input type="checkbox" id="losslessHevc" disabled>无损 HEVC 回显（仅 VFG，实验）</label>
+  <label><input type="checkbox" id="stats">在视频上显示性能统计</label>
+</div>
+<button id="start" disabled>增强当前视频</button><button id="restore" disabled>恢复原视频</button>
+<p id="status" role="status">正在查找 HTML 视频…</p>
+<script src="popup.js"></script>
+</html>

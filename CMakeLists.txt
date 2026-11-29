@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.24)
+project(web_vfg_probe LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT MSVC)
+    message(FATAL_ERROR "Web VFG requires Windows and MSVC.")
+endif()
+
+add_library(nvidia-video STATIC src/nvidia.cpp)
+add_library(shared-nv12 STATIC src/shared_nv12.cpp)
+add_executable(wgc-probe src/main.cpp src/snapshot.cpp)
+add_executable(vfg-player src/player.cpp)
+add_executable(vfg-frames src/frames.cpp)
+add_executable(webvfg-native-host src/native_host.cpp)
+foreach(target nvidia-video shared-nv12 wgc-probe vfg-player vfg-frames webvfg-native-host)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /EHsc)
+endforeach()
+target_link_libraries(nvidia-video PRIVATE d3d11 d3dcompiler dxgi)
+target_link_libraries(shared-nv12 PRIVATE nvidia-video d3d11 d3dcompiler dxgi)
+target_link_libraries(wgc-probe PRIVATE nvidia-video dwmapi windowsapp)
+target_link_libraries(vfg-player PRIVATE nvidia-video shared-nv12 mfplat mfreadwrite mfuuid ole32 user32)
+target_link_libraries(vfg-frames PRIVATE nvidia-video shared-nv12 d3d11 d3dcompiler)
+
+set(NVENC_ROOT "${CMAKE_SOURCE_DIR}/build/sdk-cache/nvenc" CACHE PATH "NVIDIA Video Codec SDK root")
+find_path(NVENC_INCLUDE nvEncodeAPI.h PATHS "${NVENC_ROOT}/include" "${NVENC_ROOT}/Interface" NO_DEFAULT_PATH NO_CACHE)
+if(NVENC_INCLUDE)
+    target_include_directories(vfg-frames SYSTEM PRIVATE "${NVENC_INCLUDE}")
+    target_compile_definitions(vfg-frames PRIVATE WEBVFG_HAS_NVENC=1)
+else()
+    target_compile_definitions(vfg-frames PRIVATE WEBVFG_HAS_NVENC=0)
+endif()
+
+set(NGX_ROOT "" CACHE PATH "NVIDIA RTX Video SDK or public NGX SDK root")
+if(NGX_ROOT)
+    find_file(NGX_HEADER nvsdk_ngx.h PATHS "${NGX_ROOT}/include" NO_DEFAULT_PATH REQUIRED NO_CACHE)
+    find_library(NGX_LIB nvsdk_ngx_d PATHS
+        "${NGX_ROOT}/lib/Windows_x86_64/x64"
+        "${NGX_ROOT}/lib/Windows/x64"
+        "${NGX_ROOT}/lib/Windows/x64/rel"
+        "${NGX_ROOT}/lib/x64" "${NGX_ROOT}/lib" NO_DEFAULT_PATH REQUIRED NO_CACHE)
+    get_filename_component(NGX_INCLUDE "${NGX_HEADER}" DIRECTORY)
+    target_include_directories(nvidia-video SYSTEM PRIVATE "${NGX_INCLUDE}")
+    target_compile_definitions(nvidia-video PRIVATE WGC_HAS_NGX=1)
+    target_link_libraries(nvidia-video PRIVATE "${NGX_LIB}" shlwapi version)
+else()
+    target_compile_definitions(nvidia-video PRIVATE WGC_HAS_NGX=0)
+endif()

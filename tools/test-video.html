@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web VFG 1080p30 test</title>
+<style>
+  html, body { margin: 0; background: black; overflow: hidden; }
+  video { display: block; width: 1920px; height: 1080px; object-fit: contain; }
+</style>
+<video id="source" muted autoplay loop playsinline src="../build/web-vfg-1080p30.mp4"></video>
+<script>
+  const video = document.querySelector('video');
+  function fitPhysicalPixels() {
+    video.style.width = `${1920 / devicePixelRatio}px`;
+    video.style.height = `${1080 / devicePixelRatio}px`;
+  }
+  fitPhysicalPixels();
+  addEventListener('resize', fitPhysicalPixels);
+</script>
