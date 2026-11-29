@@ -22,8 +22,10 @@ function render() {
   const currentDocument = active?.owner === `${tab.id}:${selection?.documentId}`;
   const switching = active?.state !== 'idle' && active?.sessionId && !currentDocument;
   enabledState.textContent = enabled ? '自动增强已开启 · 上限 2560×1440 / 45 FPS' : '自动增强已关闭';
-  startButton.textContent = switching && selection?.canStart ? '切换并增强' : selection?.canStart ? '增强当前视频' : '自动检测并增强';
-  startButton.disabled = busy || !active || !/^https?:/.test(tab.url || '') || currentDocument || active.following || active.state === 'stopping';
+  startButton.textContent = selection?.embeddedSite ? '授权检测嵌入视频' :
+    switching && selection?.canStart ? '切换并增强' : selection?.canStart ? '增强当前视频' : '自动检测并增强';
+  startButton.disabled = busy || !active || !/^https?:/.test(tab.url || '') || currentDocument ||
+    (active.following && !selection?.embeddedSite) || active.state === 'stopping';
   restoreButton.disabled = busy || !(enabled || selection?.canStop || currentTab);
   statusText.textContent = actionError || (active?.following && !currentDocument ? active.followStatus : switching ?
     currentTab ? '检测到播放器变更，可切换到当前视频。' :
@@ -65,9 +67,12 @@ async function run(action) {
 
 startButton.addEventListener('click', () => run(async () => {
   const { protocol, hostname } = new URL(tab.url);
-  const operation = request({ type: 'follow', tabId: tab.id });
-  void chrome.permissions.request({ origins: [`${protocol}//${hostname}/*`] }).catch(() => {});
-  await operation;
+  const embedded = selection?.embeddedSite;
+  const origins = [...new Set([`${protocol}//${hostname}/*`, embedded].filter(Boolean))];
+  const follow = active.following ? undefined : request({ type: 'follow', tabId: tab.id });
+  const permission = chrome.permissions.request({ origins }).catch(() => false);
+  await follow;
+  if (embedded && !await permission) throw Error('未授权嵌入播放器站点。');
 }));
 
 restoreButton.addEventListener('click', () => run(async () => {

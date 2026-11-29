@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(web_vfg VERSION 0.6.8 LANGUAGES CXX)
+project(web_vfg VERSION 0.6.9 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Web VFG requires Windows and MSVC.")
@@ -7,7 +7,7 @@ endif()
 enable_language(RC)
 
 set(extension_dir "${CMAKE_CURRENT_BINARY_DIR}/chrome-extension")
-set(extension_files worker.js popup.html popup.js frame-player.js frame-relay.html frame-relay.js)
+set(extension_files worker.js popup.html popup.js media-cors.js frame-player.js frame-relay.html frame-relay.js)
 configure_file(chrome-extension/manifest.json.in "${extension_dir}/manifest.json" @ONLY)
 foreach(file IN LISTS extension_files)
     configure_file("chrome-extension/${file}" "${extension_dir}/${file}" COPYONLY)

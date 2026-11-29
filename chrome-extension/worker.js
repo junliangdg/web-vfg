@@ -1,6 +1,7 @@
 const hostName = 'com.webvfg.frames';
 const popupUrl = chrome.runtime.getURL('popup.html');
 const relayUrl = chrome.runtime.getURL('frame-relay.html');
+const corsScriptId = 'webvfg-media-cors';
 let nativePort;
 let requestId = 0;
 let lifecycle = Promise.resolve();
@@ -54,40 +55,87 @@ function nativeRequest(message) {
   });
 }
 
-async function inspectTab(tabId, { playingOnly } = {}, tree) {
+const sitePermission = ({ protocol, hostname }) => `${protocol}//${hostname}/*`;
+
+async function syncCorsScript(preferences) {
+  const sites = preferences.enabled ? [...new Set(preferences.enabledOrigins.map(origin => sitePermission(new URL(origin))))] : [];
+  const allowed = await Promise.all(sites.map(async site => await chrome.permissions.contains({ origins: [site] }) && site));
+  const matches = allowed.filter(Boolean).sort();
+  const [registered] = await chrome.scripting.getRegisteredContentScripts({ ids: [corsScriptId] });
+  if (!matches.length) {
+    if (registered) await chrome.scripting.unregisterContentScripts({ ids: [corsScriptId] });
+    return;
+  }
+  const script = { id: corsScriptId, matches, js: ['media-cors.js'], runAt: 'document_start', allFrames: true };
+  if (!registered) await chrome.scripting.registerContentScripts([script]);
+  else if (registered.matches.join() !== matches.join()) await chrome.scripting.updateContentScripts([script]);
+}
+
+async function findEmbeddedSite(tabId, frames, withheld) {
+  const parents = new Map(frames.filter(Boolean).map(frame => [frame.frameId, frame.documentId]));
+  const hints = new Map();
+  const ranked = await Promise.all(withheld.map(async ({ parentFrameId, url }) => {
+    const documentId = parents.get(parentFrameId);
+    if (!documentId) return null;
+    if (!hints.has(documentId)) {
+      hints.set(documentId, chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-embeds' },
+        { documentId }).catch(() => []));
+    }
+    const origin = new URL(url);
+    const candidates = await hints.get(documentId);
+    const score = Math.max(0, ...(candidates ?? []).filter(frame => frame.origin === origin.origin).map(frame => frame.score));
+    return score > 0 ? { site: sitePermission(origin), score } : null;
+  }));
+  return ranked.filter(Boolean).sort((first, second) => second.score - first.score)[0]?.site;
+}
+
+async function inspectTab(tabId, { playingOnly, findEmbedded = false } = {}, tree) {
   tree ??= await chrome.webNavigation.getAllFrames({ tabId });
   const top = tree?.find(frame => frame.frameId === 0);
   if (!top || !/^https?:/.test(top.url)) throw Error('页面不可用。');
   const origin = new URL(top.url).origin;
-  const eligible = tree.filter(frame => frame.documentId && URL.canParse(frame.url) && new URL(frame.url).origin === origin);
-  const frames = await Promise.all(eligible.map(async ({ documentId }) => {
+  const withheld = [];
+  const permissions = new Map();
+  const frames = await Promise.all(tree.map(async frame => {
+    const { documentId, frameId, url } = frame;
+    if (!documentId || !/^https?:/.test(url)) return null;
+    const frameUrl = new URL(url);
+    if (frameUrl.origin !== origin) {
+      const site = sitePermission(frameUrl);
+      if (!permissions.has(site)) permissions.set(site, chrome.permissions.contains({ origins: [site] }));
+      if (!await permissions.get(site)) {
+        withheld.push(frame);
+        return null;
+      }
+    }
     const target = { documentId };
-    const injected = await chrome.scripting.executeScript({ files: ['frame-player.js'], target: { tabId, documentIds: [documentId] } }).catch(() => null);
+    const injected = await chrome.scripting.executeScript({ files: ['media-cors.js', 'frame-player.js'],
+      target: { tabId, documentIds: [documentId] } }).catch(() => null);
     if (!injected?.length) return null;
     const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', playingOnly }, target).catch(() => null);
-    return info && { ...info, documentId };
+    return info && { ...info, documentId, frameId };
   }));
-  return frames.filter(Boolean).sort((first, second) => Number(second.canStop) - Number(first.canStop) ||
-    Number(second.canStart) - Number(first.canStart) || (second.score || 0) - (first.score || 0))[0] ?? {};
+  const selected = frames.filter(Boolean).sort((first, second) => Number(second.canStop) - Number(first.canStop) ||
+    Number(second.canStart) - Number(first.canStart) || Number(!!second.corsRetry) - Number(!!first.corsRetry) ||
+    (second.score || 0) - (first.score || 0))[0] ?? {};
+  if (findEmbedded && !selected.canStart && !selected.canStop && !selected.corsRetry && withheld.length) {
+    return { ...selected, embeddedSite: await findEmbeddedSite(tabId, frames, withheld) };
+  }
+  return selected;
 }
 
-async function start(message) {
-  const { tabId, documentId, replaceSessionId, playingOnly, stats } = message;
-  if (!Number.isInteger(tabId) || typeof documentId !== 'string') throw Error('播放器页面已改变。');
+async function start(tabId, { documentId, origin }, replaceSessionId, stats) {
   const target = { documentId };
-  const video = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', checkReadability: true,
-    playingOnly }, target);
-  if (!video?.canStart) throw Error(video?.status || '播放器已改变，请重新播放后再试。');
   const response = await nativeRequest({
-    action: 'start', owner: `${tabId}:${documentId}`, origin: video.origin, replaceSessionId,
+    action: 'start', owner: `${tabId}:${documentId}`, origin, replaceSessionId,
   });
   if (response.busy) return { busy: true };
-  const registration = { tabId, documentId, origin: video.origin, ticket: response.ticket, port: response.port,
+  const registration = { tabId, documentId, origin, ticket: response.ticket, port: response.port,
     timeout: setTimeout(() => streams.delete(response.sessionId), 12000) };
   streams.set(response.sessionId, registration);
   try {
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
-      sessionId: response.sessionId, playingOnly, stats: stats === true }, target);
+      sessionId: response.sessionId, playingOnly: true, stats: stats === true }, target);
     if (!result || result.error) throw Error(result?.error || '播放器已改变，请重试。');
     return { status: result.status };
   } catch (error) {
@@ -110,9 +158,10 @@ function newTracker(origins) {
 
 async function followedSite(tracker, tab) {
   if (!tracker || !tab?.url || !/^https?:/.test(tab.url)) return;
-  const { origin, protocol, hostname } = new URL(tab.url);
+  const url = new URL(tab.url);
+  const { origin } = url;
   return tracker.sites.has(origin) && (tracker.tabs.get(tab.id) === origin ||
-    await chrome.permissions.contains({ origins: [`${protocol}//${hostname}/*`] }));
+    await chrome.permissions.contains({ origins: [sitePermission(url)] }));
 }
 
 async function followVideo(tracker, preferredTab) {
@@ -137,9 +186,13 @@ async function followVideo(tracker, preferredTab) {
     }
     const candidate = await inspectTab(tab.id, { playingOnly: true }, tree);
     tracker.status = candidate.status || '正在等待可读取的视频。';
-    if (!candidate.canStart) return;
+    if (!candidate.canStart && !candidate.corsRetry) return;
     if (!preferredTab && !(await chrome.tabs.query({ active: true, lastFocusedWindow: true })).some(front => front.id === tab.id)) return;
-    await start({ tabId: tab.id, documentId: candidate.documentId, replaceSessionId: active.sessionId, playingOnly: true, stats: preferences.showStats });
+    if (candidate.corsRetry) {
+      await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-cors' }, { documentId: candidate.documentId });
+      return;
+    }
+    await start(tab.id, candidate, active.sessionId, preferences.showStats);
   } catch (error) {
     tracker.status = error.message;
   } finally {
@@ -157,7 +210,7 @@ function wakeFollow() {
 async function handle(message) {
   const preferences = await preferencesReady;
   if (message.type === 'preferences') return { enabled: preferences.enabled, showStats: preferences.showStats };
-  if (message.type === 'inspect') return inspectTab(message.tabId, message);
+  if (message.type === 'inspect') return inspectTab(message.tabId, { ...message, findEmbedded: true });
   if (message.type === 'status') {
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
     const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: error.message }));
@@ -174,6 +227,7 @@ async function handle(message) {
     following ??= newTracker(enabledOrigins);
     following.sites.add(origin);
     following.tabs.set(tab.id, origin);
+    await syncCorsScript(preferences).catch(() => {});
     await followVideo(following, tab);
     return {};
   }
@@ -194,6 +248,7 @@ async function handle(message) {
     preferences.enabled = false;
     clearTimeout(following?.timer);
     following = undefined;
+    await syncCorsScript(preferences).catch(() => {});
     const active = await nativeRequest({ action: 'status' }).catch(() => null);
     return active?.sessionId ? nativeRequest({ action: 'stop', sessionId: active.sessionId }) : {};
   }
@@ -209,7 +264,13 @@ chrome.windows.onFocusChanged.addListener(windowId => {
   if (windowId !== chrome.windows.WINDOW_ID_NONE) wakeFollow();
 });
 chrome.runtime.onStartup.addListener(wakeFollow);
-chrome.runtime.onInstalled.addListener(wakeFollow);
+function refreshCorsPermissions() {
+  void enqueue(async () => syncCorsScript(await preferencesReady)).catch(() => {});
+  wakeFollow();
+}
+chrome.runtime.onInstalled.addListener(refreshCorsPermissions);
+chrome.permissions.onAdded.addListener(refreshCorsPermissions);
+chrome.permissions.onRemoved.addListener(refreshCorsPermissions);
 wakeFollow();
 
 chrome.runtime.onConnect.addListener(channel => {

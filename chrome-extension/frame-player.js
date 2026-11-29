@@ -4,6 +4,7 @@
   const mvpMaxLongSide = 2560, mvpMaxShortSide = 1440, mvpMaxFrameRate = 45;
   const cadenceSampleCount = 10; // Nine intervals at 45 FPS span exactly 200 ms.
   const sourceCadences = new WeakMap();
+  const cors = globalThis.webVfgMediaCors;
   const absoluteTime = () => performance.timeOrigin + performance.now();
   const rgbaCopy = { format: 'RGBA', colorSpace: 'srgb' };
   const i420InputFlag = 8;
@@ -100,6 +101,18 @@
     });
   }
 
+  function visibleEmbeds() {
+    return Array.from(document.querySelectorAll('iframe[src]')).flatMap(frame => {
+      const url = URL.parse(frame.src);
+      if (!url || !/^https?:$/.test(url.protocol)) return [];
+      const bounds = frame.getBoundingClientRect();
+      const area = viewportArea(frame);
+      if (bounds.width < 240 || bounds.height < 135 || area < 240 * 135) return [];
+      const fullscreen = frame.allowFullscreen || /\bfullscreen\b/.test(frame.allow);
+      return [{ origin: url.origin, score: area * (fullscreen ? 2 : 1) }];
+    });
+  }
+
   function inspectVideos(playingOnly = false) {
     let frameArea = Infinity;
     for (let view = window; view.frameElement; view = view.parent) {
@@ -111,7 +124,7 @@
       const score = area * (video.paused || video.ended ? 1 : 4);
       return { video, score };
     }).filter(entry => entry.score > 0).sort((first, second) => second.score - first.score);
-    let reason;
+    let unavailable;
     for (const entry of entries) {
       const { video } = entry;
       let blocked;
@@ -119,17 +132,39 @@
       else if (video.mediaKeys) blocked = '当前视频受保护，无法读取画面。';
       else if (!video.videoWidth || !video.videoHeight) blocked = '请先播放视频，等待解码尺寸就绪。';
       else blocked = mvpEligibility(video).reason;
+      if (!blocked) {
+        const issue = readabilityIssue(video);
+        if (issue) {
+          if (!unavailable || (issue.corsRetry && !unavailable.corsRetry)) {
+            unavailable = { score: entry.score, ...issue, retryVideo: issue.corsRetry ? video : undefined };
+          }
+          continue;
+        }
+      }
       if (!blocked) return entry;
-      reason ??= blocked;
+      unavailable ??= { score: entry.score, reason: blocked };
     }
-    return { reason: reason || '此页面没有可访问的可见 HTML 视频。' };
+    return unavailable ?? { reason: '此页面没有可访问的可见 HTML 视频。' };
   }
 
   const nativeHdr = frame => ['pq', 'hlg'].includes(frame.colorSpace.transfer);
 
   function frameReadError(error) {
-    if (error.name === 'SecurityError') return '此视频的画面受浏览器跨域限制，已保留原视频。';
+    if (error.name === 'SecurityError') return 'Chrome 不允许读取此视频的跨域画面，已保留原视频。';
     return `无法读取解码帧：${error.message}`;
+  }
+
+  function readabilityIssue(video) {
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { reason: '请先播放视频，等待解码画面就绪。' };
+    try {
+      const frame = new VideoFrame(video, { timestamp: 0 });
+      const alreadyHdr = nativeHdr(frame);
+      frame.close();
+      if (alreadyHdr) return { reason: '源视频已是 HDR，已保留原视频。' };
+    } catch (error) {
+      const compatibility = error.name === 'SecurityError' ? cors?.inspect(video) : undefined;
+      return { reason: compatibility?.reason || frameReadError(error), corsRetry: compatibility?.corsRetry };
+    }
   }
 
   function frameStream({ sessionId }) {
@@ -753,6 +788,7 @@
           waitingInput = { frame, now, metadata, blocked, wrapped: profile ? performance.now() - begin : undefined };
           counters.bufferedFrames++;
         } catch (error) {
+          if (error.name === 'SecurityError') cors?.unreadable(video);
           stop(frameReadError(error));
         }
         return;
@@ -827,7 +863,11 @@
         if (nv12) counters.nv12Inputs++;
         if (i420) counters.i420Inputs++;
         counters.sent++;
-      })().catch(error => { if (input.epoch === epoch) stop(frameReadError(error)); }).finally(() => {
+      })().catch(error => {
+        if (input.epoch !== epoch) return;
+        if (!decoded && error.name === 'SecurityError') cors?.unreadable(video);
+        stop(frameReadError(error));
+      }).finally(() => {
         if (packet?.byteLength) recycleInput(packet);
         if (frame !== decoded) frame?.close();
         decoded?.close();
@@ -1079,24 +1119,18 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message.type === 'webvfg-frame-embeds') return reply(visibleEmbeds());
     if (message.type === 'webvfg-frame-inspect') {
-      const { video, score, reason } = inspectVideos(message.playingOnly);
-      if (video && message.checkReadability) {
-        if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-          return reply({ canStart: false, status: '请先播放视频，等待解码画面就绪。' });
-        }
-        try {
-          const frame = new VideoFrame(video, { timestamp: 0 });
-          const alreadyHdr = nativeHdr(frame);
-          frame.close();
-          if (alreadyHdr) return reply({ canStart: false, status: '源视频已是 HDR，已保留原视频。' });
-        } catch (error) {
-          return reply({ canStart: false, status: frameReadError(error) });
-        }
-      }
-      return reply({ canStart: !session && !!video, canStop: !!session, origin: location.origin,
-        score, status: session ? session.renderStatus() : video ?
-          `找到 ${video.videoWidth}×${video.videoHeight} 视频。${status ? ` ${status}` : ''}` : reason });
+      if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
+      if (cors?.pending()) return reply({ canStart: false, canStop: false, status: '正在用原地址尝试 CORS 兼容并恢复进度…' });
+      const { video, score, reason, corsRetry } = inspectVideos(message.playingOnly);
+      return reply({ canStart: !!video && !reason, canStop: false, origin: location.origin,
+        score, corsRetry, status: reason || `找到 ${video.videoWidth}×${video.videoHeight} 视频。` });
+    }
+    if (message.type === 'webvfg-frame-cors' && !session && !cors?.pending()) {
+      const { retryVideo } = inspectVideos(true);
+      if (retryVideo) void cors.retry(retryVideo);
+      return reply({});
     }
     if (message.type === 'webvfg-frame-following') return reply(session?.playing() ?? false);
     if (message.type === 'webvfg-frame-stats') {
@@ -1106,7 +1140,7 @@
     if (message.type === 'webvfg-frame-stop' && session) session.stop();
     if (message.type === 'webvfg-frame-start' && !session) {
       const { video, reason } = inspectVideos(message.playingOnly);
-      if (!video) return reply({ error: reason });
+      if (!video || reason) return reply({ error: reason });
       try {
         session = start(video, message);
         status = '正在初始化本机 VFG 和 HEVC…';
