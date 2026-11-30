@@ -1,3 +1,4 @@
+#include "frame_limits.h"
 #include "nvidia.h"
 #include "lossless_hevc.h"
 
@@ -31,8 +32,6 @@ void check(HRESULT result, const char* operation) {
 
 constexpr DWORD i420Input = 8;
 constexpr DWORD profileFrame = 16;
-constexpr UINT maxLongEdge = 2560;
-constexpr UINT maxShortEdge = 1440;
 
 bool transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
     auto* bytes = static_cast<std::byte*>(buffer);

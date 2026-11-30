@@ -1,3 +1,4 @@
+#include "frame_limits.h"
 #include "frame_worker.h"
 
 #include <bcrypt.h>
@@ -173,7 +174,7 @@ FrameWorker::Result FrameWorker::enhance(std::uint32_t flags) {
         std::uint32_t size{};
         read(bytes(size));
         read(bytes(result.encode[index]));
-        if (!size || size > 2560 * 1440 * 4) throw std::runtime_error("Invalid NVENC bitstream size.");
+        if (!size || size > maxRgbaFrameBytes) throw std::runtime_error("Invalid NVENC bitstream size.");
         result.frames.emplace_back(size);
         read(result.frames.back());
     }

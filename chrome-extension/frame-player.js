@@ -1,8 +1,7 @@
 (() => {
   if (globalThis.webVfgFramePlayerInstalled) return;
   globalThis.webVfgFramePlayerInstalled = true;
-  const mvpMaxLongSide = 2560, mvpMaxShortSide = 1440, mvpMaxFrameRate = 45;
-  const cadenceSampleCount = 10; // Nine intervals at 45 FPS span exactly 200 ms.
+  const cadenceSampleCount = 10;
   const sourceCadences = new WeakMap();
   const cors = globalThis.webVfgMediaCors;
   const absoluteTime = () => performance.timeOrigin + performance.now();
@@ -12,11 +11,6 @@
   let status = '';
 
   const even = extent => extent + extent % 2;
-  function mvpSizeSupported(video) {
-    const { videoWidth: width, videoHeight: height } = video;
-    return width > 0 && height > 0 && Math.max(width, height) <= mvpMaxLongSide && Math.min(width, height) <= mvpMaxShortSide;
-  }
-
   function sourceCadence(video) {
     let samples = sourceCadences.get(video);
     if (samples) return samples;
@@ -28,7 +22,7 @@
     }
     function sample(_now, metadata) {
       video.requestVideoFrameCallback(sample);
-      if (video.paused || video.seeking || video.playbackRate !== 1 || video.mediaKeys || !mvpSizeSupported(video)) return;
+      if (video.paused || video.seeking || video.playbackRate !== 1 || video.mediaKeys || !video.videoWidth || !video.videoHeight) return;
       const { mediaTime, presentedFrames } = metadata;
       const last = samples.at(-1);
       if (last && (mediaTime <= last.mediaTime || presentedFrames <= last.presentedFrames)) reset();
@@ -39,8 +33,12 @@
     return samples;
   }
 
-  function mvpEligibility(video) {
-    if (!mvpSizeSupported(video)) return { reason: `当前视频超过 ${mvpMaxLongSide}×${mvpMaxShortSide}，播放原画面。` };
+  function sourceEligibility(video, { longSide, shortSide, frameRate }) {
+    const { videoWidth: width, videoHeight: height } = video;
+    if (!width || !height) return { waiting: true, reason: '请先播放视频，等待解码尺寸就绪。' };
+    if (Math.max(width, height) > longSide || Math.min(width, height) > shortSide) {
+      return { reason: `当前视频超过 ${longSide}×${shortSide}，播放原画面。` };
+    }
     const samples = sourceCadence(video);
     if (samples.length < cadenceSampleCount) return { waiting: true, reason: '正在检测源视频帧率，请以 1× 播放。' };
     const first = samples[0], last = samples.at(-1);
@@ -48,9 +46,9 @@
     const frames = last.presentedFrames - first.presentedFrames;
     // Compare at VideoFrame's microsecond timestamp precision.
     const elapsedUs = Math.round(elapsed * 1e6);
-    const minimumElapsedUs = Math.floor(frames * 1e6 / mvpMaxFrameRate);
+    const minimumElapsedUs = Math.floor(frames * 1e6 / frameRate);
     return elapsedUs < minimumElapsedUs ?
-      { reason: `当前源视频超过 ${mvpMaxFrameRate} FPS，播放原画面。` } : {};
+      { reason: `当前源视频超过 ${frameRate} FPS，播放原画面。` } : {};
   }
 
   const parentOf = element => element.parentElement || element.getRootNode().host;
@@ -113,7 +111,7 @@
     });
   }
 
-  function inspectVideos(playingOnly = false) {
+  function inspectVideos(limits, playingOnly = false) {
     let frameArea = Infinity;
     for (let view = window; view.frameElement; view = view.parent) {
       frameArea = Math.min(frameArea, viewportArea(view.frameElement));
@@ -130,8 +128,7 @@
       let blocked;
       if (playingOnly && (video.paused || video.ended || video.playbackRate !== 1)) blocked = '正在等待视频以 1× 播放。';
       else if (video.mediaKeys) blocked = '当前视频受保护，无法读取画面。';
-      else if (!video.videoWidth || !video.videoHeight) blocked = '请先播放视频，等待解码尺寸就绪。';
-      else blocked = mvpEligibility(video).reason;
+      else blocked = sourceEligibility(video, limits).reason;
       if (!blocked) {
         const issue = readabilityIssue(video);
         if (issue) {
@@ -435,6 +432,7 @@
   }
 
   function start(video, connection) {
+    let limits = connection.limits;
     const stream = frameStream(connection);
     const outputVideo = document.createElement('video');
     outputVideo.dataset.webVfg = '';
@@ -720,7 +718,7 @@
     }
 
     function sourceAllowed() {
-      const eligibility = mvpEligibility(video);
+      const eligibility = sourceEligibility(video, limits);
       if (!eligibility.reason) return true;
       if (eligibility.waiting) show(false);
       else stop(eligibility.reason);
@@ -932,7 +930,7 @@
         if (video.isConnected && !document.hidden && presentation !== 'original') {
           const area = viewportArea(video);
           if (video.paused || video.ended || !area) {
-            const replacement = inspectVideos(true).video;
+            const replacement = inspectVideos(limits, true).video;
             if (replacement && replacement !== video && viewportArea(replacement) >= area / 2) replaceVideo(replacement);
           }
         }
@@ -945,7 +943,7 @@
         }
         if (now - missingSince > 10000) return stop('未找到重建后的可读播放器，已停止增强。');
         if (discover) {
-          const replacement = inspectVideos(true).video;
+          const replacement = inspectVideos(limits, true).video;
           if (replacement) replaceVideo(replacement);
         }
         return;
@@ -1114,7 +1112,11 @@
     window.addEventListener('pagehide', () => stop(), events);
     setStats(connection.stats === true);
     animationTicket = requestAnimationFrame(render);
-    return { stop, setStats, renderStatus, playing: () => video.isConnected &&
+    function setLimits(updated) {
+      limits = updated;
+      sourceAllowed();
+    }
+    return { stop, setStats, setLimits, renderStatus, playing: () => video.isConnected &&
       (presentation === 'original' || (!video.paused && !video.ended && viewportArea(video) > 0)) };
   }
 
@@ -1123,12 +1125,12 @@
     if (message.type === 'webvfg-frame-inspect') {
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
       if (cors?.pending()) return reply({ canStart: false, canStop: false, status: '正在用原地址尝试 CORS 兼容并恢复进度…' });
-      const { video, score, reason, corsRetry } = inspectVideos(message.playingOnly);
+      const { video, score, reason, corsRetry } = inspectVideos(message.limits, message.playingOnly);
       return reply({ canStart: !!video && !reason, canStop: false, origin: location.origin,
         score, corsRetry, status: reason || `找到 ${video.videoWidth}×${video.videoHeight} 视频。` });
     }
     if (message.type === 'webvfg-frame-cors' && !session && !cors?.pending()) {
-      const { retryVideo } = inspectVideos(true);
+      const { retryVideo } = inspectVideos(message.limits, true);
       if (retryVideo) void cors.retry(retryVideo);
       return reply({});
     }
@@ -1137,9 +1139,13 @@
       session?.setStats(message.enabled === true);
       return reply({});
     }
+    if (message.type === 'webvfg-frame-limits') {
+      session?.setLimits(message.limits);
+      return reply({});
+    }
     if (message.type === 'webvfg-frame-stop' && session) session.stop();
     if (message.type === 'webvfg-frame-start' && !session) {
-      const { video, reason } = inspectVideos(message.playingOnly);
+      const { video, reason } = inspectVideos(message.limits, message.playingOnly);
       if (!video || reason) return reply({ error: reason });
       try {
         session = start(video, message);

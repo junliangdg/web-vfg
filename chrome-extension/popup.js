@@ -3,10 +3,13 @@ const restoreButton = document.querySelector('#restore');
 const statusText = document.querySelector('#status');
 const stats = document.querySelector('#stats');
 const enabledState = document.querySelector('#enabled-state');
+const limitsFieldset = document.querySelector('#source-limits');
+const limitSelects = limitsFieldset.querySelectorAll('select');
 let tab;
 let selection;
 let active;
 let enabled = false;
+let sourceLimits;
 let busy = false;
 let refreshId = 0;
 let actionError;
@@ -21,7 +24,11 @@ function render() {
   const currentTab = active?.owner?.startsWith(`${tab.id}:`);
   const currentDocument = active?.owner === `${tab.id}:${selection?.documentId}`;
   const switching = active?.state !== 'idle' && active?.sessionId && !currentDocument;
-  enabledState.textContent = enabled ? '自动增强已开启 · 上限 2560×1440 / 45 FPS' : '自动增强已关闭';
+  enabledState.textContent = enabled ? '自动增强已开启' : '自动增强已关闭';
+  limitsFieldset.disabled = busy || !sourceLimits;
+  if (sourceLimits && !busy) {
+    for (const select of limitSelects) select.value = sourceLimits[select.name];
+  }
   startButton.textContent = selection?.embeddedSite ? '授权检测嵌入视频' :
     switching && selection?.canStart ? '切换并增强' : selection?.canStart ? '增强当前视频' : '自动检测并增强';
   startButton.disabled = busy || !active || !/^https?:/.test(tab.url || '') || currentDocument ||
@@ -42,7 +49,10 @@ async function refresh() {
   if (id !== refreshId || busy) return;
   selection = page.status === 'fulfilled' ? page.value : undefined;
   active = backend.status === 'fulfilled' ? backend.value : undefined;
-  if (active) enabled = active.enabled;
+  if (active) {
+    enabled = active.enabled;
+    sourceLimits = active.sourceLimits;
+  }
   render();
   if (backend.status === 'rejected' || active?.unavailable || page.status === 'rejected') {
     statusText.textContent = actionError || active?.unavailable ||
@@ -89,11 +99,16 @@ stats.addEventListener('change', () => {
   });
 });
 
+limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
+  ({ sourceLimits } = await request({ type: 'source-limits', [target.name]: Number(target.value) }));
+}));
+
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) throw Error('没有可用的 Chrome 标签页。');
   const preferences = await request({ type: 'preferences' });
   enabled = preferences.enabled;
+  sourceLimits = preferences.sourceLimits;
   const legacy = localStorage.getItem('webvfg.showStats');
   if (preferences.showStats === null && legacy !== null) {
     preferences.showStats = (await request({ type: 'stats', enabled: legacy === 'true', migrate: true })).showStats;

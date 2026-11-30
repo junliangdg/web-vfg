@@ -7,6 +7,7 @@ const event = () => ({ addListener() {} });
 const domain = 'https://video.example';
 
 const frameScript = await extensionFile('frame-player.js');
+const defaultLimits = { longSide: 2560, shortSide: 1440, frameRate: 45 };
 function videoPage(width, height, takingFramesFails = false, cors) {
   let onMessage;
   const videos = [];
@@ -44,8 +45,8 @@ function videoPage(width, height, takingFramesFails = false, cors) {
     HTMLVideoElement: Video, webVfgMediaCors: cors });
   return {
     addVideo(width, height) { videos.push(new Video(width, height, false)); },
-    inspect() {
-      return new Promise(resolve => onMessage({ type: 'webvfg-frame-inspect', playingOnly: true }, {}, resolve));
+    inspect(limits = defaultLimits) {
+      return new Promise(resolve => onMessage({ type: 'webvfg-frame-inspect', playingOnly: true, limits }, {}, resolve));
     },
     frames(fps, count = 10, stride = 1, precision = 3) {
       for (let i = 0; i < count; i++) {
@@ -88,6 +89,21 @@ fullHd.resize(1440, 2561);
 assert.match((await fullHd.inspect()).status, /超过 2560×1440/);
 fullHd.resize(2560, 1441);
 assert.match((await fullHd.inspect()).status, /超过 2560×1440/);
+
+for (const [longSide, shortSide, frameRate] of [[1280, 720, 24], [1920, 1080, 30], [2560, 1440, 45], [3840, 2160, 60]]) {
+  const limits = { longSide, shortSide, frameRate };
+  const page = videoPage(longSide, shortSide);
+  await page.inspect(limits);
+  page.frames(frameRate, 10, 1, 6);
+  assert.equal((await page.inspect(limits)).canStart, true);
+  assert.match((await page.inspect({ ...limits, shortSide: shortSide - 1 })).status, /当前视频超过/);
+  page.resize(shortSide, longSide);
+  page.frames(frameRate, 10, 2, 6);
+  assert.equal((await page.inspect(limits)).canStart, true);
+  page.seek();
+  page.frames(frameRate + 0.1, 10, 1, 6);
+  assert.match((await page.inspect(limits)).status, new RegExp(`超过 ${frameRate} FPS`));
+}
 
 const crossOrigin = videoPage(1920, 1080, true);
 await crossOrigin.inspect();
@@ -140,7 +156,7 @@ const workerScript = await extensionFile('worker.js');
 const state = {};
 const tab = { id: 1, url: domain + '/watch' };
 const popup = 'chrome-extension://example/popup.html';
-function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbeds = []) {
+function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbeds = [], nativeStatus = { state: 'idle' }) {
   let onMessage, onNativeMessage, inspections = 0;
   const messages = [], nativeActions = [];
   const chrome = {
@@ -151,7 +167,7 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
         onDisconnect: event(),
         postMessage: packet => {
           nativeActions.push(packet.action);
-          queueMicrotask(() => onNativeMessage({ requestId: packet.requestId, state: 'idle' }));
+          queueMicrotask(() => onNativeMessage({ requestId: packet.requestId, ...nativeStatus }));
         },
       }),
       onStartup: event(), onInstalled: event(), onConnect: event(),
@@ -161,7 +177,7 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
       set: async changes => Object.assign(state, structuredClone(changes)) } },
     tabs: { get: async () => tab, query: async () => [tab], onRemoved: event(), onActivated: event(), onUpdated: event(),
       sendMessage: async (_tabId, message, { documentId }) => {
-        messages.push(message.type);
+        messages.push(structuredClone(message));
         if (message.type === 'webvfg-frame-embeds') return visibleEmbeds;
         return inspectedVideos[documentId];
       } },
@@ -184,6 +200,11 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
 
 const initial = worker(false);
 assert.equal((await initial.send('preferences')()).enabled, false);
+assert.deepEqual(structuredClone((await initial.send('preferences')()).sourceLimits), { resolution: 1440, frameRate: 45 });
+await initial.send('source-limits')({ resolution: 2160 });
+await initial.send('source-limits')({ frameRate: 60 });
+await assert.rejects(initial.send('source-limits')({ frameRate: 50 }), /有效的开启阈值/);
+assert.deepEqual(state.sourceLimits, { resolution: 2160, frameRate: 60 });
 await initial.send('stats')({ enabled: true, migrate: true });
 await initial.send('follow')();
 assert.equal(state.enabled, true);
@@ -195,6 +216,7 @@ const unauthorizedRestart = worker(false);
 await new Promise(setImmediate);
 assert.equal(authorizedRestart.inspections, 1);
 assert.equal(unauthorizedRestart.inspections, 0);
+assert.deepEqual(authorizedRestart.messages[0].limits, { longSide: 3840, shortSide: 2160, frameRate: 60 });
 assert.equal((await authorizedRestart.send('preferences')()).showStats, true);
 await authorizedRestart.send('stop')();
 const disabledRestart = worker(true);
@@ -202,6 +224,11 @@ await new Promise(setImmediate);
 assert.equal((await disabledRestart.send('preferences')()).enabled, false);
 assert.equal(disabledRestart.inspections, 0);
 assert.equal(state.showStats, true);
+
+const running = worker(true, [], {}, [], { state: 'running', owner: '1:document' });
+await running.send('status')();
+await running.send('source-limits')({ resolution: 720, frameRate: 24 });
+assert.deepEqual(running.messages, [{ type: 'webvfg-frame-limits', limits: { longSide: 1280, shortSide: 720, frameRate: 24 } }]);
 
 const embeddedOrigin = 'https://embed.example';
 const embeddedPermission = embeddedOrigin + '/*';
@@ -230,6 +257,7 @@ assert.equal((await unreadableEmbed.send('inspect')()).embeddedSite, undefined);
 
 const corsWorker = worker(true, [], { document: needsCors });
 await corsWorker.send('follow')();
-assert.deepEqual(corsWorker.messages, ['webvfg-frame-inspect', 'webvfg-frame-cors']);
+assert.deepEqual(corsWorker.messages.map(message => message.type), ['webvfg-frame-inspect', 'webvfg-frame-cors']);
+assert.deepEqual(corsWorker.messages[1].limits, corsWorker.messages[0].limits);
 assert.deepEqual(corsWorker.nativeActions, ['status']);
 console.log('MVP source limits, Chrome preference persistence, and readable video selection passed.');

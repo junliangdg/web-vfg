@@ -15,7 +15,7 @@ Web VFG 是 Windows 上基于 NVIDIA RTX 的 Chrome 网页视频实时插帧扩�
 
 - Windows x64 和 Chrome 148 或更新版本。
 - NVIDIA Maxine VFX 插帧（VFG）需要 Ada Lovelace 或 Blackwell 架构的 GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。请使用兼容 VFG 和 NVENC 无损 HEVC 的 NVIDIA 驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
-- 视频需为浏览器可读取的非 DRM SDR 视频。源视频上限为 2560×1440、45 FPS，包含边界。超出上限或暂时无法增强时仍可播放原视频。
+- 视频需为浏览器可读取的非 DRM SDR 视频。扩展弹窗可设置开启阈值，源分辨率可选 720P、1080P、1440P、2160P，源帧率可选 24、30、45、60 FPS。默认 1440P、45 FPS，包含边界。超出上限或暂时无法增强时仍可播放原视频。
 
 扩展会自动识别嵌入播放器。弹窗显示「授权检测嵌入视频」时，点击并确认 Chrome 提示即可。对于 Chrome 拒绝读取的跨域视频，扩展会用原播放器当前选中的地址尝试 CORS 兼容并恢复进度。服务器允许后，下次会尽量在加载前启用兼容。失败时会恢复原来的加载方式和播放。
 

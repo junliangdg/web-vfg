@@ -6,7 +6,7 @@
 
 需要 Windows x64、Chrome 148 或更新版本，以及 Ada Lovelace 或 Blackwell 架构的 NVIDIA GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。请使用兼容 NVIDIA Maxine VFX 插帧（VFG）和 NVENC 无损 HEVC 的 NVIDIA 驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
-安装和播放无需 Python。支持浏览器能读取的非 DRM SDR 视频，源视频上限为 2560×1440、45 FPS，包含边界。符合条件时，扩展在原网页内插帧，保留原播放器音频和控件。Chrome 会按需启动本机后台。
+安装和播放无需 Python。支持浏览器能读取的非 DRM SDR 视频。扩展弹窗可设置源分辨率和源帧率上限，默认 1440P、45 FPS，包含边界。符合条件时，扩展在原网页内插帧，保留原播放器音频和控件。Chrome 会按需启动本机后台。
 
 升级前先关闭增强和 Chrome。将新包解压到原安装位置，再双击安装入口并重载扩展。使用同一个 Chrome 配置和扩展位置可保留设置。
 

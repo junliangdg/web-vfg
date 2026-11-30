@@ -8,11 +8,32 @@
   input { margin: 4px 0 10px; }
   input[type=checkbox] { display: inline; width: auto; margin: 0 5px 0 0; }
   #options { margin-bottom: 10px; }
+  #source-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 10px; }
+  #source-limits select { display: block; width: 100%; margin-top: 4px; }
   button { margin-right: 5px; }
 </style>
 <div id="options">
   <p>异步取帧 · RTX 插帧 · 无损 HEVC 回显</p>
   <p id="enabled-state">正在读取设置…</p>
+  <fieldset id="source-limits" disabled>
+    <legend>开启阈值</legend>
+    <label>源分辨率上限
+      <select name="resolution">
+        <option value="720">720P</option>
+        <option value="1080">1080P</option>
+        <option value="1440">1440P</option>
+        <option value="2160">2160P</option>
+      </select>
+    </label>
+    <label>源帧率上限
+      <select name="frameRate">
+        <option value="24">24 FPS</option>
+        <option value="30">30 FPS</option>
+        <option value="45">45 FPS</option>
+        <option value="60">60 FPS</option>
+      </select>
+    </label>
+  </fieldset>
   <label><input type="checkbox" id="stats">在视频上显示性能统计</label>
 </div>
 <button id="start" disabled>增强当前视频</button><button id="restore" disabled>关闭并恢复原视频</button>

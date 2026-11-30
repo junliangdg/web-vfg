@@ -2,16 +2,28 @@ const hostName = 'com.webvfg.frames';
 const popupUrl = chrome.runtime.getURL('popup.html');
 const relayUrl = chrome.runtime.getURL('frame-relay.html');
 const corsScriptId = 'webvfg-media-cors';
+const resolutionWidths = new Map([[720, 1280], [1080, 1920], [1440, 2560], [2160, 3840]]);
+const frameRates = new Set([24, 30, 45, 60]);
+const defaultSourceLimits = { resolution: 1440, frameRate: 45 };
 let nativePort;
 let requestId = 0;
 let lifecycle = Promise.resolve();
 let following;
-const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], showStats: null }).then(preferences => {
+const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], showStats: null, sourceLimits: null }).then(preferences => {
+  const { resolution, frameRate } = preferences.sourceLimits ?? {};
+  preferences.sourceLimits = {
+    resolution: resolutionWidths.has(resolution) ? resolution : defaultSourceLimits.resolution,
+    frameRate: frameRates.has(frameRate) ? frameRate : defaultSourceLimits.frameRate,
+  };
   if (preferences.enabled) following = newTracker(preferences.enabledOrigins);
   return preferences;
 });
 const pending = new Map();
 const streams = new Map();
+
+function frameLimits({ resolution, frameRate }) {
+  return { longSide: resolutionWidths.get(resolution), shortSide: resolution, frameRate };
+}
 
 function connect() {
   const port = chrome.runtime.connectNative(hostName);
@@ -89,7 +101,7 @@ async function findEmbeddedSite(tabId, frames, withheld) {
   return ranked.filter(Boolean).sort((first, second) => second.score - first.score)[0]?.site;
 }
 
-async function inspectTab(tabId, { playingOnly, findEmbedded = false } = {}, tree) {
+async function inspectTab(tabId, limits, { playingOnly, findEmbedded = false }, tree) {
   tree ??= await chrome.webNavigation.getAllFrames({ tabId });
   const top = tree?.find(frame => frame.frameId === 0);
   if (!top || !/^https?:/.test(top.url)) throw Error('页面不可用。');
@@ -112,7 +124,7 @@ async function inspectTab(tabId, { playingOnly, findEmbedded = false } = {}, tre
     const injected = await chrome.scripting.executeScript({ files: ['media-cors.js', 'frame-player.js'],
       target: { tabId, documentIds: [documentId] } }).catch(() => null);
     if (!injected?.length) return null;
-    const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', playingOnly }, target).catch(() => null);
+    const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', playingOnly, limits }, target).catch(() => null);
     return info && { ...info, documentId, frameId };
   }));
   const selected = frames.filter(Boolean).sort((first, second) => Number(second.canStop) - Number(first.canStop) ||
@@ -124,7 +136,7 @@ async function inspectTab(tabId, { playingOnly, findEmbedded = false } = {}, tre
   return selected;
 }
 
-async function start(tabId, { documentId, origin }, replaceSessionId, stats) {
+async function start(tabId, { documentId, origin }, replaceSessionId, stats, limits) {
   const target = { documentId };
   const response = await nativeRequest({
     action: 'start', owner: `${tabId}:${documentId}`, origin, replaceSessionId,
@@ -135,7 +147,7 @@ async function start(tabId, { documentId, origin }, replaceSessionId, stats) {
   streams.set(response.sessionId, registration);
   try {
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
-      sessionId: response.sessionId, playingOnly: true, stats: stats === true }, target);
+      sessionId: response.sessionId, playingOnly: true, stats: stats === true, limits }, target);
     if (!result || result.error) throw Error(result?.error || '播放器已改变，请重试。');
     return { status: result.status };
   } catch (error) {
@@ -176,6 +188,7 @@ async function followVideo(tracker, preferredTab) {
     const top = tree?.find(frame => frame.frameId === 0);
     if (!top || new URL(top.url).origin !== new URL(tab.url).origin) return;
     const preferences = await preferencesReady;
+    const limits = frameLimits(preferences.sourceLimits);
     const active = await nativeRequest({ action: 'status' });
     if (active.state === 'stopping') return;
     const current = tree.find(frame => active.owner === `${tab.id}:${frame.documentId}`);
@@ -184,15 +197,15 @@ async function followVideo(tracker, preferredTab) {
       const usable = await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-following' }, { documentId: current.documentId }).catch(() => false);
       if (usable) return;
     }
-    const candidate = await inspectTab(tab.id, { playingOnly: true }, tree);
+    const candidate = await inspectTab(tab.id, limits, { playingOnly: true }, tree);
     tracker.status = candidate.status || '正在等待可读取的视频。';
     if (!candidate.canStart && !candidate.corsRetry) return;
     if (!preferredTab && !(await chrome.tabs.query({ active: true, lastFocusedWindow: true })).some(front => front.id === tab.id)) return;
     if (candidate.corsRetry) {
-      await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-cors' }, { documentId: candidate.documentId });
+      await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-cors', limits }, { documentId: candidate.documentId });
       return;
     }
-    await start(tab.id, candidate, active.sessionId, preferences.showStats);
+    await start(tab.id, candidate, active.sessionId, preferences.showStats, limits);
   } catch (error) {
     tracker.status = error.message;
   } finally {
@@ -209,12 +222,27 @@ function wakeFollow() {
 
 async function handle(message) {
   const preferences = await preferencesReady;
-  if (message.type === 'preferences') return { enabled: preferences.enabled, showStats: preferences.showStats };
-  if (message.type === 'inspect') return inspectTab(message.tabId, { ...message, findEmbedded: true });
+  if (message.type === 'preferences') return { enabled: preferences.enabled, showStats: preferences.showStats, sourceLimits: preferences.sourceLimits };
+  if (message.type === 'inspect') return inspectTab(message.tabId, frameLimits(preferences.sourceLimits), { ...message, findEmbedded: true });
   if (message.type === 'status') {
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
     const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: error.message }));
-    return { ...active, enabled: preferences.enabled, following: !!(await followedSite(following, tab)), followStatus: following?.status };
+    return { ...active, enabled: preferences.enabled, sourceLimits: preferences.sourceLimits,
+      following: !!(await followedSite(following, tab)), followStatus: following?.status };
+  }
+  if (message.type === 'source-limits') {
+    const { resolution = preferences.sourceLimits.resolution, frameRate = preferences.sourceLimits.frameRate } = message;
+    if (!resolutionWidths.has(resolution) || !frameRates.has(frameRate)) throw Error('请选择有效的开启阈值。');
+    const sourceLimits = { resolution, frameRate };
+    await chrome.storage.local.set({ sourceLimits });
+    preferences.sourceLimits = sourceLimits;
+    const active = nativePort && await nativeRequest({ action: 'status' }).catch(() => null);
+    if (active?.owner) {
+      const [tabId, documentId] = active.owner.split(':');
+      await chrome.tabs.sendMessage(Number(tabId), { type: 'webvfg-frame-limits', limits: frameLimits(sourceLimits) }, { documentId }).catch(() => {});
+    }
+    if (following) wakeFollow();
+    return { sourceLimits };
   }
   if (message.type === 'follow') {
     const tab = await chrome.tabs.get(message.tabId);

@@ -12,8 +12,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 const [file, presentMon, output, fps = '30'] = process.argv.slice(2);
 const sourceFps = Number(fps);
 assert.ok(file && presentMon && output,
-  'Usage: node tools/measure-uplink.mjs <1080p.mp4> <PresentMon.exe> <new-report-dir> [source-fps]');
-assert.ok(Number.isInteger(sourceFps) && sourceFps >= 1 && sourceFps <= 45, 'Use an integer source frame rate up to 45 FPS.');
+  'Usage: node tools/measure-uplink.mjs <sample.mp4> <PresentMon.exe> <new-report-dir> [source-fps]');
+assert.ok(Number.isInteger(sourceFps) && sourceFps >= 1 && sourceFps <= 60, 'Use an integer source frame rate up to 60 FPS.');
 let extensionPath = fileURLToPath(new URL('../build/native-player/chrome-extension', import.meta.url));
 await stat(join(extensionPath, 'manifest.json')).catch(error => {
   if (error.code !== 'ENOENT') throw error;
@@ -226,6 +226,23 @@ ${append}`);
   await evaluate(session, `(() => { const video=document.querySelector('video'); video.volume=.05; void video.play(); })()`, true);
   if (checkPixels) await evaluate(session, `(${samplePixelHashes.toString()})()`);
   const menu = await popup();
+  const [width, height] = (await snapshot()).size;
+  const resolution = Math.max(Math.max(width, height) * 9 / 16, Math.min(width, height));
+  for (const [name, minimum] of [['resolution', resolution], ['frameRate', sourceFps]]) {
+    const selector = JSON.stringify(`#source-limits select[name="${name}"]`);
+    const value = await until(() => evaluate(menu, `(() => {
+      const select = document.querySelector(${selector});
+      if (!select || select.matches(':disabled')) return;
+      const option = [...select.options].find(option => Number(option.value) >= Math.max(Number(select.value), ${minimum}));
+      if (!option) throw Error('The sample exceeds the supported source limits.');
+      if (select.value !== option.value) {
+        select.value = option.value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return option.value;
+    })()`), `${name} options`);
+    await until(() => evaluate(menu, `document.querySelector(${selector} + ':not(:disabled)')?.value === ${JSON.stringify(value)}`), `saved ${name} threshold`);
+  }
   await until(() => evaluate(menu, "document.querySelector('#start')?.textContent==='增强当前视频' && !document.querySelector('#start').disabled"), 'enhance current video');
   const selection = await evaluate(menu, `Object.fromEntries([...document.querySelectorAll('input')].map(node=>[node.id,node.checked]))`);
   assert.deepEqual(selection, { stats: false });

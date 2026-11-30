@@ -2,6 +2,7 @@
 #include <boost/json/src.hpp>
 #include <boost/asio/thread_pool.hpp>
 
+#include "frame_limits.h"
 #include "frame_worker.h"
 
 #include <bcrypt.h>
@@ -29,9 +30,7 @@ using asio::ip::tcp;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-constexpr unsigned maxLongEdge = 2560;
-constexpr unsigned maxShortEdge = 1440;
-constexpr std::size_t maxPacket = maxLongEdge * maxShortEdge * 4 + 16;
+constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
 constexpr std::size_t inputHeaderSize = 12;
 constexpr std::size_t outputHeaderSize = 56;
 
