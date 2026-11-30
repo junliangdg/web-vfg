@@ -146,8 +146,9 @@ async function start(tabId, { documentId, origin }, replaceSessionId, stats, lim
     timeout: setTimeout(() => streams.delete(response.sessionId), 12000) };
   streams.set(response.sessionId, registration);
   try {
+    const direct = response.directTicket ? { port: response.port, ticket: response.directTicket } : undefined;
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
-      sessionId: response.sessionId, playingOnly: true, stats: stats === true, limits }, target);
+      sessionId: response.sessionId, direct, playingOnly: true, stats: stats === true, limits }, target);
     if (!result || result.error) throw Error(result?.error || '播放器已改变，请重试。');
     return { status: result.status };
   } catch (error) {

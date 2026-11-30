@@ -31,6 +31,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
+constexpr std::size_t socketReadChunk = 256 * 1024;
 constexpr std::size_t inputHeaderSize = 12;
 constexpr std::size_t outputHeaderSize = 56;
 
@@ -124,6 +125,10 @@ struct Input {
     bool text{};
     double arrived{};
     Clock::time_point received;
+    Clock::time_point readArmed, firstChunk, lastChunk;
+    std::size_t readChunks{};
+    double longestReadGap{};
+    json::array readGaps;
 };
 
 struct Output {
@@ -213,6 +218,13 @@ public:
                 output.stages.push_back(value >= 0 ? json::value(value) : json::value(nullptr));
             }
             output.stages.push_back(copied);
+            if (input.readChunks) {
+                const auto readSpan = std::chrono::duration<double, std::milli>(input.received - input.firstChunk).count();
+                const auto armedBeforeLast = std::chrono::duration<double, std::milli>(input.received - input.readArmed).count();
+                output.stages.push_back(json::object{{"readChunks", input.readChunks}, {"readSpanMs", readSpan},
+                    {"armedBeforeLastMs", armedBeforeLast}, {"maxChunkGapMs", input.longestReadGap},
+                    {"gaps", input.readGaps}});
+            }
             output.ingress = {pts, input.arrived, admitted};
         }
         return output;
@@ -263,7 +275,7 @@ private:
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
     Connection(beast::tcp_stream stream, asio::thread_pool& workers,
-               const std::filesystem::path& root, std::function<void()> closed)
+               const std::filesystem::path& root, std::function<void(bool)> closed)
         : socket_(std::move(stream)), deadline_(socket_.get_executor()), workers_(workers),
           processor_(root), closed_(std::move(closed)) {}
 
@@ -273,8 +285,10 @@ public:
         beast::error_code ignored;
         tcpSocket.set_option(tcp::no_delay(true), ignored);
         tcpSocket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ignored);
+        tcpSocket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ignored);
         socket_.set_option(ws::stream_base::timeout{4s, 30s, true});
         socket_.read_message_max(maxPacket);
+        socket_.auto_fragment(false);
         socket_.async_accept(request, [self = shared_from_this()](beast::error_code error) {
             if (error) self->close();
             else self->read();
@@ -289,19 +303,49 @@ public:
         beast::error_code ignored;
         beast::get_lowest_layer(socket_).socket().close(ignored);
         processor_.cancel();
-        closed_();
+        closed_(claimed_);
     }
+
+    bool claimed() const { return claimed_; }
 
 private:
     void read() {
         if (closedFlag_ || failing_ || reading_ || pending_) return;
         auto input = std::move(spare_);
         if (!input) input = std::make_shared<Input>();
+        if (traceSocketReads_) {
+            input->readArmed = Clock::now();
+            input->readChunks = 0;
+            input->longestReadGap = 0;
+            input->readGaps.clear();
+        }
         reading_ = true;
-        socket_.async_read(input->buffer, [self = shared_from_this(), input](beast::error_code error, std::size_t) {
-            self->reading_ = false;
+        readChunk(input);
+    }
+
+    void readChunk(const std::shared_ptr<Input>& input) {
+        if (input->buffer.size() == maxPacket) return close();
+        const auto chunk = input->buffer.prepare(std::min(socketReadChunk, maxPacket - input->buffer.size()));
+        socket_.async_read_some(chunk, [self = shared_from_this(), input](beast::error_code error, std::size_t size) {
             if (self->closedFlag_ || self->failing_) return;
             if (error) return self->close();
+            input->buffer.commit(size);
+            if (self->traceSocketReads_ && size) {
+                const auto completed = Clock::now();
+                if (input->readChunks++ == 0) input->firstChunk = completed;
+                else {
+                    const auto gap = std::chrono::duration<double, std::milli>(completed - input->lastChunk).count();
+                    input->longestReadGap = std::max(input->longestReadGap, gap);
+                    if (gap >= 2 && input->readGaps.size() < 32) {
+                        const auto offset = std::chrono::duration<double, std::milli>(completed - input->firstChunk).count();
+                        input->readGaps.emplace_back(json::array{offset, gap, input->buffer.size() - size, input->buffer.size()});
+                    }
+                }
+                input->lastChunk = completed;
+            }
+            if (!self->socket_.is_message_done()) return self->readChunk(input);
+            self->reading_ = false;
+            self->claimed_ = true;
             input->received = Clock::now();
             input->arrived = epoch();
             input->text = self->socket_.got_text();
@@ -412,7 +456,7 @@ private:
     asio::steady_timer deadline_;
     asio::thread_pool& workers_;
     FrameProcessor processor_;
-    std::function<void()> closed_;
+    std::function<void(bool)> closed_;
     std::shared_ptr<Input> pending_;
     std::shared_ptr<Input> spare_;
     std::queue<std::shared_ptr<Output>> outgoing_;
@@ -420,10 +464,12 @@ private:
     json::array ingress_;
     std::uint32_t packetId_{};
     bool closedFlag_{};
+    bool claimed_{};
     bool failing_{};
     bool processing_{};
     bool reading_{};
     bool writing_{};
+    const bool traceSocketReads_ = GetEnvironmentVariableW(L"WEBVFG_UPLINK_TRACE_SOCKET_READS", nullptr, 0) != 0;
 };
 
 class Host {
@@ -470,7 +516,7 @@ private:
     }
 
     struct Session {
-        std::string id, ticket, owner, origin;
+        std::string id, ticket, directTicket, owner, origin;
         Clock::time_point expiry;
         std::shared_ptr<Connection> connection;
     };
@@ -492,6 +538,13 @@ private:
                 {"sessionId", session_->id}, {"owner", session_->owner}};
     }
 
+    json::object connectionDetails() const {
+        auto reply = status();
+        reply["ticket"] = session_->ticket;
+        reply["directTicket"] = session_->directTicket;
+        return reply;
+    }
+
     json::object control(const json::object& message) {
         expire();
         const auto action = string(message, "action");
@@ -506,11 +559,8 @@ private:
         if (!pageOrigin(origin) || owner.empty() || owner.size() > 128)
             throw std::runtime_error("Invalid video document.");
         if (session_) {
-            if (!session_->connection && session_->owner == owner && session_->origin == origin) {
-                auto reply = status();
-                reply["ticket"] = session_->ticket;
-                return reply;
-            }
+            if (!session_->connection && session_->owner == owner && session_->origin == origin)
+                return connectionDetails();
             if (session_->id != string(message, "replaceSessionId")) {
                 auto reply = status();
                 reply["busy"] = true;
@@ -518,11 +568,9 @@ private:
             }
             stopSession();
         }
-        session_ = Session{randomHex(), randomHex(), std::string(owner), std::string(origin),
+        session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin),
                            Clock::now() + 12s, {}};
-        auto reply = status();
-        reply["ticket"] = session_->ticket;
-        return reply;
+        return connectionDetails();
     }
 
     struct Upgrade {
@@ -554,13 +602,26 @@ private:
         auto request = upgrade->parser.release();
         auto target = std::string_view(request.target());
         constexpr std::string_view prefix = "/frames?ticket=";
-        if (session_ && !session_->connection && ws::is_upgrade(request) && target.starts_with(prefix) &&
-            request[http::field::origin] == extension_ && sameTicket(target.substr(prefix.size()), session_->ticket)) {
-            const auto id = session_->id;
-            session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_,
-                [this, id] { if (session_ && session_->id == id) session_.reset(); });
-            session_->connection->start(std::move(request));
-            return;
+        if (session_ && Clock::now() < session_->expiry && ws::is_upgrade(request) && target.starts_with(prefix)) {
+            const auto ticket = target.substr(prefix.size());
+            const auto origin = request[http::field::origin];
+            const auto relay = origin == extension_ && sameTicket(ticket, session_->ticket);
+            const auto direct = !session_->connection && origin == session_->origin && !session_->directTicket.empty() &&
+                sameTicket(ticket, session_->directTicket);
+            if (direct || (relay && (!session_->connection || !session_->connection->claimed()))) {
+                if (auto idle = std::move(session_->connection)) idle->close();
+                session_->directTicket.clear();
+                const auto id = session_->id;
+                session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_,
+                    [this, id](bool claimed) {
+                        if (session_ && session_->id == id && session_->connection) {
+                            if (claimed) session_.reset();
+                            else session_->connection.reset();
+                        }
+                    });
+                session_->connection->start(std::move(request));
+                return;
+            }
         }
         auto reply = std::make_shared<http::response<http::empty_body>>(http::status::forbidden, request.version());
         reply->keep_alive(false);

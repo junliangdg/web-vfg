@@ -12,8 +12,14 @@ import { setTimeout as wait } from 'node:timers/promises';
 const [file, presentMon, output, fps = '30'] = process.argv.slice(2);
 const sourceFps = Number(fps);
 assert.ok(file && presentMon && output,
-  'Usage: node tools/measure-uplink.mjs <sample.mp4> <PresentMon.exe> <new-report-dir> [source-fps]');
+  'Usage: node tools/measure-uplink.mjs <sample.mp4|YouTube watch URL> <PresentMon.exe> <new-report-dir> [source-fps]');
 assert.ok(Number.isInteger(sourceFps) && sourceFps >= 1 && sourceFps <= 60, 'Use an integer source frame rate up to 60 FPS.');
+const watch = URL.parse(file);
+const youtube = watch?.origin === 'https://www.youtube.com' && watch.pathname === '/watch' && watch.searchParams.has('v');
+const heightTarget = Number(process.env.WEBVFG_BENCH_HEIGHT ?? 1440);
+assert.ok(!youtube || [1080, 1440, 2160].includes(heightTarget), 'Invalid YouTube resolution target.');
+const source = youtube ? '#movie_player video.html5-main-video:not([data-web-vfg])' : 'video:not([data-web-vfg])';
+const selectSource = `document.querySelector(${JSON.stringify(source)})`;
 let extensionPath = fileURLToPath(new URL('../build/native-player/chrome-extension', import.meta.url));
 await stat(join(extensionPath, 'manifest.json')).catch(error => {
   if (error.code !== 'ENOENT') throw error;
@@ -22,16 +28,30 @@ await stat(join(extensionPath, 'manifest.json')).catch(error => {
 const dir = resolve(output);
 await mkdir(dir);
 const checkPixels = process.env.WEBVFG_UPLINK_VERIFY_PIXELS === '1';
+const sampleNv12 = process.env.WEBVFG_UPLINK_SAMPLE_NV12 === '1';
 const traceMse = process.env.WEBVFG_MSE_TRACE === '1';
+const traceChrome = process.env.WEBVFG_UPLINK_CHROME_TRACE === '1';
+const traceTasks = traceChrome && process.env.WEBVFG_UPLINK_TRACE_TASK_FLOW === '1';
+const traceNetwork = traceChrome || process.env.WEBVFG_UPLINK_NETLOG === '1';
+const unguardedReadback = process.env.WEBVFG_UPLINK_UNGUARDED_READBACK === '1';
+const deferredSend = process.env.WEBVFG_UPLINK_DEFER_SEND === '1';
 const leadOverride = process.env.WEBVFG_MSE_TARGET_MS;
 const startupOverride = process.env.WEBVFG_MSE_STARTUP_MS;
+const benchmarkTransport = process.env.WEBVFG_BENCH_TRANSPORT;
+const expectedTransport = benchmarkTransport ?? 'direct';
+assert.ok(!benchmarkTransport || ['direct', 'transferable', 'relay'].includes(benchmarkTransport), 'Invalid benchmark transport.');
+assert.ok(youtube || expectedTransport === 'direct', 'Local loopback playback always tries direct first.');
+assert.ok(!deferredSend || expectedTransport === 'direct', 'Deferred send requires direct transport.');
 assert.ok(!(checkPixels && traceMse), 'Pixel and MSE trace diagnostics must run separately.');
+assert.ok(!traceChrome || (youtube && !checkPixels && !traceMse && !sampleNv12 && expectedTransport === 'direct'),
+  'Chrome uplink tracing requires its own direct YouTube run.');
+assert.ok(!sampleNv12 || (youtube && !checkPixels && !traceMse), 'NV12 sampling requires its own YouTube run.');
 for (const value of [leadOverride, startupOverride]) {
   assert.ok(value === undefined || (/^\d+$/.test(value) && Number(value) <= 100),
     'MSE test overrides require an integer from 0 to 100 ms.');
 }
-const { size } = await stat(file);
-const server = createServer((request, response) => {
+const size = youtube ? undefined : (await stat(file)).size;
+const server = youtube ? undefined : createServer((request, response) => {
   if (request.url !== '/sample.mp4') {
     response.setHeader('Content-Type', 'text/html');
     return response.end('<!doctype html><title>Web VFG benchmark</title><video controls playsinline src="/sample.mp4" style="display:block;width:960px;height:540px;object-fit:contain"></video>');
@@ -50,14 +70,19 @@ const server = createServer((request, response) => {
   response.on('close', () => stream.destroy());
   stream.pipe(response);
 });
-await new Promise(ready => server.listen(0, '127.0.0.1', ready));
-const url = `http://127.0.0.1:${server.address().port}/`;
+if (server) await new Promise(ready => server.listen(0, '127.0.0.1', ready));
+const url = youtube ? `https://www.youtube.com/watch?v=${encodeURIComponent(watch.searchParams.get('v'))}` : `http://127.0.0.1:${server.address().port}/`;
 const chrome = spawn(`${process.env.ProgramFiles}/Google/Chrome/Application/chrome.exe`, [
   '--no-first-run', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
   '--disable_vp_super_resolution', '--disable_vp_auto_hdr',
+  ...(traceNetwork ? [`--log-net-log=${join(dir, 'chrome-netlog.json')}`] : []),
+  ...(youtube ? ['--lang=en-US'] : []),
   `--user-data-dir=${join(dir, 'chrome-profile')}`, 'about:blank',
-], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: checkPixels ? { ...process.env,
-  WEBVFG_INGRESS_TRACE: dir, WEBVFG_INGRESS_HASH: '1', WEBVFG_HEVC_REFERENCE: join(dir, 'before-nvenc.nv12') } : process.env });
+], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env,
+  ...(checkPixels && { WEBVFG_INGRESS_TRACE: dir, WEBVFG_INGRESS_HASH: '1', WEBVFG_HEVC_REFERENCE: join(dir, 'before-nvenc.nv12') }),
+  ...(traceNetwork && { WEBVFG_UPLINK_TRACE_SOCKET_READS: '1' }),
+} });
+const chromeClosed = once(chrome, 'close');
 chrome.stdio[3].on('error', () => {});
 const pending = new Map();
 const observers = new Map();
@@ -90,12 +115,13 @@ function command(method, params = {}, sessionId) {
     chrome.stdio[3].write(JSON.stringify({ id: current, method, params, sessionId }) + '\0');
   });
 }
-async function until(check, label) {
-  for (let attempt = 0; attempt < 85; ++attempt) {
+async function until(check, label, timeout = 12750) {
+  const deadline = Date.now() + timeout;
+  do {
     const result = await check();
     if (result) return result;
     await wait(150);
-  }
+  } while (Date.now() < deadline);
   throw Error(`Timed out waiting for ${label}`);
 }
 const attach = async targetId => (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
@@ -115,6 +141,61 @@ async function click(session, selector) {
 }
 const qpc = () => Number(process.hrtime.bigint()) / 1e6;
 const csv = join(dir, 'present.csv');
+
+async function youtubeSource(session) {
+  const js = (expression, gesture) => evaluate(session, expression, gesture);
+  const player = "document.querySelector('#movie_player')";
+  await until(async () => js(`(() => {
+    const reject = [...document.querySelectorAll('button')].find(button => button.offsetWidth && /reject all|拒绝全部/i.test(button.textContent));
+    if (reject) { reject.click(); return false; }
+    const video = ${selectSource}, player = ${player};
+    if (player?.classList.contains('ad-showing')) {
+      document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button-modern')?.click();
+      return false;
+    }
+    if (video?.paused) void video.play().catch(() => {});
+    return video?.readyState >= 2 && player?.getAvailableQualityLevels?.().length > 0;
+  })()`, true), 'YouTube content after consent or ad', 45000);
+  const rect = await js(`${player}.getBoundingClientRect().toJSON()`);
+  await command('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x + rect.width / 2, y: rect.y + rect.height - 15 }, session);
+  await js("document.querySelector('.ytp-settings-button').click()", true);
+  const items = "[...document.querySelectorAll('.ytp-settings-menu .ytp-menuitem')].filter(row => row.offsetWidth)";
+  const chosen = await until(() => js(`(() => {
+    const row = ${items}.find(row => /quality|画质|畫質|品質/i.test(row.querySelector('.ytp-menuitem-label')?.textContent));
+    if (!row) return false;
+    row.click();
+    return true;
+  })()`), 'YouTube quality menu');
+  assert.ok(chosen);
+  const options = await until(() => js(`(() => {
+    const labels = ${items}.map(row => row.innerText.trim().replace(/\\s+/g, ' '));
+    return labels.some(label => /\\d+p/i.test(label)) && labels;
+  })()`), 'YouTube quality choices');
+  await writeFile(join(dir, 'youtube-tracks.json'), JSON.stringify({ title: await js('document.title'), options }, null, 2));
+  console.log('YouTube quality:', options.join(' | '));
+  const pattern = sourceFps === 60 ? `^${heightTarget}p\\s*60\\b` : `^${heightTarget}p(?!\\s*(?:50|60)\\b)`;
+  const option = options.find(label => new RegExp(pattern, 'i').test(label));
+  assert.ok(option, `No YouTube ${heightTarget}p${sourceFps} track (menu: ${options.join(', ')}).`);
+  await js(`${items}.find(row => row.innerText.trim().replace(/\\s+/g, ' ') === ${JSON.stringify(option)}).click()`, true);
+  await until(() => js(`(() => {const video = ${selectSource}; return video?.videoHeight === ${heightTarget} && !video.paused &&
+    !video.mediaKeys && video.readyState >= 3 && !${player}.classList.contains('ad-showing');})()`), `playing YouTube ${option}`, 35000);
+  await js(`${selectSource}.volume = .05`);
+  const observed = await js(`new Promise(resolve => {
+    const video = ${selectSource};
+    const intervals = [];
+    let last;
+    function observe(now, meta) {
+      if (last && meta.mediaTime > last.mediaTime) intervals.push((meta.mediaTime - last.mediaTime) /
+        Math.max(1, meta.presentedFrames - last.presentedFrames));
+      last = meta;
+      if (intervals.length < 30) video.requestVideoFrameCallback(observe);
+      else resolve(1 / intervals.sort((first, second) => first - second)[Math.floor(intervals.length / 2)]);
+    }
+    video.requestVideoFrameCallback(observe);
+  })`);
+  console.log(`Locked ${option}, source cadence ${observed.toFixed(2)} FPS`);
+  assert.ok(Math.abs(observed / sourceFps - 1) < .03, 'The selected YouTube track does not have the requested frame rate.');
+}
 
 function samplePixelHashes() {
   const reader = VideoFrame.prototype.copyTo;
@@ -155,12 +236,31 @@ try {
   const version = await command('Browser.getVersion');
   const gpuInfo = (await command('SystemInfo.getInfo')).gpu;
   for (const feature of ['disable_vp_super_resolution', 'disable_vp_auto_hdr']) assert.ok(gpuInfo.driverBugWorkarounds.includes(feature));
-  if (checkPixels || leadOverride !== undefined || startupOverride !== undefined) {
+  if (checkPixels || sampleNv12 || deferredSend || unguardedReadback || leadOverride !== undefined || startupOverride !== undefined) {
     const instrumented = join(dir, 'test-extension');
     await cp(extensionPath, instrumented, { recursive: true });
     extensionPath = instrumented;
     const playerPath = join(extensionPath, 'frame-player.js');
     let player = await readFile(playerPath, 'utf8');
+    if (unguardedReadback) {
+      const marker = 'const protectUplinkReadback = true;';
+      assert.ok(player.includes(marker));
+      player = player.replace(marker, 'const protectUplinkReadback = false;');
+    }
+    if (deferredSend) {
+      const setup = '    let waitingInput, readyInput;';
+      const drain = '        copying = false;\n        drainCapture();';
+      assert.ok(player.includes(setup) && player.includes(drain));
+      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        copying = false;
+        if (!globalThis.scheduler || stream.transport !== 'direct') drainCapture();
+        else if (!captureDrainPosted) {
+          captureDrainPosted = true;
+          scheduler.postTask(() => {
+            captureDrainPosted = false;
+            drainCapture();
+          }, { priority: 'user-blocking', signal: listeners.signal }).catch(() => { captureDrainPosted = false; });
+        }`);
+    }
     if (leadOverride !== undefined) {
       const marker = /const asyncHevcTargetLeadMs = \d+;/;
       assert.match(player, marker);
@@ -171,26 +271,43 @@ try {
       assert.match(player, marker);
       player = player.replace(marker, `const asyncHevcStartupMs = ${Number(startupOverride)};`);
     }
+    const send = '    function sendInput({ input, packet, formatFlags, copiedAt, measure, timings }) {';
+    const marker = '        stream.send(packet);';
     if (checkPixels) {
-      const marker = '        pending.push(input);';
-      assert.ok(player.includes(marker));
+      assert.ok(player.includes(send) && player.includes(marker));
       const append = '      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, hevcDuration / 90000);';
       assert.ok(player.includes(append));
-      player = player.replace(marker, `        const hashes = JSON.parse(outputVideo.dataset.inputHashes || '[]');
-        if (nv12 && hashes.length < 24) {
-          const digest = await crypto.subtle.digest('SHA-256', destination);
-          hashes.push([Math.round(pts * 1000), Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')]);
-          outputVideo.dataset.inputHashes = JSON.stringify(hashes);
+      player = player.replace(send, `    const inputHashes = [];
+${send}`).replace(marker, `        if (formatFlags === 2 && inputHashes.length < 24) {
+          inputHashes.push(crypto.subtle.digest('SHA-256', new Uint8Array(packet, inputPrefix)).then(digest =>
+            [Math.round(input.pts * 1000), Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')]));
+          if (inputHashes.length === 24) Promise.all(inputHashes).then(hashes => {
+            outputVideo.dataset.inputHashes = JSON.stringify(hashes);
+          });
         }
 ${marker}`).replace(append, `        const ticks = JSON.parse(outputVideo.dataset.outputTicks || '[]');
         if (ticks.length < 32) outputVideo.dataset.outputTicks = JSON.stringify([...ticks, ...hevcEntries.map(entry => entry.tick)].slice(0, 32));
 ${append}`);
     }
+    if (sampleNv12) {
+      assert.ok(player.includes(send) && player.includes(marker));
+      player = player.replace(send, `    const nv12Samples = [];
+${send}`).replace(marker, `        if (formatFlags === 2 && input.pts >= 16000 && input.pts < 24000 && nv12Samples.length < 32) {
+          nv12Samples.push({ pts: input.pts, bytes: new Blob([new Uint8Array(packet, inputPrefix)]) });
+        } else if (input.pts >= 24000 && nv12Samples.length && !outputVideo.dataset.nv12Frames) {
+          outputVideo.dataset.nv12Frames = JSON.stringify(nv12Samples.map(({ pts, bytes }) => [pts, URL.createObjectURL(bytes)]));
+        }
+${marker}`);
+    }
     await writeFile(playerPath, player);
   }
   const { id: extension } = await command('Extensions.loadUnpacked', { path: extensionPath });
-  const tab = await command('Target.createTarget', { url, forTab: true });
-  const page = await until(async () => (await command('Target.getTargets')).targetInfos.find(target => target.type === 'page' && target.url === url), 'sample tab');
+  const loopbackPermission = youtube ? (expectedTransport === 'direct' ? 'granted' : 'denied') : undefined;
+  if (youtube) await command('Browser.setPermission', { origin: watch.origin,
+    permission: { name: 'loopback-network' }, setting: loopbackPermission });
+  const tabUrl = youtube ? 'about:blank#webvfg-benchmark' : url;
+  const tab = await command('Target.createTarget', { url: tabUrl, forTab: true });
+  const page = await until(async () => (await command('Target.getTargets')).targetInfos.find(target => target.type === 'page' && target.url === tabUrl), 'sample tab');
   const session = await attach(page.targetId);
   const { windowId } = await command('Browser.getWindowForTarget', { targetId: tab.targetId });
   await command('Browser.setWindowBounds', { windowId, bounds: { windowState: 'maximized' } });
@@ -205,11 +322,13 @@ ${append}`);
     throw Error('The test Chrome must own the visible foreground window');
   }
   const snapshot = () => evaluate(session, `(() => {
-    const source=document.querySelector('video:not([data-web-vfg])'), out=document.querySelector('[data-web-vfg]');
+    const source=${selectSource}, out=document.querySelector('[data-web-vfg]');
     out?.dispatchEvent(new Event('webvfg-measure'));
     const q=source.getVideoPlaybackQuality();
     return { now:performance.now(), pts:source.currentTime, src:source.currentSrc, audio:source.webkitAudioDecodedByteCount,
-      controls:source.controls, muted:source.muted, visibility:document.visibilityState, size:[source.videoWidth,source.videoHeight],
+      controls:source.controls || ${youtube} && !!document.querySelector('.ytp-play-button'), muted:source.muted,
+      sourceReady:source.readyState, ad:document.querySelector('#movie_player')?.classList.contains('ad-showing'),
+      visibility:document.visibilityState, size:[source.videoWidth,source.videoHeight],
       sourceQuality:{total:q.totalVideoFrames,dropped:q.droppedVideoFrames}, visible:out?.dataset.sourcePictureSuppressed==='true',
       status:document.documentElement.dataset.webVfgLastStatus, report:JSON.parse(out?.dataset.report||'null') };
   })()`);
@@ -221,9 +340,28 @@ ${append}`);
   }
   await command('Media.enable', {}, session);
   await command('Page.bringToFront', {}, session);
+  if (youtube) {
+    const navigation = await command('Page.navigate', { url }, session);
+    assert.ok(!navigation.errorText, navigation.errorText);
+  }
   await foreground(true);
-  await until(() => evaluate(session, 'document.querySelector("video").readyState >= 2'), 'source decoder');
-  await evaluate(session, `(() => { const video=document.querySelector('video'); video.volume=.05; void video.play(); })()`, true);
+  if (youtube) {
+    await youtubeSource(session);
+    assert.equal(await evaluate(session,
+      "navigator.permissions.query({ name: 'loopback-network' }).then(permission => permission.state)"), loopbackPermission);
+    if (expectedTransport === 'relay') await evaluate(session, `(() => {
+      const selector = 'iframe[src^="chrome-extension://"][src$="/frame-relay.html"]';
+      const policy = document.createElement('meta');
+      policy.httpEquiv = 'Content-Security-Policy';
+      policy.content = "frame-src 'none'";
+      document.head.append(policy);
+      new MutationObserver(() => document.querySelectorAll(selector).forEach(frame => frame.remove()))
+        .observe(document.documentElement, { childList: true, subtree: true });
+    })()`);
+  } else {
+    await until(() => evaluate(session, `${selectSource}?.readyState >= 2`), 'source decoder');
+    await evaluate(session, `(() => { const video=${selectSource}; video.volume=.05; void video.play(); })()`, true);
+  }
   if (checkPixels) await evaluate(session, `(${samplePixelHashes.toString()})()`);
   const menu = await popup();
   const [width, height] = (await snapshot()).size;
@@ -248,22 +386,36 @@ ${append}`);
   assert.deepEqual(selection, { stats: false });
   await click(menu, '#start');
   await command('Page.bringToFront', {}, session);
-  await command('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1030, y: 700 }, session);
+  const viewport = await evaluate(session, '[innerWidth, innerHeight]');
+  await command('Input.dispatchMouseEvent', { type: 'mouseMoved', x: viewport[0] - 15, y: viewport[1] - 15 }, session);
   await until(async () => {
     const state = await snapshot();
     if (state.status) throw Error(state.status);
     return state.visible;
-  }, 'HEVC output');
+  }, 'HEVC output', youtube ? 30000 : undefined);
+  const transport = (await snapshot()).report.transport;
+  console.log('HEVC output:', transport);
+  assert.equal(transport, expectedTransport);
   await foreground(true);
+  if (youtube) {
+    await evaluate(session, `${selectSource}.currentTime = 9`);
+    await until(async () => {
+      const state = await snapshot();
+      return state.visible && !state.ad && state.sourceReady >= 3 && state.pts >= 12;
+    }, 'steady YouTube playback after seek', 30000);
+  }
   await evaluate(session, "document.querySelector('[data-web-vfg]').dispatchEvent(new Event('webvfg-profile'))");
-  await until(() => evaluate(session, "document.querySelector('video:not([data-web-vfg])').currentTime >= 4.8"), 'steady source segment');
+  await until(() => evaluate(session, `${selectSource}.currentTime >= ${youtube ? 15 : 4.8}`), 'steady source segment');
   const processes = (await command('SystemInfo.getProcessInfo')).processInfo;
   const gpuPid = processes.find(process => process.type === 'GPU').id;
   let traceComplete, anchor;
-  if (traceMse) {
+  if (traceMse || traceChrome) {
     traceComplete = new Promise(done => observers.set('Tracing.tracingComplete', done));
-    await command('Tracing.start', { categories: 'media,gpu,blink.user_timing', transferMode: 'ReturnAsStream' });
-    anchor = await evaluate(session, "performance.mark('webvfg-mse-clock').startTime");
+    await command('Tracing.start', { traceConfig: { recordMode: 'recordUntilFull', traceBufferSizeInKb: 262144,
+      includedCategories: traceChrome ? ['toplevel', 'netlog', 'mojom', 'ipc', 'devtools.timeline', 'blink.user_timing',
+        ...(traceTasks ? ['toplevel.flow'] : [])] :
+        ['media', 'gpu', 'blink.user_timing'] }, transferMode: 'ReturnAsStream' });
+    anchor = await evaluate(session, `performance.mark('${traceChrome ? 'webvfg-uplink-clock' : 'webvfg-mse-clock'}').startTime`);
   }
   const start = await snapshot();
   const fromQpc = qpc();
@@ -277,6 +429,23 @@ ${append}`);
   }
   const untilQpc = qpc();
   const finish = await snapshot();
+  if (sampleNv12) {
+    const samples = await evaluate(session, "JSON.parse(document.querySelector('[data-web-vfg]').dataset.nv12Frames || '[]')");
+    assert.equal(samples.length, 32);
+    const bytes = [];
+    for (const [pts, url] of samples) {
+      const parts = await evaluate(session, `(async () => {
+        const bytes = new Uint8Array(await (await fetch(${JSON.stringify(url)})).arrayBuffer());
+        const parts = [];
+        for (let offset = 0; offset < bytes.length; offset += 262144) parts.push(bytes.subarray(offset, offset + 262144).toBase64());
+        URL.revokeObjectURL(${JSON.stringify(url)});
+        return parts;
+      })()`);
+      bytes.push(...parts.map(part => Buffer.from(part, 'base64')));
+    }
+    await writeFile(join(dir, 'source.nv12'), Buffer.concat(bytes));
+    await writeFile(join(dir, 'source-pts.json'), JSON.stringify(samples.map(([pts]) => pts)));
+  }
   await foreground();
   if (traceComplete) {
     await command('Tracing.end');
@@ -289,25 +458,31 @@ ${append}`);
       chunks.push(part.base64Encoded ? Buffer.from(part.data, 'base64') : Buffer.from(part.data));
     } while (!part.eof);
     await command('IO.close', { handle: stream });
-    await writeFile(join(dir, 'mse-trace.json'), Buffer.concat(chunks));
+    await writeFile(join(dir, traceChrome ? 'chrome-uplink-trace.json' : 'mse-trace.json'), Buffer.concat(chunks));
   }
   const hashes = checkPixels ? await evaluate(session, `(() => {const data=document.querySelector('[data-web-vfg]').dataset;
     return { input:JSON.parse(data.inputHashes), ticks:JSON.parse(data.outputTicks), output:window.outputHashes };})()`) : undefined;
-  await writeFile(join(dir, 'run.json'), JSON.stringify({ version, sourceFps, url, selection, gpuPid, fromQpc, untilQpc,
-    anchor, leadOverride: leadOverride === undefined ? null : Number(leadOverride),
+  await writeFile(join(dir, 'run.json'), JSON.stringify({ version, sourceFps, url, sample: youtube ? url : resolve(file), selection, gpuPid, fromQpc, untilQpc,
+    sourceWindow: youtube ? [16, 24] : undefined, expectedTransport, loopbackPermission,
+    anchor: traceMse ? anchor : undefined, chromeUplinkAnchor: traceChrome ? anchor : undefined, deferredSend, unguardedReadback,
+    leadOverride: leadOverride === undefined ? null : Number(leadOverride),
     startupOverride: startupOverride === undefined ? null : Number(startupOverride), media, start, finish }));
   assert.equal(finish.status, undefined);
   assert.equal(finish.report.settings.pixelFormat, 'hevc-lossless');
   assert.equal(finish.report.settings.asyncUplink, true);
   assert.ok(Math.abs(finish.report.nominalSourceFps / sourceFps - 1) < .03, 'The measured source frame rate must match the argument.');
   if (leadOverride !== undefined) assert.equal(Math.round(finish.report.media.targetLeadMs), Number(leadOverride));
-  assert.equal(finish.report.transport, 'transferable');
-  assert.deepEqual(finish.size, [1920, 1080]);
+  assert.equal(finish.report.transport, expectedTransport);
+  assert.deepEqual(finish.size, start.size);
+  if (youtube) {
+    assert.deepEqual(finish.size, [heightTarget * 16 / 9, heightTarget]);
+    assert.ok(start.pts < 16 && finish.pts >= 24 && !start.ad && !finish.ad, 'The YouTube run did not cover the fixed media window.');
+  }
   assert.equal(finish.src, start.src);
   assert.equal(finish.visibility, 'visible');
   assert.ok(start.visible && finish.visible && finish.controls && !finish.muted && finish.audio > start.audio);
   assert.equal(finish.report.counters.nv12Inputs - start.report.counters.nv12Inputs, finish.report.counters.sent - start.report.counters.sent);
-  for (const codec of ['h264', 'hevc']) {
+  for (const codec of youtube ? ['hevc'] : ['h264', 'hevc']) {
     assert.ok(Object.values(media).some(player => player.kVideoDecoderName === 'D3D11VideoDecoder' &&
       JSON.parse(player.kVideoTracks ?? '[]').some(track => track.codec === codec)), `${codec} must use D3D11 hardware decode`);
   }
@@ -345,9 +520,16 @@ ${append}`);
     console.log(`${hashes.input.length} byte-identical input NV12 frames; ${sameTick} HEVC output frames match by PTS, ${comparisons.length - sameTick} match only the next frame`);
   }
   console.log(`Saved ${join(dir, 'run.json')}`);
+} catch (error) {
+  await writeFile(join(dir, 'failure.txt'), error.stack);
+  throw error;
 } finally {
   if (etw?.exitCode === null) etw.kill();
-  await command('Browser.close').catch(() => chrome.kill());
-  server.closeAllConnections();
-  server.close();
+  try {
+    await command('Browser.close').catch(() => chrome.kill());
+    if (traceNetwork) await chromeClosed;
+  } finally {
+    server?.closeAllConnections();
+    server?.close();
+  }
 }

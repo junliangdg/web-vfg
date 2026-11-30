@@ -153,37 +153,42 @@ FrameMp4::FrameMp4(unsigned width, unsigned height, std::span<const std::uint8_t
 }
 
 FrameBytes FrameMp4::fragment(std::span<const FrameBytes> frames, std::uint32_t duration, std::size_t prefixBytes) {
-    Boxes samples;
-    Boxes entries;
-    for (const auto& frame : frames) {
-        const auto start = samples.data.size();
-        bool key = false;
-        annexB(frame, [&](int kind, auto nal) {
-            if (kind >= 32 && kind <= 34) return;
-            key = key || (kind >= 16 && kind <= 23);
-            samples.number(nal.size());
-            samples.bytes(nal);
-        });
-        if (samples.data.size() == start) throw std::runtime_error("Empty HEVC access unit.");
-        entries.number(duration);
-        entries.number(samples.data.size() - start);
-        entries.number(key ? 0x02000000 : 0x01010000);
-    }
     Boxes mp4;
+    auto capacity = prefixBytes + 96 + frames.size() * 12;
+    for (const auto& frame : frames) capacity += frame.size();
+    mp4.data.reserve(capacity);
     mp4.data.resize(prefixBytes);
-    std::size_t dataOffset{};
+    std::size_t dataOffset{}, entryOffset{};
     mp4.box("moof", [&] {
         mp4.full("mfhd", 0, [&] { mp4.number(++number_); });
         mp4.box("traf", [&] {
             mp4.full("tfhd", 0x020000, [&] { mp4.number(1); });
             mp4.full("tfdt", 0x01000000, [&] { mp4.number(time_, 8); });
             mp4.full("trun", 0x701, [&] {
-                mp4.number(frames.size()); dataOffset = mp4.data.size(); mp4.number(0); mp4.bytes(entries.data);
+                mp4.number(frames.size()); dataOffset = mp4.data.size(); mp4.number(0);
+                entryOffset = mp4.data.size();
+                mp4.zeros(frames.size() * 12);
             });
         });
     });
     mp4.replaceWord(dataOffset, static_cast<std::uint32_t>(mp4.data.size() - prefixBytes + 8));
-    mp4.box("mdat", [&] { mp4.bytes(samples.data); });
+    mp4.box("mdat", [&] {
+        for (const auto& frame : frames) {
+            const auto start = mp4.data.size();
+            bool key = false;
+            annexB(frame, [&](int kind, auto nal) {
+                if (kind >= 32 && kind <= 34) return;
+                key = key || (kind >= 16 && kind <= 23);
+                mp4.number(nal.size());
+                mp4.bytes(nal);
+            });
+            if (mp4.data.size() == start) throw std::runtime_error("Empty HEVC access unit.");
+            mp4.replaceWord(entryOffset, duration);
+            mp4.replaceWord(entryOffset + 4, static_cast<std::uint32_t>(mp4.data.size() - start));
+            mp4.replaceWord(entryOffset + 8, key ? 0x02000000 : 0x01010000);
+            entryOffset += 12;
+        }
+    });
     time_ += duration * frames.size();
     return std::move(mp4.data);
 }

@@ -35,6 +35,8 @@ jobs:
           }
           node tools/check-mvp-policy.mjs
           if ($LASTEXITCODE) { throw 'MVP source policy or saved settings regression.' }
+          node tools/check-frame-pipeline.mjs
+          if ($LASTEXITCODE) { throw 'Frame transport or readback queue regression.' }
           python -m py_compile tools/install-vfg-runtime.py
           if ($LASTEXITCODE) { throw 'Invalid VFG runtime preparation script.' }
       - name: Build offline Windows package with VFG runtime

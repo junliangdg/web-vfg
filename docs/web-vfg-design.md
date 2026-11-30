@@ -12,8 +12,8 @@
 
 | 组件 | 职责 |
 | --- | --- |
-| [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。内容脚本用 `requestVideoFrameCallback` 记录媒体时间戳，再用 `VideoFrame.copyTo()` 异步读回。兼容的 BT.709 源优先保留 NV12 或 I420，其余可读 SDR 源走 RGBA。扩展 iframe 通过可转移的 `ArrayBuffer` 中继帧，受站点限制时改用扩展 Port。 |
-| [C++ Host](../src/native_host.cpp) | `webvfg-native-host.exe` 用 Boost.Beast 在 IPv4 回环建立 WebSocket，校验扩展来源与会话短效票据。Host 收帧后写共享内存，经管道通知 GPU Worker。收到 HEVC 码流后封装为 fMP4，并沿同一 WebSocket 回传。 |
+| [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。内容脚本用 `requestVideoFrameCallback` 记录媒体时间戳，再用 `VideoFrame.copyTo()` 异步读回。兼容的 BT.709 源优先保留 NV12 或 I420，其余可读 SDR 源走 RGBA。优先直连本机双向 WebSocket；站点未授予回环访问权限或握手失败时回退到可转移 `ArrayBuffer` 的扩展 iframe，最后使用扩展 Port。 |
+| [C++ Host](../src/native_host.cpp) | `webvfg-native-host.exe` 用 Boost.Beast 在 IPv4 回环建立 WebSocket，按连接方式校验当前视频文档或扩展的 Origin 与各自的短效票据。Host 收帧后写共享内存，经管道通知 GPU Worker。收到 HEVC 码流后封装为 fMP4，并沿同一 WebSocket 回传。 |
 | [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 从共享内存取帧并上传 D3D11，用 CUDA 互操作调用 NVIDIA Maxine VFG。连续输入可输出中间帧和当前帧，画面间断时重置帧对。D3D11 在 GPU 上把结果转换为全范围 BT.709 NV12，NVENC 直接编码该纹理。 |
 | [网页回显](../chrome-extension/frame-player.js) | 扩展将 fMP4 片段追加到 MSE，由页面内独立静音 `<video>` 播放。显示增强画面时隐藏原视频的画面区域，原元素继续提供音频、控件和媒体时钟。 |
 
@@ -23,7 +23,9 @@
 
 扩展在已获授权的文档和开放 Shadow DOM 中，按可见面积和播放状态选取视频。连续源帧的媒体时间戳和呈现序号用于判断帧率。Host 同时接受一个增强会话。播放器重建后扩展尝试重绑，分辨率变化后重新配置编码器、fMP4 初始化段和 MSE。
 
-页面最多保留一张等待帧和一次读回。后台收齐、校验并写完共享内存后立即发送 `accepted`，释放上行额度。Host 同时允许一组正在处理和一组已收齐等待，输出可与下一组接收重叠。页面分别限制未确认的上行和未收到结果的请求，必要时丢弃过期等待帧。GPU Worker 超时后由 Host 终止并结束会话，扩展恢复原画面。
+页面最多保留一张等待读回的源帧、一次正在进行的读回和一个已读回的待发送包。待发送槽有空时，单路读回不等待上行额度；发送仍受额度约束，过期或失效的等待帧会丢弃。后台收齐、校验并写完共享内存后立即发送 `accepted`，释放上行额度。Host 同时允许一组正在处理和一组已收齐等待，输出可与下一组接收重叠。GPU Worker 超时后由 Host 终止并结束会话，扩展恢复原画面。
+
+Host 分块接收但只提交完整的 WebSocket 消息。回显直接把 HEVC 样本写入最终 fMP4 缓冲区，每组作为一条 WebSocket 消息发送；TCP 缓冲调优不改变消息边界或应用层队列上限。
 
 播放器容器全屏时对齐增强画面。原生 `<video>` 全屏或画中画期间显示原画面，退出后尝试继续增强。
 
@@ -83,5 +85,9 @@ $sample = 'D:\videos\sample-1080p30.mp4'
 node tools/measure-uplink.mjs $sample build/sdk-cache/PresentMon-2.6.0-x64.exe build/mvp-1080p30
 node tools/summarize-uplink.mjs build/mvp-1080p30
 ```
+
+也可传入 YouTube `watch` URL，在同一视频上做 A/B。默认锁定 1440p，测量前验证源帧率；`WEBVFG_BENCH_TRANSPORT=direct` 在独立测试配置中授予回环权限，`transferable` 撤回该权限，`relay` 另外阻止新 iframe 以验证 Port 回退。各组使用新报告目录，源帧接纳和传输延迟统计使用同一段媒体时间。
+
+用 `WEBVFG_MSE_TRACE=1` 额外记录 Chrome 媒体追踪。汇总按 HEVC 时间戳及显示提交匹配源帧、回包、MSE 追加、`waiting` 与 PresentMon 实显；不能可靠匹配的帧不用于逐帧归因。2K30 直连使用 100 ms 播放缓冲以吸收传输抖动，代价是更高的取帧到回显延迟。
 
 源码构建还可用 `WEBVFG_UPLINK_VERIFY_PIXELS=1` 单独核对 NV12 上行与无损 HEVC 编解码的像素字节。校验时会读回编码输入纹理，耗时不计入性能基准。
