@@ -66,5 +66,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Prepare the verified NVIDIA VFG runtime for development or packaging.")
     parser.add_argument("destination", type=Path, nargs="?", default=SDK_CACHE / "nvvfx/libs")
     parser.add_argument("--wheel", type=Path)
+    parser.add_argument("--cache-only", action="store_true", help="Cache the verified NVIDIA wheel without extracting it.")
     args = parser.parse_args()
-    install(args.destination, args.wheel)
+    if args.cache_only:
+        cached_wheel()
+    else:
+        install(args.destination, args.wheel)

@@ -141,3 +141,115 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 六轮均接纳 240/240，源帧与队列无丢帧，MSE 无 `waiting`。避让版每个完整秒均 60 实显帧；实显间隔仍不均匀。取帧→Host 的三轮 P99 中位数从 40.8 降到 34.2 ms，但 P95 中位数从 23.2 增到 28.2 ms，且 P99 并非逐轮改善。此改动以小范围平均延迟成本换取尾部稳定，不提升已接近上限的平均 FPS。
 
 用 `WEBVFG_UPLINK_CHROME_TRACE=1` 记录 Chrome 线程、NetLog 和 Host 分块，另设 `WEBVFG_UPLINK_TRACE_TASK_FLOW=1` 采集任务流；先生成 `alignment.json`，再用 `node tools/analyze-uplink-chrome.mjs <报告目录>` 输出线程对齐。A/B 仅在基准副本通过 `WEBVFG_UPLINK_UNGUARDED_READBACK=1` 关闭避让。逐帧报告位于 `build/youtube-2k30-mojo-*/thread-alignment.json`，实播对照汇总为 `build/youtube-2k30-mojo-ab-summary.json`。
+
+## 降低取帧读回数据量
+
+**状态：计划中，未实现，未实测。**
+
+### 依据
+
+[单连接上行实测](#单连接上行热点与优化顺序)中，逐帧 `VideoFrame.copyTo()` 读回 P95 为 12.8–13.4 ms，上行 WebSocket 是最大的波动源。按 MVP 输入上限 2560×1440 计算，只计像素负载：2K NV12 每帧 5.53 MB，2K30 为 165.9 MB/s；2K RGBA 每帧 14.75 MB，2K30 为 442.4 MB/s。RGBA 读回量和上行量均为 NV12 的 2.67 倍；对 YUV 源还要请求 Chrome 转为 RGB。2K60 原始 NV12 需 331.8 MB/s，已超过约 300 MB/s 的单连接上行预算。通用压缩、块去重和 XOR 差分已测无净收益；减字节优先保留原生 YUV，仍不足时再试视频编码。
+
+[扩展取帧逻辑](../chrome-extension/frame-player.js#L1004)的 `nativeYuv` 要求 matrix、transfer 和 primaries 均为 BT.709，`fullRange === false`，且 `visibleRect` 尺寸等于输入、起点为偶数偏移。满足条件且 `frame.format` 为 NV12 或 I420 时原样 `copyTo()`；否则用 `rgbaCopy`（`{ format: 'RGBA', colorSpace: 'srgb' }`）请求 Chrome 转换后读回 4 B/px。[`nativeHdr()`](../chrome-extension/frame-player.js#L150) 对 PQ/HLG 源直接保留原视频。
+
+[取帧包头](../chrome-extension/frame-player.js#L1024)的 `formatFlags` 对 NV12 为 2、I420 为 `i420InputFlag`（8）、RGBA 为 0。[Host 收包](../src/native_host.cpp#L182)校验 `flags & ~11U` 和负载长度。[帧上传](../src/frames.cpp#L194)分别走 `pushNv12`、`pushI420` 或 RGBA 路径；YUV 由 [`Nv12` 和 `I420` 像素着色器](../src/nvidia.cpp#L253)转换。
+
+### 拟改行为
+
+#### A2：放宽原生 YUV 条件（优先，改动最小）
+
+- 扩展 NV12/I420 原样读回的条件：矩阵允许 BT.709 和 BT.601（`bt470bg`、`smpte170m`），range 允许 limited 和 full。维持尺寸和偶数偏移要求。包头新增矩阵和 range 标志，Host 校验允许的标志组合。`Nv12` 和 `I420` 着色器按常量缓冲中的矩阵和 range 参数转换，结果与现有 BT.709 limited 路径一样进入 VFG 的 RGBA 输入。
+- 预计受影响的 2K 源每帧从 14.75 MB 降到 5.53 MB，不再请求 Chrome 做 YUV 到 RGB 的转换。现有 BT.709 limited 路径不变。
+- 矩阵或 range 参数错误会导致偏色。Chrome 如何处理未标注的色彩字段（`null`）待验证；未标注时仍走 RGBA。primaries 或 transfer 非 BT.709 的 SDR 源先保留 RGBA，另行评估。
+
+#### A3：10-bit SDR 源保留 I420P10
+
+- 对 `frame.format === 'I420P10'` 且非 PQ/HLG 的 SDR 源，满足 A2 的色彩和几何条件时原样 `copyTo()`。每样本 2 字节，低 10 位有效。新增格式标志，Host 按 R16 纹理平面上传，着色器按低 10 位有效值归一化。NV12/P010 类 GPU 帧若未暴露可原样读回的格式，仍走 RGBA。
+- 2K I420P10 按 2560×1440×1.5×2 字节计算，每帧约 11.06 MB，低于 RGBA 的 14.75 MB，并保留 10-bit 精度。2K30 仍需约 331.8 MB/s，超过单连接预算。只用于降低 RGBA 回退成本，不作为高帧率路径。
+- 网页的 10-bit 源可能以 HDR 为主，PQ/HLG 源由 `nativeHdr()` 排除。先统计 10-bit SDR 源的占比，再决定是否实现。
+
+#### A1：WebCodecs VideoEncoder 上行（数据量收益最大，改动最大）
+
+- 采集到的 `VideoFrame` 直接交给 `encoder.encode(frame)`，不调用 `copyTo()`，上行发送 `EncodedVideoChunk`。用 `VideoEncoder.isConfigSupported()` 探测配置，优先 HEVC 或 H.264，设 `hardwareAcceleration: 'prefer-hardware'`、`latencyMode: 'realtime'`，目标为无 B 帧。使用高码率；支持 `bitrateMode: 'quantizer'` 时可用低 QP。
+- Host 拟用 NVDEC 解码到 D3D11/CUDA 后接入现有 VFG，目标是省去共享内存像素拷贝和 D3D11 像素上传。不支持编码、编码出错或输出异常时回退到现有 NV12/I420/RGBA 读回路径。
+- seek、分辨率切换、epoch 变化或丢帧后请求关键帧。限制 `encodeQueueSize`，不无界积压帧。透传 PTS，沿用帧序和过期规则，处理 Host 解码器重建。
+- 待验证：Windows 上 Chrome 是否实际走硬件编码、硬件解码帧送编码时是否免 CPU 读回、输出是否无 B 帧、编码延迟，以及二次有损编码对 VFG 结果的影响。有损上行不适用现有 `WEBVFG_UPLINK_VERIFY_PIXELS=1` 逐字节校验，改用 PSNR/SSIM 等质量指标。
+
+#### 实施顺序
+
+1. 先统计走 RGBA 的帧，按矩阵不符、range 不符、10-bit、补边、`format` 为 `null` 等原因计数，确认 A2/A3 的覆盖面。
+2. 先做 A2，按统计结果决定是否做 A3，再做 A1 原型与 A/B。
+
+### 验收条件
+
+- A2/A3：用 BT.601、full range、10-bit SDR 本地样片，对比原 RGBA 路径的色彩结果，给出允许误差并报告实测误差。上行字节、`copyTo()` P95/P99 和取帧→Host 收齐 P95/P99 均应下降，源帧接纳率和丢帧不得退化。现有 BT.709 limited NV12/I420 样片的结果与改动前一致。
+- A1：在同片段、同 Chrome、单连接下与 NV12 直连做 A/B。比较上行字节、取帧→Host 收齐 P95/P99（含编码耗时）、源帧接纳、MSE `waiting`、PresentMon 实显 FPS 和长间隔。按 PTS 对齐编码前与 Host 解码后的帧，记录 PSNR/SSIM。验证不支持编码、编码出错或输出异常时可回退，seek 和分辨率切换时可恢复或回退，且不接纳过期帧。
+
+## 回显末端自适应缓冲（方案 A）
+
+**状态：计划中，未实现，未实测。**
+
+### 依据
+
+[`mseOutput()`](../chrome-extension/frame-player.js#L349) 在[启动时](../chrome-extension/frame-player.js#L418)等缓冲达到 `startupLead` 后才 `play()`。稳态下，[`updateBuffer()`](../chrome-extension/frame-player.js#L428) 在领先量超过 `catchUpAt` 时设 `playbackRate` 为 1.02（directQhd、lowLatency）或 1.06（其余模式），回落到 `stopAt` 后恢复 1.0。
+
+目标领先量按模式写死：
+
+| 模式 | 选择条件 | 目标 / 启动领先量 | 抖动估计 |
+| --- | --- | --- | --- |
+| `directQhd` | 直连、2560×1440、帧间隔 31–36 ms | [`directQhdLeadMs`](../chrome-extension/frame-player.js#L347) = 100 ms / 100 ms | 不使用 |
+| `lowLatency` | 帧间隔 ≤20 ms | [`asyncHevcTargetLeadMs`](../chrome-extension/frame-player.js#L345) = 43 ms / `asyncHevcStartupMs` = 19 ms | `sourceJitterMs`、`jitterHoldUntil` |
+
+模式由 [`playbackMode` 回调](../chrome-extension/frame-player.js#L1172)按帧间隔和传输方式选择。lowLatency 用 [`sourceJitterMs`](../chrome-extension/frame-player.js#L398) 做指数衰减估计（上限 20 ms），并在 [`waiting`](../chrome-extension/frame-player.js#L479) 后设 `jitterHoldUntil` 保持 1.5 s。directQhd 的 `waiting` 也会设置 `jitterHoldUntil`，但其目标和追帧阈值不使用这两个估计。
+
+MSE `<video>` 由 Chrome 合成线程按 vsync 出帧，不依赖页面主线程。这是保留 MSE 回显的原因。
+
+已有实测：
+
+- [直连尾延迟复测](#直连尾延迟复测)：最终版取帧→MSE 预期呈现 P95 为 145–155 ms，基线为 130 ms。
+- [上下行拷贝与读写优化复测](#上下行拷贝与读写优化复测)：优化后 Host 发出→页面收到 P95 为 20.4 / 17.2 ms，但取帧→MSE 预期呈现 P95 仍为 155.0 / 135.0 ms。传输节省没有缩短受播放缓冲调度的呈现延迟。
+
+现状问题：
+
+- 目标按最坏情况写死。抖动小时，仍付出全部缓冲延迟。
+- 缓冲越大，回显画面相对原视频音频越晚。音画偏差由[回显回调](../chrome-extension/frame-player.js#L1161)记为 `audioTime - entry.pts`。
+- 追帧只能变速；严重缺帧时只能进入 `waiting`。
+
+设计原则：抖动缓冲只放在链路末端。
+
+- 取帧端保持现有 1+1 有界槽位（[`waitingInput`、`readyInput`](../chrome-extension/frame-player.js#L549)）和过载时丢旧保新，不增加取帧端帧缓冲。
+- 未读回的 `VideoFrame` 占用 Chrome 解码输出池，积压会使原视频解码停顿。缓冲不提高吞吐。
+- 上游抖动下降后，末端目标应自动变小，无需再改常量。
+
+### 拟改行为
+
+```mermaid
+flowchart LR
+  A[回包 append] --> B[记录到达间隔偏差]
+  B --> C[滑动窗口 P95/P99]
+  C --> D["目标 = P99 + 1 帧<br/>取整并限幅"]
+  D --> E{领先量与目标}
+  E -- 略高 --> F[小幅变速]
+  E -- 远高 --> G[跳到 缓冲末尾 - 目标]
+  E -- waiting --> H[提高目标并保持]
+```
+
+- **统一目标计算。** directQhd 与 lowLatency 改用同一套目标；其余模式是否纳入待定。在 `mseOutput()` 内按到达时间维护滑动窗口（例如最近 2–4 秒或 120 个回包）。样本为回包到达间隔相对名义组时长（`entries.length × duration`）的偏差，取 P95/P99。到达时间可用 `append()` 时刻或现有 `entries[].receivedAt`。
+- **目标领先量。** 目标 = 抖动 P99 + 1 帧，按帧数向上取整，限定在 2–6 帧；上下限待 A/B 确定。启动领先量使用同一目标，并保留最小 2 帧。替代写死的 `directQhdLeadMs` 和 `asyncHevcTargetLeadMs`；旧常量仅作为窗口样本不足时的初值。
+- **目标调整。** 目标增大立即生效。减小需要连续一段时间（例如 2 秒）低于阈值，并逐帧回调，避免振荡。出现 `waiting` 时提高目标，并沿用 `jitterHoldUntil` 保持。
+- **追帧。** 领先量略高于目标时，用接近 1.0 的小幅变速（例如 1.02）。超过上限较多（例如目标 + 3 帧）时，把 `currentTime` 直接跳到缓冲末尾减目标领先量的位置并计数，不长时间变速。
+- **新增统计。** 当前目标领先帧数、窗口抖动 P95/P99、跳帧次数、目标调整次数，写入现有 [`quality()`](../chrome-extension/frame-player.js#L489) 与诊断记录。
+- **不改。** MSE 回显方式、上行队列和槽位、单 WebSocket、Host 协议。
+
+推算（待实测）：
+
+- 2K30 源经 VFG 输出 60 FPS，每帧约 16.7 ms；2–6 帧对应约 33–100 ms。上限 6 帧约等于现有 100 ms 固定目标，抖动小时才有收益。
+- 前文 Host 发出→页面收到 P95 约 17–20 ms，按此推算稳态目标可能落在 2–3 帧。实际值取决于回包间隔偏差 P99，需由新统计确认。
+- 跳帧会丢弃已缓冲的回显帧，对实显连续性的影响待验证。
+
+### 验收条件
+
+- 同一 YouTube 2K30 片段、同 Chrome、单连接直连，与现状（100 ms 固定目标）交替各测至少两轮；另测一个 60 FPS 源（lowLatency 模式）。
+- 比较：取帧→MSE 预期呈现 P50/P95、音画偏差 P50/P95、MSE `waiting` 次数、回显丢帧、PresentMon 实显 FPS / 帧间隔 P95 / 最长间隔、追帧次数与时长、跳帧次数、目标领先帧数分布。
+- 通过标准：取帧→MSE 预期呈现 P95 和音画偏差 P95 下降；`waiting`、回显丢帧、实显最长间隔不退化；2K30 源每个完整秒桶仍为 60 实显帧。
+- 场景：seek、暂停/继续、分辨率切换、iframe 与 Port 回退；人为注入上行抖动（例如开启网络追踪）时，目标能增大并在抖动消失后恢复，无持续变速或反复跳帧。

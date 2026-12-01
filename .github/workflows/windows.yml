@@ -1,9 +1,7 @@
 name: Windows MVP
 
 on:
-  pull_request:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -12,6 +10,9 @@ permissions:
 
 jobs:
   build:
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -19,13 +20,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@v6
+        if: github.event_name == 'push'
         with:
           node-version: '24'
       - uses: actions/setup-python@v6
+        if: github.event_name == 'push' || vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
         with:
           python-version: '3.14'
           architecture: x64
       - name: Validate extension and scripts
+        if: github.event_name == 'push'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -39,14 +43,50 @@ jobs:
           if ($LASTEXITCODE) { throw 'Frame transport or readback queue regression.' }
           python -m py_compile tools/install-vfg-runtime.py
           if ($LASTEXITCODE) { throw 'Invalid VFG runtime preparation script.' }
+      # Tag runs can restore the default branch's caches, but cannot share caches with other tags.
+      - name: Restore Boost archive
+        id: boost-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: build/sdk-cache/boost_*.tar.bz2
+          key: windows-x64-boost-${{ hashFiles('cmake/Boost.cmake') }}
+      - name: Prepare Boost archive
+        if: github.event_name == 'workflow_dispatch' && steps.boost-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: cmake -P cmake/Boost.cmake
+      - name: Save Boost archive
+        if: github.event_name == 'workflow_dispatch' && steps.boost-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build/sdk-cache/boost_*.tar.bz2
+          key: ${{ steps.boost-cache.outputs.cache-primary-key }}
+      - name: Restore NVIDIA VFX wheel
+        if: vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
+        id: vfx-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: build/sdk-cache/nvidia_vfx-*-win_amd64.whl
+          key: windows-x64-vfx-${{ hashFiles('tools/install-vfg-runtime.py') }}
+      - name: Prepare NVIDIA VFX wheel
+        if: github.event_name == 'workflow_dispatch' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true' && steps.vfx-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: python tools/install-vfg-runtime.py --cache-only
+      - name: Save NVIDIA VFX wheel
+        if: github.event_name == 'workflow_dispatch' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true' && steps.vfx-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build/sdk-cache/nvidia_vfx-*-win_amd64.whl
+          key: ${{ steps.vfx-cache.outputs.cache-primary-key }}
       - name: Build offline Windows package with VFG runtime
+        if: github.event_name == 'push'
         shell: pwsh
         run: ./tools/package-windows.ps1
       - name: Verify native-only offline package
+        if: github.event_name == 'push'
         shell: pwsh
         run: |
           $version = (Get-Content build/release-windows/chrome-extension/manifest.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
             throw "Release tag must match the CMake project version v$version."
           }
           $path = (Resolve-Path "build/releases/web-vfg-$version-windows-x64.zip").Path
@@ -78,14 +118,14 @@ jobs:
             $archive.Dispose()
           }
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
+        if: github.event_name == 'push' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
         with:
           name: web-vfg-windows-x64
           path: build/releases/web-vfg-*-windows-x64.zip*
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:

@@ -49,11 +49,13 @@ C++ 自有函数、方法、参数和局部变量用 `lowerCamelCase`，例如 `
 
 产品版本只在 [CMakeLists.txt](../CMakeLists.txt) 的 `project(web_vfg VERSION …)` 中定义。发布补丁版时将第三段加 1。CMake 生成扩展清单和两个原生可执行文件的 Windows 版本信息。打包脚本核对两者并用同一版本命名 ZIP，CI 要求发布标签为 `v` 加该版本。
 
-Windows CI 构建并检查两个本机可执行文件和 Chrome 扩展。打包时校验固定版本的 NVIDIA 官方 wheel，复用 `build/sdk-cache` 中已校验的副本，并将 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll` 和许可文件放入 Windows x64 ZIP。安装入口离线注册本机后台。Python 仅用于构建阶段准备 SDK 文件，终端用户安装和播放均无需 Python。
+推送 `v*` 标签时，Windows CI 构建并检查两个本机可执行文件和 Chrome 扩展。打包时校验固定版本的 NVIDIA 官方 wheel，复用 `build/sdk-cache` 中已校验的副本，并将 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll` 和许可文件放入 Windows x64 ZIP。安装入口离线注册本机后台。Python 仅用于构建阶段准备 SDK 文件，终端用户安装和播放均无需 Python。
+
+可在 GitHub Actions 的 **Windows MVP** 页面选择默认分支，手动预热 Boost 源码归档和 NVIDIA VFX wheel 缓存。这个入口只准备依赖，供后续标签构建恢复。首次启用缓存、依赖更新或缓存被清理后可重新预热。缓存未命中时，标签构建会从官方来源下载并校验 SHA-256。
 
 当前 ZIP 通过开发者模式加载扩展，安装入口为当前用户注册本机后台。商店分发仍需为扩展 ID 注册本机组件。[安装指南](windows-package.md) · [Chrome 扩展分发](https://developer.chrome.com/docs/extensions/how-to/distribute) · [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 
-确认发行方对具体版本的 NVIDIA VFG 运行库具备再分发权限后，将 GitHub Actions 仓库变量 `WEBVFG_VFX_REDISTRIBUTION` 设为 `true`。[Windows CI](../.github/workflows/windows.yml) 会上传 ZIP 和 SHA-256，与扩展版本匹配的 `v*` 标签会发布到同一条 Release。固定版本 wheel 内附的协议可参阅 [NVIDIA 软件许可协议](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/NVIDIA-Software-License-Agreement-2025.05.05.pdf)和 [NVIDIA AI 产品专用条款](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf)。
+确认发行方对具体版本的 NVIDIA VFG 运行库具备再分发权限后，将 GitHub Actions 仓库变量 `WEBVFG_VFX_REDISTRIBUTION` 设为 `true`。该变量启用 NVIDIA wheel 的 Actions 缓存，并允许 [Windows CI](../.github/workflows/windows.yml) 上传 ZIP 和 SHA-256，将产物发布到版本标签对应的 Release。固定版本 wheel 内附的协议可参阅 [NVIDIA 软件许可协议](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/NVIDIA-Software-License-Agreement-2025.05.05.pdf)和 [NVIDIA AI 产品专用条款](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf)。
 
 用 x64 MSVC、CMake 和 Python 3.11 或更新版本可在本地执行 `pwsh -NoProfile -File tools/package-windows.ps1`，输出到 `build/releases`。
 

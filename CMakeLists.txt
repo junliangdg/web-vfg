@@ -32,23 +32,12 @@ target_compile_definitions(webvfg-native-host PRIVATE BOOST_ALL_NO_LIB _WIN32_WI
 target_compile_options(webvfg-native-host PRIVATE "$<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:/bigobj>")
 target_link_libraries(webvfg-native-host PRIVATE bcrypt crypt32 ws2_32 mswsock)
 
-set(boost_cache "${CMAKE_SOURCE_DIR}/build/sdk-cache")
-set(BOOST_ROOT "${boost_cache}/boost_1_89_0" CACHE PATH "Boost 1.89 headers and license")
+include(cmake/Boost.cmake)
+set(BOOST_ROOT "${boost_cache}/${boost_directory}" CACHE PATH "Boost headers and license")
 if(NOT EXISTS "${BOOST_ROOT}/boost/beast.hpp")
-    file(MAKE_DIRECTORY "${boost_cache}")
-    set(boost_archive "${boost_cache}/boost_1_89_0.tar.bz2")
-    set(boost_hash 85a33fa22621b4f314f8e85e1a5e2a9363d22e4f4992925d4bb3bc631b5a0c7a)
-    if(NOT EXISTS "${boost_archive}")
-        file(DOWNLOAD "https://archives.boost.io/release/1.89.0/source/boost_1_89_0.tar.bz2"
-            "${boost_archive}.part" TLS_VERIFY ON EXPECTED_HASH "SHA256=${boost_hash}")
-        file(RENAME "${boost_archive}.part" "${boost_archive}")
-    endif()
-    file(SHA256 "${boost_archive}" actual_boost_hash)
-    if(NOT actual_boost_hash STREQUAL boost_hash)
-        message(FATAL_ERROR "Boost archive SHA-256 mismatch.")
-    endif()
+    webvfg_fetch_boost_archive()
     execute_process(COMMAND "${CMAKE_COMMAND}" -E tar xf "${boost_archive}" --
-        boost_1_89_0/boost boost_1_89_0/LICENSE_1_0.txt
+        "${boost_directory}/boost" "${boost_directory}/LICENSE_1_0.txt"
         WORKING_DIRECTORY "${boost_cache}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 target_include_directories(webvfg-native-host SYSTEM PRIVATE "${BOOST_ROOT}")
