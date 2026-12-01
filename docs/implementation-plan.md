@@ -142,13 +142,53 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 用 `WEBVFG_UPLINK_CHROME_TRACE=1` 记录 Chrome 线程、NetLog 和 Host 分块，另设 `WEBVFG_UPLINK_TRACE_TASK_FLOW=1` 采集任务流；先生成 `alignment.json`，再用 `node tools/analyze-uplink-chrome.mjs <报告目录>` 输出线程对齐。A/B 仅在基准副本通过 `WEBVFG_UPLINK_UNGUARDED_READBACK=1` 关闭避让。逐帧报告位于 `build/youtube-2k30-mojo-*/thread-alignment.json`，实播对照汇总为 `build/youtube-2k30-mojo-ab-summary.json`。
 
+## 外部 C++ 读取 NV12 上行
+
+**状态为上行原型已验证，扩展与 Host 集成待验证。** 将这条路径作为 Windows 上的可选上行方式，保留现有 WebSocket 作为会话回退。适用范围先限定为 Chrome 可读取的原生 NV12 SDR 视频。
+
+### 实测依据
+
+在 Windows 上用未修改的 Chrome for Testing 148.0.7778.97 播放 YouTube 的 3840×2160、30 FPS 视频。Chrome 用 D3D11 硬解 AV1，MV3 测试扩展的隔离世界内容脚本通过 `VideoFrame.copyTo()` 写入预分配的 `ArrayBuffer`。两条路径各测两轮并交换顺序，每轮统计预缓冲后的 16–24 秒、240 个源 PTS。两边各有两个在途额度。延迟从 `requestVideoFrameCallback` 进入计到 C++ Host 拿到完整 NV12，测试期间关闭插帧和回显。[测试视频](https://www.youtube.com/watch?v=GsAyY1CoCGM) · [逐帧报告](../build/websocket-benchmark/youtube-arraybuffer-host-chrome148.json)
+
+| 指标 | 外部 C++ `ReadProcessMemory` | 单条本机 WebSocket |
+| --- | ---: | ---: |
+| 源帧接纳率，两轮合计 | 436/480（90.8%） | 225/480（46.9%） |
+| 取帧到 Host 可用 P95，各轮 | 37.1 / 29.7 ms | 110.6 / 131.1 ms |
+| 取帧到 Host 可用 P95，合并 | 36.3 ms | 124.9 ms |
+| `copyTo()` 完成耗时 P95，合并 | 32.5 ms | 30.6 ms |
+| 发布帧或调用 `send()` 到 Host 可用 P95，合并 | 4.4 ms | 94.7 ms |
+
+外部读取收齐了全部 436 张触发采集回调的帧，另有 44 个源 PTS 未进入回调，平均接纳 27.25 FPS。WebSocket 有 146 张触发回调的帧因在途额度用满而跳过。另抽检 3 张 YouTube 帧，每张 12,441,600 字节，C++ 读出的 Y、UV 全平面 SHA-256 均与同一 `VideoFrame` 的第二次 `copyTo()` 一致。独立本地样片还做了逐字节验证，7/7 帧完全一致，外部读取与 WebSocket 的合并 P95 分别为 27.3 和 85.4 ms，接纳率分别为 394/420 和 241/420。[本地样片报告](../build/websocket-benchmark/arraybuffer-host-chrome148.json)
+
+### 拟改行为
+
+- 内容脚本为每个会话预分配两个 NV12 槽，保持单路 `copyTo()`。写完整帧后发布该槽的序号、PTS 和负载长度，收到 Host 的读取确认后才复用。按源 PTS 顺序交付，槽满时沿用在途上限和过期帧规则。4K NV12 每帧 12,441,600 字节，Windows 只读调用会把它复制到 Host 自有缓冲，随后交给现有 NV12 输入处理。
+- 外部 Host 只读取当前授权会话由扩展主动登记的缓冲。实验在独立 Chrome 配置中通过 CDP 确定测试页渲染进程并传回小型确认消息，像素由 `ReadProcessMemory` 上行。产品集成先验证如何将授权文档、渲染进程和缓冲生命周期可靠绑定，以及能否复用现有扩展和 Host 的会话控制通道完成确认。
+- 导航、更换渲染进程、拖动进度或分辨率变化时使旧槽和旧帧序失效。进程或缓冲无法确认、读取不完整、确认超时等情况切回现有 WebSocket 上行，并从新的帧对起点继续。集成阶段继续用现有 HEVC WebSocket 下行和 MSE 回显。
+
+### 验收条件
+
+- 在原版 Chrome 和目标 RTX 上，用同段 1440p30、4K30 NV12 交替对照。按源 PTS 记录接纳率、回调缺口、在途额度丢帧、整帧可用 P95/P99 和 CPU 占用。按 PTS 校验完整 Y、UV 字节。先复现纯上行收益，再开启 VFG 和回显比较实显间隔、MSE `waiting` 和端到端延迟。
+- 覆盖多标签、渲染进程切换或退出、读到一半停止、拖动进度和切清晰度。验证过期帧无法进入 Host 队列，确认与槽复用匹配，失败时可回到 WebSocket 并继续增强。
+
 ## 降低取帧读回数据量
 
-**状态：计划中，未实现，未实测。**
+**实施计划。优先接入 WebGPU 取帧，按会话保留 `VideoFrame.copyTo()` 兼容回退。独立原型已在 Intel 核显验证，扩展集成和目标 RTX 验收待完成。**
 
 ### 依据
 
-[单连接上行实测](#单连接上行热点与优化顺序)中，逐帧 `VideoFrame.copyTo()` 读回 P95 为 12.8–13.4 ms，上行 WebSocket 是最大的波动源。按 MVP 输入上限 2560×1440 计算，只计像素负载：2K NV12 每帧 5.53 MB，2K30 为 165.9 MB/s；2K RGBA 每帧 14.75 MB，2K30 为 442.4 MB/s。RGBA 读回量和上行量均为 NV12 的 2.67 倍；对 YUV 源还要请求 Chrome 转为 RGB。2K60 原始 NV12 需 331.8 MB/s，已超过约 300 MB/s 的单连接上行预算。通用压缩、块去重和 XOR 差分已测无净收益；减字节优先保留原生 YUV，仍不足时再试视频编码。
+此前在 RTX 4070 Ti 上测得 1440p30 的 `VideoFrame.copyTo()` 读回 P95 为 12.8–13.4 ms，上行 WebSocket 是最大的波动源。同分辨率下，RGBA 读回改为紧凑 NV12 可减少 62.5% 的像素负载，原生 NV12/I420 改走 WebGPU 的每帧字节数相同。1440p60 和 4K30 的原始 NV12 上行仍分别需要 331.8 和 373.2 MB/s，均高于本机约 300 MB/s 的测量值。[单连接上行实测](#单连接上行热点与优化顺序)
+
+独立取帧原型用 Chrome 158、Intel 核显及 D3D11 硬解播放同一段 4K30 SDR 样片。两条路径都从带媒体时间戳的 `VideoFrame` 开始，每次处理一帧，计时到 JS 持有完整的可发送字节。两轮交换顺序，每轮统计 390 张源帧，关闭 WebSocket 和后端处理。
+
+| 4K30 取帧指标 | 原生 NV12 `copyTo()`，两轮 | WebGPU 生成 NV12，两轮 |
+| --- | ---: | ---: |
+| 按源视频时间戳取到的帧数 | 206/390、223/390 | 387/390、390/390 |
+| 整帧字节就绪 P95 | 77.7、67.7 ms | 27.8、20.2 ms |
+| 整帧字节就绪 P99 | 83.9、72.9 ms | 30.5、29.2 ms |
+| 最长连续漏帧数 | 7、6 | 1、0 |
+
+逐帧结果见本地构建报告 `build/websocket-benchmark/frame-readback-4k30-cadence.json`。单独的同帧像素抽检中，WebGPU 输出与解码器原生 NV12 的平均绝对差约为 5.6 个 8 位码值，详见 `build/websocket-benchmark/frame-readback-nv12-ab.json`。取帧允许色彩转换和色度重采样产生的差异，传输与无损 HEVC 往返仍分别做逐字节校验。
 
 [扩展取帧逻辑](../chrome-extension/frame-player.js#L1004)的 `nativeYuv` 要求 matrix、transfer 和 primaries 均为 BT.709，`fullRange === false`，且 `visibleRect` 尺寸等于输入、起点为偶数偏移。满足条件且 `frame.format` 为 NV12 或 I420 时原样 `copyTo()`；否则用 `rgbaCopy`（`{ format: 'RGBA', colorSpace: 'srgb' }`）请求 Chrome 转换后读回 4 B/px。[`nativeHdr()`](../chrome-extension/frame-player.js#L150) 对 PQ/HLG 源直接保留原视频。
 
@@ -156,7 +196,14 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 ### 拟改行为
 
-#### A2：放宽原生 YUV 条件（优先，改动最小）
+#### WebGPU 默认取帧与固定 NV12 输出
+
+- 对 Chrome 可读取的非 DRM SDR 视频，按增强会话选择取帧路径。沿用 `requestVideoFrameCallback` 和源帧 PTS，将该次采集保留的 `VideoFrame` 传给 `importExternalTexture()`，使延迟提交的 GPU 任务仍对应同一张源帧。
+- 着色器输出 8 位 BT.709 有限范围 NV12。按当前配置将宽高补至偶数，先写紧凑 Y 平面，再按 2×2 像素采样写交错 UV 平面。覆盖可见区域裁剪、奇数边缘补齐及宽度为 `4n+2` 的行尾，负载严格为补齐后的 `宽 × 高 × 3 / 2` 字节。
+- 会话内复用计算管线、打包缓冲和读回缓冲。GPU 提交后等待 `mapAsync(GPUMapMode.READ)`，把映射结果写入现有 12 字节包头后的像素区，再解除映射。通过现有 NV12 标志和单条双向 WebSocket 发送，复用 Host 的长度校验、VFG 和无损 HEVC 回显。沿用单路读回、待发送槽、发送额度和过期帧规则。
+- WebGPU 不可用、设备丢失或转换失败时，本次会话切到现有 `copyTo()`，按源格式走 NV12、I420 或 RGBA。切换时使旧路径的在途结果失效，释放资源，并将下一张有效帧标为帧对起点。拖动进度时同样丢弃旧结果，分辨率变化时按新尺寸重建缓冲。跨域读取受限、DRM 和 HDR 继续按现有规则处理。
+
+#### A2：放宽兼容回退路径的原生 YUV 条件
 
 - 扩展 NV12/I420 原样读回的条件：矩阵允许 BT.709 和 BT.601（`bt470bg`、`smpte170m`），range 允许 limited 和 full。维持尺寸和偶数偏移要求。包头新增矩阵和 range 标志，Host 校验允许的标志组合。`Nv12` 和 `I420` 着色器按常量缓冲中的矩阵和 range 参数转换，结果与现有 BT.709 limited 路径一样进入 VFG 的 RGBA 输入。
 - 预计受影响的 2K 源每帧从 14.75 MB 降到 5.53 MB，不再请求 Chrome 做 YUV 到 RGB 的转换。现有 BT.709 limited 路径不变。
@@ -171,19 +218,55 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 #### A1：WebCodecs VideoEncoder 上行（数据量收益最大，改动最大）
 
 - 采集到的 `VideoFrame` 直接交给 `encoder.encode(frame)`，不调用 `copyTo()`，上行发送 `EncodedVideoChunk`。用 `VideoEncoder.isConfigSupported()` 探测配置，优先 HEVC 或 H.264，设 `hardwareAcceleration: 'prefer-hardware'`、`latencyMode: 'realtime'`，目标为无 B 帧。使用高码率；支持 `bitrateMode: 'quantizer'` 时可用低 QP。
-- Host 拟用 NVDEC 解码到 D3D11/CUDA 后接入现有 VFG，目标是省去共享内存像素拷贝和 D3D11 像素上传。不支持编码、编码出错或输出异常时回退到现有 NV12/I420/RGBA 读回路径。
+- Host 拟用 NVDEC 解码到 D3D11/CUDA 后接入现有 VFG，目标是省去共享内存像素拷贝和 D3D11 像素上传。不支持编码、编码出错或输出异常时，恢复当前会话可用的原始帧取帧路径。
 - seek、分辨率切换、epoch 变化或丢帧后请求关键帧。限制 `encodeQueueSize`，不无界积压帧。透传 PTS，沿用帧序和过期规则，处理 Host 解码器重建。
 - 待验证：Windows 上 Chrome 是否实际走硬件编码、硬件解码帧送编码时是否免 CPU 读回、输出是否无 B 帧、编码延迟，以及二次有损编码对 VFG 结果的影响。有损上行不适用现有 `WEBVFG_UPLINK_VERIFY_PIXELS=1` 逐字节校验，改用 PSNR/SSIM 等质量指标。
 
 #### 实施顺序
 
-1. 先统计走 RGBA 的帧，按矩阵不符、range 不符、10-bit、补边、`format` 为 `null` 等原因计数，确认 A2/A3 的覆盖面。
-2. 先做 A2，按统计结果决定是否做 A3，再做 A1 原型与 A/B。
+1. 先接入 WebGPU 取帧和会话级回退，在目标 RTX 上完成下列画质、取帧和实播验收后，将 WebGPU 设为支持场景的默认路径。
+2. 根据兼容回退的频率和 RGBA 回退原因决定 A2/A3 的优先级。原始 NV12 上行仍受带宽限制的档位单独评估 A1 压缩上行。
+3. 当前媒体轨具备可观察的压缩分片时，可独立评估 [MSE 源视频分片透传](#mse-源视频分片透传备选上行)。
 
 ### 验收条件
 
+- **取帧连续性。** 在目标 RTX 和原版 Chrome 上用相同的 1440p30、4K30 SDR 样片交替测试两条路径。独立取帧时关闭 WebSocket，按源 PTS 统计覆盖率、最长连续漏帧数和整帧字节就绪 P95/P99，计入映射及最后一次 JS 复制。以 4K30 的 33.3 ms 帧预算衡量按时完成率，确认 WebGPU 改善受读回限制的档位，且 1440p30 的覆盖率不退化。
+- **颜色、尺寸与字节。** 用灰阶、彩条、肤色及行尾带标记的样片验证黑白电平、色相、UV 顺序及色度采样位置。覆盖裁剪、奇数宽高和 `4n+2` 宽度，核对各行末尾及负载长度。按同一 PTS 记录与参考帧的误差，检查偏色、压黑、过曝和错行。分别校验网页生成的 NV12 与 Host 收到的字节，以及 NVENC 输入与 HEVC 解码输出。
+- **回退和实播。** 验证 WebGPU 初始化失败、设备丢失、读回中拖动进度及切换分辨率。确认回退后可继续增强，无旧 PTS 混入或跨间断插帧。启用单 WebSocket、VFG 和回显后，在同一片段对比源帧接纳、每秒上下行字节、MSE 等待和 PresentMon 实显，确认现有 1440p30 播放表现与恢复原视频的功能。
 - A2/A3：用 BT.601、full range、10-bit SDR 本地样片，对比原 RGBA 路径的色彩结果，给出允许误差并报告实测误差。上行字节、`copyTo()` P95/P99 和取帧→Host 收齐 P95/P99 均应下降，源帧接纳率和丢帧不得退化。现有 BT.709 limited NV12/I420 样片的结果与改动前一致。
 - A1：在同片段、同 Chrome、单连接下与 NV12 直连做 A/B。比较上行字节、取帧→Host 收齐 P95/P99（含编码耗时）、源帧接纳、MSE `waiting`、PresentMon 实显 FPS 和长间隔。按 PTS 对齐编码前与 Host 解码后的帧，记录 PSNR/SSIM。验证不支持编码、编码出错或输出异常时可回退，seek 和分辨率切换时可恢复或回退，且不接纳过期帧。
+
+## MSE 源视频分片透传（备选上行）
+
+**状态为隔离原型已验证，正式扩展与 Host 集成待评估。** 当当前媒体轨满足取流和硬解条件时，直接复用网站的源编码。`VideoFrame` 取帧是通用入口，也是压缩透传不可用时的回退路径。
+
+### 实测依据
+
+在 Chrome for Testing 148.0.7778.97 上预缓冲同一段 YouTube 2560×1440、30 FPS、非 DRM AV1 视频，统计媒体时间 16–24 秒的 240 个源样本。隔离原型使用本机 WebSocket，分别测量 NV12 与源 AV1 透传的纯收包，以及源 AV1 透传开启 FFmpeg D3D11VA 硬解后的 GPU 出帧。各对照模式各跑两轮，测量终点为 Host 收齐或 GPU 解码完成。[测试视频](https://www.youtube.com/watch?v=GsAyY1CoCGM) · [纯收包报告](../build/websocket-benchmark/youtube-chrome148-mse-1440p-receive-only-isolated.json) · [硬解报告](../build/websocket-benchmark/youtube-chrome148-mse-1440p-hardware-decode-isolated.json)
+
+| 指标 | 两轮结果 |
+| --- | --- |
+| NV12 与源 AV1 窗口折算上行 | 145.15–146.53 MB/s 与 1.25 MB/s，减少约 99.1%。计入启动预读分片后为 2.06 MB/s |
+| 纯收包覆盖率 | NV12 接收 212/240、210/240，源 AV1 分片各覆盖 240/240 |
+| 源 AV1 `send()` 到 Host 收齐 P95 | 纯收包为 16.2–17.1 ms，开启硬解为 16.8–19.7 ms |
+| 收齐分片到该分片首帧完成 P95 | 3.8–4.6 ms |
+| 收齐分片到窗口内对应帧完成 P95 | 224.9–231.7 ms。`send()` 到对应帧完成 P95 为 241.7–244.5 ms |
+| Host 硬解输出 | 两轮各 240/240，解码丢帧为 0 |
+
+每轮有两个覆盖窗口的完整分片，每个分片含 160 帧。分片级 P95 为两片中较慢的一片，逐帧延迟包含前序样本的解码时间。预读分片可以早于浏览器呈现相应帧到达 Host，实际播放延迟仍需在完整链路测量。
+
+首个匹配帧以 Host 输出的分辨率和 PTS 与 Chrome 呈现的源帧一致为准。从操作到 Host 解出首个匹配帧，缓冲区内拖到 3 秒约 347 ms，1440p 切到 1080p 约 752 ms，切回 1440p 约 860 ms，缓冲区外拖到 22 秒约 1,461 ms。[恢复实测](../build/websocket-benchmark/youtube-chrome148-mse-1440p-hardware-decode-isolated.json)
+
+### 适用条件与回退
+
+- 在已授权页面尽早观察源播放器的 `SourceBuffer.appendBuffer()`，缓存当前视频轨的初始化段，按容器边界拼出完整分片。直接 `<video src>` 播放没有这个取流入口，Dedicated Worker 内的 MSE 超出页面钩子的观察范围。中途启用时可能已错过初始化段，YouTube 晚注入实测遇到过这一情况。[晚注入实测](../build/websocket-benchmark/youtube-chrome148-mse-1440p-actions.json)
+- 首批评估范围为未加密的单视频轨 fMP4 AV1，要求 Host 支持对应编码配置的硬解。WebM、音视频混封和其他编码单独验证。通过现有本机 WebSocket 传输初始化段及有界的源分片，携带轨道配置和 PTS，限制在途字节和时间范围。
+- 拖动、切换画质或重建播放器时，使旧轨道和旧时间线上的在途数据失效，从当前轨道的有效初始化段及随机访问点重启。无法获取正确分片、Host 硬解失败或恢复超时时，按会话回退到现有 `VideoFrame` 路径。
+
+### 集成验收
+
+- 按当前媒体轨验证启用和回退，覆盖直接播放、晚启用、Worker MSE、容器或编码变化、缓冲区内外拖动及画质切换。按 PTS 和分辨率校验首个恢复帧与窗口内帧覆盖率，确认旧帧不会进入新会话。
+- 在目标 RTX 上确认硬解输出纹理能接入 VFG，校验色彩和时间戳，并测量浏览器与 Host 同时解码的 GPU 开销。完整链路按同片段对照上行字节、接纳率、回显延迟、音画同步和实显间隔，再决定适用范围。
 
 ## 回显末端自适应缓冲（方案 A）
 
