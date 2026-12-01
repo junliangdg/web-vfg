@@ -159,6 +159,8 @@ struct Output {
     std::string text;
     FrameBytes bytes;
     bool profile{};
+    Clock::time_point queued;
+    std::size_t queueDepth{};
     json::array stages;
     json::array ingress;
 };
@@ -328,7 +330,7 @@ public:
         downlink_.emplace(std::move(stream));
         outputNetwork_ = downlink_->get_executor();
         asio::post(outputNetwork_, [self = shared_from_this(), request = std::move(request)] {
-            setup(*self->downlink_, 1);
+            setup(*self->downlink_, 1, true);
             self->downlink_->async_accept(request, [self](beast::error_code error) {
                 asio::post(self->network_, [self, error] {
                     if (self->closedFlag_) return;
@@ -368,13 +370,14 @@ public:
 private:
     using FrameSocket = ws::stream<beast::tcp_stream, false>;
 
-    static void setup(FrameSocket& socket, std::size_t messageLimit) {
+    static void setup(FrameSocket& socket, std::size_t messageLimit, bool separateOutput = false) {
         beast::get_lowest_layer(socket).expires_never();
         auto& tcpSocket = beast::get_lowest_layer(socket).socket();
         beast::error_code ignored;
         tcpSocket.set_option(tcp::no_delay(true), ignored);
         tcpSocket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ignored);
-        tcpSocket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ignored);
+        // Let the dedicated HEVC socket buffer a typical lossless 4K frame group in one write.
+        tcpSocket.set_option(asio::socket_base::send_buffer_size((separateOutput ? 8 : 2) * 1024 * 1024), ignored);
         socket.set_option(ws::stream_base::timeout{4s, 30s, true});
         socket.read_message_max(messageLimit);
         socket.auto_fragment(false);
@@ -541,12 +544,14 @@ private:
     }
 
     void send(Output output) {
-        if ((split_ || traceSocketReads_) && !output.bytes.empty()) ++outgoingVideo_;
+        if (!output.bytes.empty()) ++outgoingVideo_;
         ++outgoingCount_;
         if (output.profile) {
             if (++packetId_ == 0) ++packetId_;
             store(output.bytes, 28, packetId_);
             output.stages[0] = packetId_;
+            output.queued = Clock::now();
+            output.queueDepth = outgoingVideo_;
         }
         if (traceSocketReads_) updateReadStall(Clock::now());
         auto packet = std::make_shared<Output>(std::move(output));
@@ -568,31 +573,37 @@ private:
         const auto output = queue.front();
         const bool binary = !output->bytes.empty();
         socket.binary(binary);
-        if (output->profile) store(output->bytes, 12, epoch());
         const auto start = Clock::now();
+        if (output->profile) store(output->bytes, 12, epoch());
         const auto data = binary ? asio::buffer(output->bytes) : asio::buffer(output->text);
         socket.async_write(data, [self = shared_from_this(), output, start, &socket, &queue, &stopped, separateOutput]
                 (beast::error_code error, std::size_t) {
-            const auto elapsed = since(start);
+            const auto done = Clock::now();
+            if (output->profile) {
+                output->stages[1] = milliseconds(done - start);
+                // Keep the original timing columns and the optional read trace at their fixed offsets.
+                if (output->stages.size() == 9) output->stages.emplace_back(nullptr);
+                output->stages.push_back(json::object{{"writeDoneEpoch", epoch()},
+                    {"hostSendQueueMs", milliseconds(start - output->queued)}, {"outputQueueDepth", output->queueDepth}});
+            }
             queue.pop();
             if (separateOutput && error) stopped = true;
             if (!stopped && !error && !queue.empty()) self->writeFront(socket, queue, stopped, separateOutput);
             if (separateOutput) {
-                asio::post(self->network_, [self, output, error, elapsed] { self->writeDone(output, error, elapsed); });
+                asio::post(self->network_, [self, output, error] { self->writeDone(output, error); });
             } else {
-                self->writeDone(output, error, elapsed);
+                self->writeDone(output, error);
             }
         });
     }
 
-    void writeDone(const std::shared_ptr<Output>& output, beast::error_code error, double elapsed) {
+    void writeDone(const std::shared_ptr<Output>& output, beast::error_code error) {
         if (closedFlag_) return;
         if (error) return close();
         --outgoingCount_;
-        if ((split_ || traceSocketReads_) && !output->bytes.empty()) --outgoingVideo_;
+        if (!output->bytes.empty()) --outgoingVideo_;
         if (traceSocketReads_) updateReadStall(Clock::now());
         if (output->profile) {
-            output->stages[1] = elapsed;
             sendTrace_.push_back(std::move(output->stages));
             ingress_.push_back(std::move(output->ingress));
             if (sendTrace_.size() == 12 && !failing_) {

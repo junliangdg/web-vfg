@@ -51,7 +51,8 @@ public:
                     NV_ENC_TUNING_INFO_LOSSLESS, &preset), "Get NVENC lossless preset");
         auto& config = preset.presetCfg;
         config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
-        config.gopLength = 60;
+        // Keep lossless 4K GOPs short enough for Chrome to evict complete groups during playback.
+        config.gopLength = width * height >= 3840U * 2160U ? 24 : 60;
         config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
         config.rcParams.constQP = {};

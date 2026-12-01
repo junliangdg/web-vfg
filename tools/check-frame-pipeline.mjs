@@ -97,7 +97,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, page
       } } },
   };
   vm.runInNewContext(script.replace('  chrome.runtime.onMessage.addListener',
-    '  globalThis.pipeline = { frameStream, sourceCadence, start };\n  chrome.runtime.onMessage.addListener'), context);
+    '  globalThis.pipeline = { frameStream, sourceCadence, start, hevcSyncSamples };\n  chrome.runtime.onMessage.addListener'), context);
   return { ...context.pipeline, sockets, iframes, ports, copies, workers, video, document,
     advance: ms => { now += ms; },
     timeout() { const [[id, callback]] = timers; timers.delete(id); callback(); },
@@ -111,6 +111,19 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, page
 }
 
 const fast = fixture();
+const fragment = new Uint8Array(64);
+const trun = new DataView(fragment.buffer);
+for (const [offset, size, name] of [[0, 60, 'moof'], [8, 52, 'traf'], [16, 44, 'trun']]) {
+  trun.setUint32(offset, size);
+  fragment.set(Buffer.from(name), offset + 4);
+}
+trun.setUint32(24, 0x701);
+trun.setUint32(28, 2);
+trun.setUint32(44, 0x01010000);
+trun.setUint32(56, 0x02000000);
+assert.equal(fast.hevcSyncSamples(fragment, 2), 2);
+assert.equal(fast.hevcSyncSamples(fragment.subarray(0, 54), 2), 0);
+
 const stream = fast.frameStream(connection);
 let received;
 stream.onmessage = event => { received = event; };

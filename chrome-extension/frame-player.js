@@ -510,6 +510,31 @@
   const directQhdLeadMs = 100;
   const workerFrameGroupLimit = 4;
 
+  function hevcSyncSamples(bytes, count) {
+    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let start = 0, end = data.byteLength;
+    for (const type of [0x6d6f6f66, 0x74726166, 0x7472756e]) { // moof, traf, trun
+      let found = false;
+      for (let at = start; at + 8 <= end;) {
+        const size = data.getUint32(at);
+        if (size < 8 || at + size > end) return 0;
+        if (data.getUint32(at + 4) === type) {
+          start = at + 8;
+          end = at + size;
+          found = true;
+          break;
+        }
+        at += size;
+      }
+      if (!found) return 0;
+    }
+    // FrameMp4 writes a data offset followed by duration, size and flags for each sample.
+    if (end - start < 12 + count * 12 || data.getUint32(start) !== 0x701 || data.getUint32(start + 4) !== count) return 0;
+    let mask = 0;
+    for (let i = 0; i < count; i++) if (data.getUint32(start + 20 + i * 12) === 0x02000000) mask |= 1 << i;
+    return mask;
+  }
+
   function mseOutput(element, settings, onFrame, onError, playbackMode, diagnostics, onCreditReleased) {
     if (!globalThis.MediaSource?.isTypeSupported(settings.mime)) throw Error('Chrome 不支持无损 HEVC Main MSE 回显。');
     const source = new MediaSource();
@@ -519,6 +544,8 @@
     const segments = [{ bytes: Uint8Array.from(atob(settings.init), ch => ch.charCodeAt(0)), entries: [] }];
     const timestamps = new Map();
     let buffer, appending, ticket, anchor, starting = false, disposed = false, lastTrim = 0;
+    const shortHistory = settings.inputWidth * settings.inputHeight >= 3840 * 2160;
+    const syncTimes = [];
     let readyThrough = 0, frameDuration = 1 / 60, waits = 0, catchUps = 0, lowLead = 0;
     let startupLeadMs = 25;
     let lastAppendAt, sourceJitterMs = 0, jitterHoldUntil = 0;
@@ -533,6 +560,9 @@
     function pump() {
       if (!buffer || buffer.updating || disposed) return;
       try {
+        const time = element.currentTime;
+        // Lossless 4K fragments can fill Chrome's quota before the playback queue drains.
+        if (shortHistory && time - lastTrim > .45 && trimHistory(time - .25)) return;
         if (segments.length) {
           appending = segments.shift();
           if (appending.entries[0]?.measured) {
@@ -540,13 +570,37 @@
             for (const entry of appending.entries) entry.appendStart = now;
           }
           buffer.appendBuffer(appending.bytes);
-        } else if (element.currentTime - lastTrim > 4 && buffer.buffered.length) {
-          lastTrim = element.currentTime - 2;
-          buffer.remove(0, lastTrim);
-        }
+        } else if (!shortHistory && time - lastTrim > 4) trimHistory(time - 2);
       } catch (error) {
+        if (error.name === 'QuotaExceededError' && appending && !appending.retried) {
+          try {
+            if (trimHistory(element.currentTime - .12)) {
+              appending.retried = true;
+              segments.unshift(appending);
+              appending = undefined;
+              return;
+            }
+          } catch (trimError) {
+            return onError(trimError);
+          }
+        }
         onError(error);
       }
+    }
+
+    function trimHistory(cutoff) {
+      if (shortHistory) {
+        // MSE removes through the next random access point. Keep the GOP containing the playhead.
+        const sync = syncTimes.findLastIndex(time => time <= cutoff);
+        if (sync < 0) return false;
+        cutoff = syncTimes[sync] - .001;
+        if (cutoff <= lastTrim) return false;
+        if (sync) syncTimes.splice(0, sync);
+      }
+      if (!buffer.buffered.length || cutoff <= buffer.buffered.start(0)) return false;
+      buffer.remove(0, cutoff);
+      lastTrim = cutoff;
+      return true;
     }
 
     function updateBuffer() {
@@ -558,6 +612,10 @@
         const useLowLatency = (asyncHevcTargetLeadMs || asyncHevcStartupMs) && mode === 'lowLatency';
         const usePlaybackReserve = mode === 'directQhd' || mode === 'buffered';
         if (appending) {
+          if (shortHistory) {
+            const mask = hevcSyncSamples(appending.bytes, appending.entries.length);
+            for (const [i, entry] of appending.entries.entries()) if (mask & (1 << i)) syncTimes.push(entry.tick / 90000);
+          }
           if (appending.entries[0]?.measured) for (const entry of appending.entries) entry.appendedAt = now;
           if (useLowLatency && appending.entries.length) {
             if (lastAppendAt !== undefined) {
@@ -857,7 +915,7 @@
         `输入 ${fps(counters.captured, statsWindow.captured)} FPS  帧回调 ${fps(counters.drawn, statsWindow.drawn)} FPS  队列丢帧 ${drops - statsWindow.dropped}`,
         '近 5 秒 P95 (ms)',
         `取帧 ${p95(capture.map(row => row.captureMs))}  像素读回 ${p95(capture.map(row => row.copyMs))}`,
-        `页面线程读回调用 ${p95(capture.map(row => row.copyCallMs))}  后台写共享内存 ${p95(mappingTimes)}`,
+        `copyTo 调用 ${p95(capture.map(row => row.copyCallMs))}  后台写共享内存 ${p95(mappingTimes)}`,
         `页面→上传 ${p95(transport.map(row => row.uploadPortMs))}  上传→后台收齐 ${p95(transport.map(row => row.socketToBackendMs))}`,
         `后台下行排队 ${p95(transport.map(row => row.backendQueueMs))}  发出→网页 ${p95(transport.map(row => row.wsToChromeMs + row.returnPortMs + row.materializeMs + row.deliveryWaitMs))}`,
         `取帧→后台收齐 ${p95(transport.map(row => row.captureToBackendMs))}  HEVC 就绪→网页 ${p95(transport.map(row => row.backendToPageMs))}`,

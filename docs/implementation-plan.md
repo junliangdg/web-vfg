@@ -173,7 +173,7 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 ## 降低取帧读回数据量
 
-**实施计划。优先接入 WebGPU 取帧，按会话保留 `VideoFrame.copyTo()` 兼容回退。独立原型已在 Intel 核显验证，扩展集成和目标 RTX 验收待完成。**
+**实施计划。默认使用 `VideoFrame.copyTo()`，优先优化原生 NV12/I420 的读回和传输。WebGPU 重建 NV12 已在隔离原型验证，因与原生像素存在色差，保留为画质和性能对照。**
 
 ### 依据
 
@@ -188,7 +188,7 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 | 整帧字节就绪 P99 | 83.9、72.9 ms | 30.5、29.2 ms |
 | 最长连续漏帧数 | 7、6 | 1、0 |
 
-逐帧结果见本地构建报告 `build/websocket-benchmark/frame-readback-4k30-cadence.json`。单独的同帧像素抽检中，WebGPU 输出与解码器原生 NV12 的平均绝对差约为 5.6 个 8 位码值，详见 `build/websocket-benchmark/frame-readback-nv12-ab.json`。取帧允许色彩转换和色度重采样产生的差异，传输与无损 HEVC 往返仍分别做逐字节校验。
+逐帧结果见本地构建报告 `build/websocket-benchmark/frame-readback-4k30-cadence.json`。单独的同帧像素抽检中，WebGPU 输出与解码器原生 NV12 的平均绝对差约为 5.6 个 8 位码值，详见 `build/websocket-benchmark/frame-readback-nv12-ab.json`。默认路径以原生读回的像素为基准，传输与无损 HEVC 往返分别做逐字节校验。
 
 [扩展取帧逻辑](../chrome-extension/frame-player.js#L1004)的 `nativeYuv` 要求 matrix、transfer 和 primaries 均为 BT.709，`fullRange === false`，且 `visibleRect` 尺寸等于输入、起点为偶数偏移。满足条件且 `frame.format` 为 NV12 或 I420 时原样 `copyTo()`；否则用 `rgbaCopy`（`{ format: 'RGBA', colorSpace: 'srgb' }`）请求 Chrome 转换后读回 4 B/px。[`nativeHdr()`](../chrome-extension/frame-player.js#L150) 对 PQ/HLG 源直接保留原视频。
 
@@ -196,14 +196,14 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 ### 拟改行为
 
-#### WebGPU 默认取帧与固定 NV12 输出
+#### WebGPU 隔离对照实验
 
-- 对 Chrome 可读取的非 DRM SDR 视频，按增强会话选择取帧路径。沿用 `requestVideoFrameCallback` 和源帧 PTS，将该次采集保留的 `VideoFrame` 传给 `importExternalTexture()`，使延迟提交的 GPU 任务仍对应同一张源帧。
+- 对 Chrome 可读取的非 DRM SDR 样片，实验显式选择取帧路径。沿用 `requestVideoFrameCallback` 和源帧 PTS，将该次采集保留的 `VideoFrame` 传给 `importExternalTexture()`，使延迟提交的 GPU 任务仍对应同一张源帧。
 - 着色器输出 8 位 BT.709 有限范围 NV12。按当前配置将宽高补至偶数，先写紧凑 Y 平面，再按 2×2 像素采样写交错 UV 平面。覆盖可见区域裁剪、奇数边缘补齐及宽度为 `4n+2` 的行尾，负载严格为补齐后的 `宽 × 高 × 3 / 2` 字节。
 - 会话内复用计算管线、打包缓冲和读回缓冲。GPU 提交后等待 `mapAsync(GPUMapMode.READ)`，把映射结果写入现有 12 字节包头后的像素区，再解除映射。通过现有 NV12 标志和单条双向 WebSocket 发送，复用 Host 的长度校验、VFG 和无损 HEVC 回显。沿用单路读回、待发送槽、发送额度和过期帧规则。
-- WebGPU 不可用、设备丢失或转换失败时，本次会话切到现有 `copyTo()`，按源格式走 NV12、I420 或 RGBA。切换时使旧路径的在途结果失效，释放资源，并将下一张有效帧标为帧对起点。拖动进度时同样丢弃旧结果，分辨率变化时按新尺寸重建缓冲。跨域读取受限、DRM 和 HDR 继续按现有规则处理。
+- 实验切回 `copyTo()` 时按源格式走 NV12、I420 或 RGBA，使旧路径的在途结果失效并将下一张有效帧标为帧对起点。拖动进度时丢弃旧结果，分辨率变化时按新尺寸重建缓冲。跨域读取受限、DRM 和 HDR 继续按现有规则处理。
 
-#### A2：放宽兼容回退路径的原生 YUV 条件
+#### A2：放宽 `copyTo()` 路径的原生 YUV 条件
 
 - 扩展 NV12/I420 原样读回的条件：矩阵允许 BT.709 和 BT.601（`bt470bg`、`smpte170m`），range 允许 limited 和 full。维持尺寸和偶数偏移要求。包头新增矩阵和 range 标志，Host 校验允许的标志组合。`Nv12` 和 `I420` 着色器按常量缓冲中的矩阵和 range 参数转换，结果与现有 BT.709 limited 路径一样进入 VFG 的 RGBA 输入。
 - 预计受影响的 2K 源每帧从 14.75 MB 降到 5.53 MB，不再请求 Chrome 做 YUV 到 RGB 的转换。现有 BT.709 limited 路径不变。
@@ -224,8 +224,8 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 #### 实施顺序
 
-1. 先接入 WebGPU 取帧和会话级回退，在目标 RTX 上完成下列画质、取帧和实播验收后，将 WebGPU 设为支持场景的默认路径。
-2. 根据兼容回退的频率和 RGBA 回退原因决定 A2/A3 的优先级。原始 NV12 上行仍受带宽限制的档位单独评估 A1 压缩上行。
+1. 在目标 RTX 和原版 Chrome 上优化原生 `copyTo()` 读回、上行和回显的调度，按同一源 PTS 窗口验收画质、取帧和实显。
+2. 根据 RGBA 回退的频率和原因决定 A2/A3 的优先级。原始 NV12 上行仍受带宽限制的档位单独评估 A1 压缩上行。
 3. 当前媒体轨具备可观察的压缩分片时，可独立评估 [MSE 源视频分片透传](#mse-源视频分片透传备选上行)。
 
 ### 验收条件

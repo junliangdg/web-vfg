@@ -231,11 +231,27 @@ async function runStats(dir) {
   const run = JSON.parse(await readFile(join(dir, 'run.json'), 'utf8'));
   const { start, finish, sourceFps = 60 } = run;
   const { profile, counters } = finish.report;
+  const [firstBoundary, lastBoundary] = run.boundaries ?? [];
+  if (!profile || (firstBoundary && lastBoundary && run.telemetry?.stops?.some(([time]) =>
+    firstBoundary.now <= time && time < lastBoundary.now))) {
+    throw Error(`The enhanced playback session did not cover the measurement window in ${dir}`);
+  }
   const [fromPts, untilPts] = run.sourceWindow ?? [5.5, 14.5];
   const clipSeconds = untilPts - fromPts;
   const ingress = profile.ingress.filter(([pts]) => pts >= fromPts && pts < untilPts);
   const rates = ingress.map(row => row[1]);
   const slots = new Set(ingress.map(([pts]) => Math.round(pts * sourceFps)));
+  const missed = run.telemetry?.sourceCallbacks && run.telemetry.captureDrops ? (() => {
+    const callbacks = new Set(run.telemetry.sourceCallbacks.map(([, pts]) => Math.round(pts * sourceFps)));
+    const drops = new Map(run.telemetry.captureDrops.map(([, ptsMs, , reason]) => [Math.round(ptsMs * sourceFps / 1000), reason]));
+    const counts = {};
+    for (let slot = Math.round(fromPts * sourceFps); slot < Math.round(untilPts * sourceFps); ++slot) {
+      if (slots.has(slot)) continue;
+      const reason = callbacks.has(slot) ? drops.get(slot) ?? 'unattributed' : 'noSourceCallback';
+      counts[reason] = (counts[reason] ?? 0) + 1;
+    }
+    return counts;
+  })() : undefined;
   let longest = 0, current = 0;
   for (let slot = Math.round(fromPts * sourceFps); slot < Math.round(untilPts * sourceFps); ++slot) {
     current = slots.has(slot) ? current + 1 : 0;
@@ -245,6 +261,17 @@ async function runStats(dir) {
   const transport = profile.transport.filter(row => row.first && row.pts >= fromPts * 1000 && row.pts < untilPts * 1000);
   const packets = new Map(transport.map(row => [row.packetId, row]));
   const sends = profile.serverSends.filter(row => packets.has(row[0]));
+  const downlinkStages = sends.flatMap(row => {
+    const packet = packets.get(row[0]);
+    if (!Number.isFinite(packet?.wsToChromeMs)) return [];
+    const writeDoneEpoch = row[10]?.writeDoneEpoch;
+    const afterWriteMs = Number.isFinite(writeDoneEpoch) && Number.isFinite(run.pageTimeOrigin) ?
+      packet.receiveSocketAt - (writeDoneEpoch - run.pageTimeOrigin) : packet.wsToChromeMs - row[1];
+    return [{ hevcReadyToWriteMs: packet.backendQueueMs, hostSendQueueMs: row[10]?.hostSendQueueMs,
+      writeMs: row[1], writeDoneToChromeMs: afterWriteMs, writeStartToChromeMs: packet.wsToChromeMs,
+      chromeToPageMs: packet.returnPortMs + packet.materializeMs + packet.deliveryWaitMs,
+      outputQueueDepth: row[10]?.outputQueueDepth }];
+  });
   const reads = sends.flatMap(row => {
     const trace = row[9];
     if (!trace?.readChunks) return [];
@@ -256,6 +283,8 @@ async function runStats(dir) {
     ? round(transport.reduce((sum, row) => sum + row[key], 0) / clipSeconds / 1e6) : null;
   const hostToPage = row => row.wsToChromeMs + row.returnPortMs + row.materializeMs + row.deliveryWaitMs;
   const mse = profile.mse.filter(row => row.at >= start.now && row.at < finish.now);
+  const inputIds = new Set(transport.map(row => row.sourceId));
+  const sourceWindowMse = mse.filter(row => inputIds.has(row.sourceId));
   const firstMse = mse[0], lastMse = mse.at(-1);
   const changes = (after, before) => Object.fromEntries(Object.entries(after).filter(([key]) => Number.isFinite(before[key]))
     .map(([key, value]) => [key, value - before[key]]));
@@ -268,7 +297,7 @@ async function runStats(dir) {
     captureCounters: changes(counters, start.report.counters),
     sourceQuality: changes(finish.sourceQuality, start.sourceQuality),
     payloadMBps: { uplink: payloadRate('inputPayloadBytes'), downlink: payloadRate('payloadBytes') },
-    ingress: { clipSeconds, accepted: slots.size, expected: Math.round(untilPts * sourceFps) - Math.round(fromPts * sourceFps), ratePerSourceSecond: round(slots.size / clipSeconds),
+    ingress: { clipSeconds, accepted: slots.size, expected: Math.round(untilPts * sourceFps) - Math.round(fromPts * sourceFps), missed, ratePerSourceSecond: round(slots.size / clipSeconds),
       ratePerWallSecond: rate(rates), longestConsecutiveFrames: longest, interArrivalP95: p95(intervals(rates)) },
     latencyP95Ms: {
       capture: p95(capture.map(row => row.captureMs)), readback: p95(capture.map(row => row.copyMs)),
@@ -297,13 +326,24 @@ async function runStats(dir) {
       compositorToExpected: metric(mse, row => row.expectedDisplayTime - row.presentationTime),
     },
     tailMs: {
+      readback: tail(capture.map(row => row.copyMs)),
+      readbackCall: tail(capture.map(row => row.copyCallMs)),
+      retainedWait: tail(capture.filter(row => row.captureWaitMs > 0).map(row => row.captureWaitMs)),
+      sendSlotWait: tail(capture.map(row => row.sendWaitMs)),
       captureToHost: tail(transport.map(row => row.captureToBackendMs)),
       socketToHost: tail(transport.map(row => row.socketToBackendMs)),
+      hostInputQueue: tail(sends.map(row => row[3])),
+      hostGroupWork: tail(transport.map(row => row.nativeMs)),
+      groupEncodeSpans: tail(transport.map(row => row.encodeMs?.reduce((sum, ms) => sum + ms, 0))),
       hostWrite: tail(sends.map(row => row[1])),
       hostSendToPage: tail(transport.map(hostToPage)),
+      captureToMseExpectedDisplay: tail(sourceWindowMse.map(row => row.captureToDisplayMs)),
       sourceCallbackGap: tail(intervals(capture.map(row => row.at))),
       replyGap: tail(intervals(transport.map(row => row.at))),
     },
+    downlinkStages: downlinkStages.length ? { samples: downlinkStages.length,
+      ...Object.fromEntries(Object.keys(downlinkStages[0]).map(key => [key, tail(downlinkStages.map(row => row[key]))])),
+      chromeBeforeWriteCallback: downlinkStages.filter(row => row.writeDoneToChromeMs < -1).length } : undefined,
     socketReads: reads.length ? {
       samples: reads.length, armedAfterSend: reads.filter(row => row.sendToArmMs > 0).length,
       chunkCountP95: metric(reads, row => row.readChunks),
