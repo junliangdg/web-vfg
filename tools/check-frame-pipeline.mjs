@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { isSharedArrayBuffer } from 'node:util/types';
 import vm from 'node:vm';
 
 const script = await readFile(new URL('../chrome-extension/frame-player.js', import.meta.url), 'utf8');
@@ -8,7 +9,7 @@ const direct = { port: 14200, ticket: 'direct-ticket' };
 const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 
 function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, pageWorkers = false } = {}) {
-  const sockets = [], iframes = [], ports = [], copies = [], workers = [];
+  const sockets = [], iframes = [], ports = [], copies = [], copyTargets = [], workers = [];
   const timers = new Map();
   let now = 0, nextTimer = 0;
   const document = new EventTarget();
@@ -70,7 +71,10 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, page
       format = 'NV12';
       colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
       visibleRect = { x: 0, y: 0, width, height };
-      copyTo() { return new Promise(resolve => copies.push(resolve)); }
+      copyTo(destination) {
+        copyTargets.push(destination);
+        return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
+      }
       clone() { return new this.constructor(); }
       close() {}
     },
@@ -98,7 +102,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, page
   };
   vm.runInNewContext(script.replace('  chrome.runtime.onMessage.addListener',
     '  globalThis.pipeline = { frameStream, sourceCadence, start, hevcSyncSamples };\n  chrome.runtime.onMessage.addListener'), context);
-  return { ...context.pipeline, sockets, iframes, ports, copies, workers, video, document,
+  return { ...context.pipeline, sockets, iframes, ports, copies, copyTargets, workers, video, document,
     advance: ms => { now += ms; },
     timeout() { const [[id, callback]] = timers; timers.delete(id); callback(); },
     frame(index) {
@@ -293,4 +297,58 @@ await flush();
 assert.deepEqual(uploadedFrames().map(packet => Math.round(new DataView(packet).getFloat64(4, true) * 60)), [10, 11]);
 parallelSession.stop();
 assert.ok(parallel.workers.every(worker => worker.terminated));
-console.log('Direct WebSocket, split Worker pairing, ordered concurrent readback, relay fallback, expiration, and seek passed.');
+
+const split = fixture('denied', { fps: 30 });
+split.sourceCadence(split.video);
+for (let index = 0; index < 10; index++) split.frame(index);
+const splitSession = split.start(split.video, connection);
+await flush();
+const [iframe] = split.iframes;
+iframe.dispatchEvent(new Event('load'));
+const bridge = iframe.request.port, downlink = { close() {} }, uploaded = [];
+bridge.onmessage = ({ data }) => {
+  if (typeof data === 'string' || data instanceof ArrayBuffer) uploaded.push(data);
+};
+bridge.postMessage({ type: 'open', worker: true, downlink });
+const splitConfig = JSON.parse(uploaded.shift());
+downlink.onmessage({ data: { type: 'frame', data: JSON.stringify({ ...splitConfig, inputWidth: splitConfig.width,
+  inputHeight: splitConfig.height, pixelFormat: 'hevc-lossless', asyncUplink: true, init: '' }) } });
+split.frame(10);
+split.frame(11);
+assert.equal(split.copies.length, 1);
+const [scratch] = split.copyTargets;
+assert.ok(isSharedArrayBuffer(scratch.buffer));
+assert.equal(scratch.length, 24);
+scratch.fill(0xa5);
+split.copies[0]();
+await flush();
+assert.equal(split.copies.length, 2);
+assert.equal(split.copyTargets[1].buffer, scratch.buffer);
+assert.equal(new DataView(uploaded[0]).getUint32(0, true), 3);
+assert.deepEqual([...new Uint8Array(uploaded[0], 12)], Array(24).fill(0xa5));
+
+split.video.dispatchEvent(new Event('seeking'));
+split.copies[1]();
+await flush();
+assert.equal(uploaded.length, 1);
+bridge.postMessage({ type: 'frame', data: JSON.stringify({ accepted: 10 / 30 }) });
+for (let index = 12; index < 22; index++) split.frame(index);
+assert.equal(split.copyTargets[2].buffer, scratch.buffer);
+split.copies[2](new TypeError('Shared destination unavailable'));
+await flush();
+assert.ok(!isSharedArrayBuffer(split.copyTargets[3].buffer));
+split.copyTargets[3].fill(0x5a);
+split.copies[3]();
+await flush();
+assert.deepEqual([...new Uint8Array(uploaded[1], 12)], Array(24).fill(0x5a));
+split.frame(22);
+assert.ok(!isSharedArrayBuffer(split.copyTargets[4].buffer));
+split.copies[4]();
+await flush();
+splitSession.stop();
+const splitCounters = JSON.parse(split.document.documentElement.dataset.webVfgLastReport).counters;
+assert.equal(splitCounters.asyncNv12Readbacks, 1);
+assert.equal(splitCounters.asyncNv12Fallbacks, 1);
+assert.equal(splitCounters.nv12Inputs, 3);
+
+console.log('Direct WebSocket, split Worker pairing, ordered concurrent readback, single-slot NV12 readback and fallback, expiration, and seek passed.');

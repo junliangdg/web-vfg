@@ -772,8 +772,9 @@
       captureGaps: 0, outputVisibilityChanges: 0, originalVisibilityChanges: 0, nv12Inputs: 0,
       i420Inputs: 0, inputAllocations: 0, callbackMisses: 0, bufferedFrames: 0, drainedFrames: 0, sendBufferedFrames: 0,
       copyBusyDrops: 0, uplinkCreditDrops: 0, replyCreditDrops: 0, socketBackpressureDrops: 0, expiredDrops: 0,
-      uplinkReadbackWaits: 0, workerReadbacks: 0, workerReadbackFallbacks: 0 };
+      uplinkReadbackWaits: 0, workerReadbacks: 0, workerReadbackFallbacks: 0, asyncNv12Readbacks: 0, asyncNv12Fallbacks: 0 };
     let active = true, copying = 0, copyDelivery = Promise.resolve();
+    let nv12Scratch, asyncNv12Unavailable = false;
     let waitingInput;
     const readyInputs = [];
     let readbackRetry;
@@ -947,6 +948,7 @@
       if (animationTicket !== undefined) cancelAnimationFrame(animationTicket);
       stream.close();
       inputBuffers.clear();
+      nv12Scratch = undefined;
       clearWaitingInput();
       clearReadyInput();
       show(false);
@@ -977,6 +979,7 @@
       width = even(sourceWidth);
       height = even(sourceHeight);
       inputBuffers.clear();
+      nv12Scratch = undefined;
       generation++;
       configuring = true;
       reset();
@@ -1281,10 +1284,39 @@
           }
         }
         if (!workerCopy) {
-          const started = measure ? performance.now() : 0;
-          const readback = frame.copyTo(new Uint8Array(packet, inputPrefix), copyOptions);
-          copyCallMs = measure ? performance.now() - started : undefined;
-          await readback;
+          const pixels = new Uint8Array(packet, inputPrefix);
+          let scratch;
+          // The ordinary split pipeline allows one readback in flight. A shared destination
+          // lets Chrome complete GPU-backed NV12 readback asynchronously on supported paths.
+          if (nv12 && stream.splitSockets && stream.usesDedicatedWorker && !stream.bufferedPipeline && !asyncNv12Unavailable) {
+            try {
+              if (!nv12Scratch) {
+                const pages = Math.ceil(pixels.byteLength / 65536);
+                nv12Scratch = new Uint8Array(new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true }).buffer);
+              }
+              scratch = nv12Scratch.subarray(0, pixels.byteLength);
+              const started = measure ? performance.now() : 0;
+              const readback = frame.copyTo(scratch);
+              copyCallMs = measure ? performance.now() - started : undefined;
+              await readback;
+            } catch {
+              if (!active || input.epoch !== epoch) return;
+              asyncNv12Unavailable = true;
+              nv12Scratch = undefined;
+              scratch = undefined;
+              counters.asyncNv12Fallbacks++;
+            }
+          }
+          if (scratch) {
+            if (!active || input.epoch !== epoch) return;
+            pixels.set(scratch);
+            counters.asyncNv12Readbacks++;
+          } else {
+            const started = measure ? performance.now() : 0;
+            const readback = frame.copyTo(pixels, copyOptions);
+            copyCallMs = measure ? performance.now() - started : undefined;
+            await readback;
+          }
         }
         const copiedAt = performance.now();
         input.copyMs = copiedAt - now;
