@@ -8,6 +8,7 @@
 #include <bcrypt.h>
 #include <wincrypt.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <queue>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 namespace asio = boost::asio;
@@ -32,11 +34,32 @@ using namespace std::chrono_literals;
 
 constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
 constexpr std::size_t socketReadChunk = 256 * 1024;
+constexpr std::size_t splitInputLimit = 4;
 constexpr std::size_t inputHeaderSize = 12;
 constexpr std::size_t outputHeaderSize = 56;
+constexpr std::size_t outputDispatchLimit = 2;
+
+enum class FramePipeline { automatic, legacy, split, buffered, page, pageBuffered };
+
+FramePipeline framePipeline() {
+    wchar_t value[16]{};
+    const auto length = GetEnvironmentVariableW(L"WEBVFG_FRAME_PIPELINE", value, static_cast<DWORD>(std::size(value)));
+    if (!length || length >= std::size(value)) return FramePipeline::automatic;
+    const std::wstring_view mode(value, length);
+    if (mode == L"legacy") return FramePipeline::legacy;
+    if (mode == L"buffered") return FramePipeline::buffered;
+    if (mode == L"split") return FramePipeline::split;
+    if (mode == L"page") return FramePipeline::page;
+    if (mode == L"page-buffered") return FramePipeline::pageBuffered;
+    return FramePipeline::automatic;
+}
+
+double milliseconds(Clock::duration duration) {
+    return std::chrono::duration<double, std::milli>(duration).count();
+}
 
 double since(Clock::time_point time) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - time).count();
+    return milliseconds(Clock::now() - time);
 }
 
 double epoch() {
@@ -126,9 +149,10 @@ struct Input {
     double arrived{};
     Clock::time_point received;
     Clock::time_point readArmed, firstChunk, lastChunk;
-    std::size_t readChunks{};
+    std::size_t readChunks{}, queueDepth{};
     double longestReadGap{};
     json::array readGaps;
+    json::array previousRead, readStalls;
 };
 
 struct Output {
@@ -219,11 +243,12 @@ public:
             }
             output.stages.push_back(copied);
             if (input.readChunks) {
-                const auto readSpan = std::chrono::duration<double, std::milli>(input.received - input.firstChunk).count();
-                const auto armedBeforeLast = std::chrono::duration<double, std::milli>(input.received - input.readArmed).count();
+                const auto readSpan = milliseconds(input.received - input.firstChunk);
+                const auto armedBeforeLast = milliseconds(input.received - input.readArmed);
                 output.stages.push_back(json::object{{"readChunks", input.readChunks}, {"readSpanMs", readSpan},
                     {"armedBeforeLastMs", armedBeforeLast}, {"maxChunkGapMs", input.longestReadGap},
-                    {"gaps", input.readGaps}});
+                    {"queueDepth", input.queueDepth},
+                    {"gaps", input.readGaps}, {"previousRead", input.previousRead}, {"readStalls", input.readStalls}});
             }
             output.ingress = {pts, input.arrived, admitted};
         }
@@ -275,23 +300,50 @@ private:
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
     Connection(beast::tcp_stream stream, asio::thread_pool& workers,
-               const std::filesystem::path& root, std::function<void(bool)> closed)
-        : socket_(std::move(stream)), deadline_(socket_.get_executor()), workers_(workers),
-          processor_(root), closed_(std::move(closed)) {}
+               const std::filesystem::path& root, bool split, std::function<void(bool)> closed)
+        : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), workers_(workers),
+          processor_(root), closed_(std::move(closed)), split_(split) {}
 
     void start(http::request<http::empty_body> request) {
-        beast::get_lowest_layer(socket_).expires_never();
-        auto& tcpSocket = beast::get_lowest_layer(socket_).socket();
-        beast::error_code ignored;
-        tcpSocket.set_option(tcp::no_delay(true), ignored);
-        tcpSocket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ignored);
-        tcpSocket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ignored);
-        socket_.set_option(ws::stream_base::timeout{4s, 30s, true});
-        socket_.read_message_max(maxPacket);
-        socket_.auto_fragment(false);
+        setup(socket_, maxPacket);
         socket_.async_accept(request, [self = shared_from_this()](beast::error_code error) {
+            if (self->closedFlag_) return;
             if (error) self->close();
-            else self->read();
+            else {
+                self->uplinkReady_ = true;
+                if (self->split_ && !self->downlinkReady_) {
+                    self->deadline_.expires_after(4s);
+                    self->deadline_.async_wait([self](beast::error_code waitError) {
+                        if (!waitError) self->close();
+                    });
+                }
+                self->read();
+            }
+        });
+    }
+
+    bool canAttachOutput() const { return split_ && !closedFlag_ && !downlink_; }
+
+    void attachOutput(beast::tcp_stream stream, http::request<http::empty_body> request) {
+        downlink_.emplace(std::move(stream));
+        outputNetwork_ = downlink_->get_executor();
+        asio::post(outputNetwork_, [self = shared_from_this(), request = std::move(request)] {
+            setup(*self->downlink_, 1);
+            self->downlink_->async_accept(request, [self](beast::error_code error) {
+                asio::post(self->network_, [self, error] {
+                    if (self->closedFlag_) return;
+                    if (error) return self->close();
+                    self->downlinkReady_ = true;
+                    if (self->uplinkReady_) self->deadline_.cancel();
+                    self->read();
+                });
+                if (error) return;
+                // Read WebSocket control frames. Application data on this socket closes the session.
+                self->downlink_->async_read_some(asio::buffer(self->unexpectedDownlink_),
+                    [self](beast::error_code, std::size_t) {
+                        asio::post(self->network_, [self] { self->close(); });
+                    });
+            });
         });
     }
 
@@ -302,6 +354,11 @@ public:
         deadline_.cancel();
         beast::error_code ignored;
         beast::get_lowest_layer(socket_).socket().close(ignored);
+        if (downlink_) asio::post(outputNetwork_, [self] {
+            self->outputClosed_ = true;
+            beast::error_code error;
+            beast::get_lowest_layer(*self->downlink_).socket().close(error);
+        });
         processor_.cancel();
         closed_(claimed_);
     }
@@ -309,15 +366,77 @@ public:
     bool claimed() const { return claimed_; }
 
 private:
+    using FrameSocket = ws::stream<beast::tcp_stream, false>;
+
+    static void setup(FrameSocket& socket, std::size_t messageLimit) {
+        beast::get_lowest_layer(socket).expires_never();
+        auto& tcpSocket = beast::get_lowest_layer(socket).socket();
+        beast::error_code ignored;
+        tcpSocket.set_option(tcp::no_delay(true), ignored);
+        tcpSocket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ignored);
+        tcpSocket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ignored);
+        socket.set_option(ws::stream_base::timeout{4s, 30s, true});
+        socket.read_message_max(messageLimit);
+        socket.auto_fragment(false);
+    }
+
+    struct ReadStall {
+        Clock::time_point start, end;
+        unsigned blockers;
+    };
+    enum ReadBlocker : unsigned { frameWorker = 1, hevcDownlink = 2, controlDownlink = 4 };
+
+    bool outputFull() const {
+        // Bound encoded output independently from the browser's frame-group credits.
+        return split_ ? outgoingVideo_ >= 4 || outgoingCount_ >= 12 : outgoingCount_ >= outputDispatchLimit;
+    }
+
+    bool inputFull() const {
+        // Keep receiving while VFG processes earlier frames or HEVC output drains.
+        return pending_.size() >= (split_ ? splitInputLimit : 1);
+    }
+
+    void updateReadStall(Clock::time_point now) {
+        if (reading_ || !previousReadEnd_) return;
+        unsigned blockers = 0;
+        if (inputFull()) {
+            if (processing_) blockers |= frameWorker;
+            if (outputFull()) blockers |= outgoingVideo_ ? hevcDownlink : controlDownlink;
+        }
+        if (blockers == readBlockers_) return;
+        if (readBlockers_) readStalls_.push_back({readStallStart_, now, readBlockers_});
+        readStallStart_ = now;
+        readBlockers_ = blockers;
+    }
+
+    void schedule() {
+        dispatch();
+        read();
+    }
+
     void read() {
-        if (closedFlag_ || failing_ || reading_ || pending_) return;
-        auto input = std::move(spare_);
-        if (!input) input = std::make_shared<Input>();
+        if (closedFlag_ || failing_ || reading_ || !uplinkReady_ || (split_ && !downlinkReady_)) return;
+        if (traceSocketReads_) updateReadStall(Clock::now());
+        if (inputFull()) return;
+        auto input = spare_.empty() ? std::make_shared<Input>() : std::move(spare_.back());
+        if (!spare_.empty()) spare_.pop_back();
         if (traceSocketReads_) {
             input->readArmed = Clock::now();
             input->readChunks = 0;
             input->longestReadGap = 0;
             input->readGaps.clear();
+            input->previousRead.clear();
+            input->readStalls.clear();
+            if (previousReadEnd_) {
+                // Offsets use this read's arm time so the client can clip them to its send time.
+                input->previousRead = {milliseconds(previousReadArmed_ - input->readArmed),
+                    milliseconds(previousReadFirstChunk_ - input->readArmed), milliseconds(*previousReadEnd_ - input->readArmed)};
+                for (const auto& stall : readStalls_) {
+                    input->readStalls.emplace_back(json::array{milliseconds(stall.start - input->readArmed),
+                        milliseconds(stall.end - input->readArmed), stall.blockers});
+                }
+                readStalls_.clear();
+            }
         }
         reading_ = true;
         readChunk(input);
@@ -349,15 +468,21 @@ private:
             input->received = Clock::now();
             input->arrived = epoch();
             input->text = self->socket_.got_text();
-            self->pending_ = input;
-            self->dispatch();
+            if (self->traceSocketReads_) {
+                self->previousReadArmed_ = input->readArmed;
+                self->previousReadFirstChunk_ = input->readChunks ? input->firstChunk : input->received;
+                self->previousReadEnd_ = input->received;
+            }
+            self->pending_.push(input);
+            input->queueDepth = self->pending_.size();
+            self->schedule();
         });
     }
 
     void dispatch() {
-        // Keep at most one complete waiting input and one frame group in the worker.
-        if (closedFlag_ || failing_ || processing_ || !pending_ || outgoing_.size() >= 2) return;
-        auto input = std::move(pending_);
+        if (closedFlag_ || failing_ || processing_ || pending_.empty() || outputFull()) return;
+        auto input = std::move(pending_.front());
+        pending_.pop();
         processing_ = true;
         deadline_.expires_after(input->text ? 18s : 3s);
         const auto self = shared_from_this();
@@ -370,27 +495,25 @@ private:
             try {
                 output = self->processor_.process(*input, [self](double pts) {
                     // Admission releases Chrome's upload credit before waiting for the VFG result.
-                    asio::post(self->socket_.get_executor(), [self, pts] {
-                        if (!self->closedFlag_ && !self->failing_) self->sendJson({{"accepted", pts}});
+                    asio::post(self->network_, [self, pts] {
+                        if (!self->closedFlag_ && !self->failing_) self->acknowledge(pts);
                     });
                 });
             } catch (const std::exception& failure) {
                 error = failure.what();
             }
             input->buffer.consume(input->buffer.size());
-            asio::post(self->socket_.get_executor(),
+            asio::post(self->network_,
                 [self, input, output = std::move(output), error = std::move(error)]() mutable {
                     if (self->closedFlag_ || self->failing_) return;
                     self->deadline_.cancel();
                     self->processing_ = false;
                     if (!error.empty()) return self->fail(error);
-                    self->spare_ = input;
+                    self->spare_.push_back(input);
                     if (!output.text.empty() || !output.bytes.empty()) self->send(std::move(output));
-                    self->dispatch();
-                    self->read();
+                    self->schedule();
                 });
         });
-        read();
     }
 
     void sendJson(json::object message) {
@@ -399,45 +522,87 @@ private:
         send(std::move(output));
     }
 
-    void send(Output output) {
-        outgoing_.push(std::make_shared<Output>(std::move(output)));
-        if (!writing_) write();
+    void acknowledge(double pts) {
+        if (!split_) return sendJson({{"accepted", pts}});
+        if (acknowledgements_.size() >= 12) return close();
+        acknowledgements_.push(json::serialize(json::object{{"accepted", pts}}));
+        if (acknowledgements_.size() == 1) writeAcknowledgement();
     }
 
-    void write() {
-        if (closedFlag_ || writing_ || outgoing_.empty()) return;
-        const auto output = outgoing_.front();
-        const bool binary = !output->bytes.empty();
-        socket_.binary(binary);
-        if (output->profile) {
+    void writeAcknowledgement() {
+        socket_.text(true);
+        socket_.async_write(asio::buffer(acknowledgements_.front()),
+            [self = shared_from_this()](beast::error_code error, std::size_t) {
+                if (self->closedFlag_) return;
+                if (error) return self->close();
+                self->acknowledgements_.pop();
+                if (!self->acknowledgements_.empty()) self->writeAcknowledgement();
+            });
+    }
+
+    void send(Output output) {
+        if ((split_ || traceSocketReads_) && !output.bytes.empty()) ++outgoingVideo_;
+        ++outgoingCount_;
+        if (output.profile) {
             if (++packetId_ == 0) ++packetId_;
-            store(output->bytes, 12, epoch());
-            store(output->bytes, 28, packetId_);
-            output->stages[0] = packetId_;
+            store(output.bytes, 28, packetId_);
+            output.stages[0] = packetId_;
         }
+        if (traceSocketReads_) updateReadStall(Clock::now());
+        auto packet = std::make_shared<Output>(std::move(output));
+        if (downlink_) {
+            asio::post(outputNetwork_, [self = shared_from_this(), packet] {
+                if (self->outputClosed_) return;
+                self->downlinkQueue_.push(packet);
+                if (self->downlinkQueue_.size() == 1)
+                    self->writeFront(*self->downlink_, self->downlinkQueue_, self->outputClosed_, true);
+            });
+        } else {
+            outgoing_.push(std::move(packet));
+            if (outgoing_.size() == 1 && !closedFlag_) writeFront(socket_, outgoing_, closedFlag_, false);
+        }
+    }
+
+    // Each socket drains its own FIFO on its executor. Only queue accounting returns to the input executor.
+    void writeFront(FrameSocket& socket, std::queue<std::shared_ptr<Output>>& queue, bool& stopped, bool separateOutput) {
+        const auto output = queue.front();
+        const bool binary = !output->bytes.empty();
+        socket.binary(binary);
+        if (output->profile) store(output->bytes, 12, epoch());
         const auto start = Clock::now();
-        writing_ = true;
         const auto data = binary ? asio::buffer(output->bytes) : asio::buffer(output->text);
-        socket_.async_write(data, [self = shared_from_this(), output, start](beast::error_code error, std::size_t) {
-            self->writing_ = false;
-            if (self->closedFlag_) return;
-            if (error) return self->close();
-            self->outgoing_.pop();
-            if (output->profile) {
-                output->stages[1] = since(start);
-                self->sendTrace_.push_back(std::move(output->stages));
-                self->ingress_.push_back(std::move(output->ingress));
-                if (self->sendTrace_.size() == 12 && !self->failing_) {
-                    self->sendJson({{"sendTrace", std::move(self->sendTrace_)},
-                                    {"ingress", std::move(self->ingress_)}});
-                    self->sendTrace_.clear();
-                    self->ingress_.clear();
-                }
+        socket.async_write(data, [self = shared_from_this(), output, start, &socket, &queue, &stopped, separateOutput]
+                (beast::error_code error, std::size_t) {
+            const auto elapsed = since(start);
+            queue.pop();
+            if (separateOutput && error) stopped = true;
+            if (!stopped && !error && !queue.empty()) self->writeFront(socket, queue, stopped, separateOutput);
+            if (separateOutput) {
+                asio::post(self->network_, [self, output, error, elapsed] { self->writeDone(output, error, elapsed); });
+            } else {
+                self->writeDone(output, error, elapsed);
             }
-            if (self->outgoing_.empty() && self->failing_) return self->close();
-            self->write();
-            self->dispatch();
         });
+    }
+
+    void writeDone(const std::shared_ptr<Output>& output, beast::error_code error, double elapsed) {
+        if (closedFlag_) return;
+        if (error) return close();
+        --outgoingCount_;
+        if ((split_ || traceSocketReads_) && !output->bytes.empty()) --outgoingVideo_;
+        if (traceSocketReads_) updateReadStall(Clock::now());
+        if (output->profile) {
+            output->stages[1] = elapsed;
+            sendTrace_.push_back(std::move(output->stages));
+            ingress_.push_back(std::move(output->ingress));
+            if (sendTrace_.size() == 12 && !failing_) {
+                sendJson({{"sendTrace", std::move(sendTrace_)}, {"ingress", std::move(ingress_)}});
+                sendTrace_.clear();
+                ingress_.clear();
+            }
+        }
+        if (!outgoingCount_ && failing_) return close();
+        schedule();
     }
 
     void fail(std::string_view error) {
@@ -452,14 +617,20 @@ private:
         sendJson({{"error", error}});
     }
 
-    ws::stream<beast::tcp_stream, false> socket_;
+    FrameSocket socket_;
+    std::optional<FrameSocket> downlink_;
+    std::array<std::byte, 1> unexpectedDownlink_{};
+    asio::any_io_executor network_, outputNetwork_;
     asio::steady_timer deadline_;
     asio::thread_pool& workers_;
     FrameProcessor processor_;
     std::function<void(bool)> closed_;
-    std::shared_ptr<Input> pending_;
-    std::shared_ptr<Input> spare_;
+    std::queue<std::shared_ptr<Input>> pending_;
+    std::vector<std::shared_ptr<Input>> spare_;
     std::queue<std::shared_ptr<Output>> outgoing_;
+    std::queue<std::shared_ptr<Output>> downlinkQueue_;
+    std::queue<std::string> acknowledgements_;
+    std::size_t outgoingCount_{}, outgoingVideo_{};
     json::array sendTrace_;
     json::array ingress_;
     std::uint32_t packetId_{};
@@ -468,17 +639,36 @@ private:
     bool failing_{};
     bool processing_{};
     bool reading_{};
-    bool writing_{};
+    bool outputClosed_{}; // Accessed by the output executor.
+    const bool split_;
+    bool uplinkReady_{}, downlinkReady_{};
     const bool traceSocketReads_ = GetEnvironmentVariableW(L"WEBVFG_UPLINK_TRACE_SOCKET_READS", nullptr, 0) != 0;
+    std::optional<Clock::time_point> previousReadEnd_;
+    Clock::time_point previousReadArmed_, previousReadFirstChunk_, readStallStart_;
+    unsigned readBlockers_{};
+    std::vector<ReadStall> readStalls_;
 };
 
 class Host {
 public:
     Host(std::filesystem::path root, std::string extension)
         : root_(std::move(root)), extension_(std::move(extension)),
-          listener_(io_, {asio::ip::address_v4::loopback(), 0}), port_(listener_.local_endpoint().port()) {
-        accept();
+          listener_(io_, {asio::ip::address_v4::loopback(), 0}),
+          outputListener_(outputIo_), port_(listener_.local_endpoint().port()) {
+        if (pipeline_ != FramePipeline::legacy) {
+            outputListener_ = tcp::acceptor(outputIo_, {asio::ip::address_v4::loopback(), 0});
+            outputPort_ = outputListener_.local_endpoint().port();
+            accept(outputListener_, outputHandshakes_);
+        }
+        accept(listener_, handshakes_);
         thread_ = std::thread([this] { io_.run(); });
+        try {
+            if (outputPort_) outputThread_ = std::thread([this] { outputIo_.run(); });
+        } catch (...) {
+            io_.stop();
+            thread_.join();
+            throw;
+        }
     }
 
     ~Host() {
@@ -487,6 +677,11 @@ public:
             stopSession();
         });
         workers_.join();
+        if (outputThread_.joinable()) {
+            asio::post(outputIo_, [this] { outputListener_.close(); });
+            outputWork_.reset();
+            outputThread_.join();
+        }
         io_.stop();
         thread_.join();
     }
@@ -516,9 +711,10 @@ private:
     }
 
     struct Session {
-        std::string id, ticket, directTicket, owner, origin;
+        std::string id, ticket, directTicket, pageOutputTicket, owner, origin;
         Clock::time_point expiry;
         std::shared_ptr<Connection> connection;
+        bool split{}, pageConnection{};
     };
 
     void expire() {
@@ -542,6 +738,11 @@ private:
         auto reply = status();
         reply["ticket"] = session_->ticket;
         reply["directTicket"] = session_->directTicket;
+        if (session_->split) {
+            reply["outputPort"] = outputPort_;
+            reply["bufferedPipeline"] = pipeline_ == FramePipeline::buffered || pipeline_ == FramePipeline::pageBuffered;
+            if (!session_->pageOutputTicket.empty()) reply["pageOutputTicket"] = session_->pageOutputTicket;
+        }
         return reply;
     }
 
@@ -568,8 +769,12 @@ private:
             }
             stopSession();
         }
-        session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin),
-                           Clock::now() + 12s, {}};
+        const auto preferParallel = message.if_contains("preferParallel");
+        const bool page = pipeline_ == FramePipeline::page || pipeline_ == FramePipeline::pageBuffered ||
+            (pipeline_ == FramePipeline::automatic && preferParallel && preferParallel->is_bool() && preferParallel->as_bool());
+        const bool split = page || pipeline_ == FramePipeline::split || pipeline_ == FramePipeline::buffered;
+        session_ = Session{randomHex(), randomHex(), randomHex(), page ? randomHex() : std::string{},
+                           std::string(owner), std::string(origin), Clock::now() + 12s, {}, split};
         return connectionDetails();
     }
 
@@ -580,39 +785,59 @@ private:
         http::request_parser<http::empty_body> parser;
     };
 
-    void accept() {
-        listener_.async_accept([this](beast::error_code error, tcp::socket socket) {
-            if (!listener_.is_open()) return;
-            if (!error && handshakes_ < 16) {
-                ++handshakes_;
+    void accept(tcp::acceptor& listener, unsigned& handshakes) {
+        listener.async_accept([this, &listener, &handshakes](beast::error_code error, tcp::socket socket) {
+            if (!listener.is_open()) return;
+            if (!error && handshakes < 16) {
+                ++handshakes;
                 auto upgrade = std::make_shared<Upgrade>(std::move(socket));
                 upgrade->stream.expires_after(4s);
                 http::async_read(upgrade->stream, upgrade->buffer, upgrade->parser,
-                    [this, upgrade](beast::error_code readError, std::size_t) {
-                        --handshakes_;
-                        if (!readError && listener_.is_open()) upgradeSocket(upgrade);
+                    [this, &listener, &handshakes, upgrade](beast::error_code readError, std::size_t) {
+                        --handshakes;
+                        if (readError || !listener.is_open()) return;
+                        if (&listener == &listener_) upgradeSocket(upgrade, false);
+                        else asio::post(io_, [this, upgrade] {
+                            if (listener_.is_open()) upgradeSocket(upgrade, true);
+                        });
                     });
             }
-            accept();
+            accept(listener, handshakes);
         });
     }
 
-    void upgradeSocket(const std::shared_ptr<Upgrade>& upgrade) {
+    void upgradeSocket(const std::shared_ptr<Upgrade>& upgrade, bool receiveOnly) {
         expire();
         auto request = upgrade->parser.release();
         auto target = std::string_view(request.target());
         constexpr std::string_view prefix = "/frames?ticket=";
-        if (session_ && Clock::now() < session_->expiry && ws::is_upgrade(request) && target.starts_with(prefix)) {
-            const auto ticket = target.substr(prefix.size());
+        constexpr std::string_view outputPrefix = "/output?ticket=";
+        constexpr std::string_view splitSuffix = "&split=1";
+        if (receiveOnly && session_ && session_->connection && Clock::now() < session_->expiry &&
+                ws::is_upgrade(request) && target.starts_with(outputPrefix) && session_->connection->canAttachOutput()) {
+            const std::string_view origin = session_->pageConnection ? session_->origin : extension_;
+            const std::string_view ticket = session_->pageConnection ? session_->pageOutputTicket : session_->ticket;
+            if (request[http::field::origin] == origin && !ticket.empty() && sameTicket(target.substr(outputPrefix.size()), ticket)) {
+                if (session_->pageConnection) session_->pageOutputTicket.clear();
+                session_->connection->attachOutput(std::move(upgrade->stream), std::move(request));
+                return;
+            }
+        }
+        if (!receiveOnly && session_ && Clock::now() < session_->expiry && ws::is_upgrade(request) && target.starts_with(prefix)) {
+            auto ticket = target.substr(prefix.size());
+            const auto split = ticket.ends_with(splitSuffix);
+            if (split) ticket.remove_suffix(splitSuffix.size());
             const auto origin = request[http::field::origin];
-            const auto relay = origin == extension_ && sameTicket(ticket, session_->ticket);
+            const auto relay = (!split || session_->split) && origin == extension_ && sameTicket(ticket, session_->ticket);
             const auto direct = !session_->connection && origin == session_->origin && !session_->directTicket.empty() &&
-                sameTicket(ticket, session_->directTicket);
+                (split ? !session_->pageOutputTicket.empty() : !session_->split) && sameTicket(ticket, session_->directTicket);
             if (direct || (relay && (!session_->connection || !session_->connection->claimed()))) {
                 if (auto idle = std::move(session_->connection)) idle->close();
                 session_->directTicket.clear();
+                session_->pageConnection = direct && split;
+                if (!session_->pageConnection) session_->pageOutputTicket.clear();
                 const auto id = session_->id;
-                session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_,
+                session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_, split,
                     [this, id](bool claimed) {
                         if (session_ && session_->id == id && session_->connection) {
                             if (claimed) session_.reset();
@@ -626,20 +851,25 @@ private:
         auto reply = std::make_shared<http::response<http::empty_body>>(http::status::forbidden, request.version());
         reply->keep_alive(false);
         reply->prepare_payload();
-        http::async_write(upgrade->stream, *reply,
-            [upgrade, reply](beast::error_code, std::size_t) {});
+        asio::dispatch(upgrade->stream.get_executor(), [upgrade, reply] {
+            http::async_write(upgrade->stream, *reply, [upgrade, reply](beast::error_code, std::size_t) {});
+        });
     }
 
     const std::filesystem::path root_;
     const std::string extension_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
+    asio::io_context outputIo_{1};
+    asio::executor_work_guard<asio::io_context::executor_type> outputWork_{asio::make_work_guard(outputIo_)};
     asio::thread_pool workers_{1};
-    tcp::acceptor listener_;
+    tcp::acceptor listener_, outputListener_;
     const unsigned port_;
+    const FramePipeline pipeline_ = framePipeline();
+    unsigned outputPort_{};
     std::optional<Session> session_;
-    unsigned handshakes_{};
-    std::thread thread_;
+    unsigned handshakes_{}, outputHandshakes_{};
+    std::thread thread_, outputThread_;
 };
 
 std::optional<json::object> readNative() {

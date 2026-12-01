@@ -1,3 +1,68 @@
+import { openFrameRelay } from './frame-relay-transport.js';
+
+function relayFrames(channel, connection) {
+  let worker, closeSocket, startupTimer, downlink;
+  function stopWorker() {
+    clearTimeout(startupTimer);
+    downlink?.terminate();
+    if (!worker) return;
+    worker.onmessage = worker.onerror = null;
+    worker.terminate();
+    worker = undefined;
+  }
+  function relayInFrame() {
+    stopWorker();
+    closeSocket = openFrameRelay(channel, connection);
+  }
+  function attachOutput() {
+    const pair = new MessageChannel();
+    try {
+      downlink = new Worker(new URL('./frame-relay-worker.js', import.meta.url), {
+        type: 'module', name: 'Web VFG HEVC receiver',
+      });
+    } catch {
+      worker.postMessage({});
+      return;
+    }
+    downlink.onerror = event => {
+      event.preventDefault();
+      worker.postMessage({});
+    };
+    downlink.onmessage = ({ data }) => {
+      if (data === 'ready') downlink.postMessage({ channel: pair.port1, connection, receive: true }, [pair.port1]);
+      else if (data === 'output-ready') worker.postMessage({ downlink: pair.port2 }, [pair.port2]);
+      else if (data === 'output-failed') worker.postMessage({});
+    };
+  }
+  window.addEventListener('pagehide', () => {
+    stopWorker();
+    closeSocket?.();
+  }, { once: true });
+
+  try {
+    worker = new Worker(new URL('./frame-relay-worker.js', import.meta.url), {
+      type: 'module', name: 'Web VFG frame transport',
+    });
+  } catch {
+    relayInFrame();
+    return;
+  }
+  // Wait for the packaged script to load before handing over the only copy of the port.
+  startupTimer = setTimeout(relayInFrame, 300);
+  worker.onerror = event => {
+    event.preventDefault();
+    relayInFrame();
+  };
+  worker.onmessage = () => {
+    clearTimeout(startupTimer);
+    worker.onmessage = worker.onerror = null;
+    if (connection.splitFrames) worker.onmessage = ({ data }) => {
+      if (data === 'uplink-ready') attachOutput();
+    };
+    worker.postMessage({ channel, connection }, [channel]);
+  };
+}
+
 if (window !== parent) window.addEventListener('message', async function connect(event) {
   if (!event.isTrusted || event.source !== parent || event.data?.type !== 'webvfg-relay' || event.ports.length !== 1 ||
       typeof event.data.sessionId !== 'string') return;
@@ -11,39 +76,5 @@ if (window !== parent) window.addEventListener('message', async function connect
     return;
   }
   window.removeEventListener('message', connect);
-  const socket = new WebSocket(`ws://127.0.0.1:${connection.port}/frames?ticket=${encodeURIComponent(connection.ticket)}`);
-  socket.binaryType = 'arraybuffer';
-  window.addEventListener('pagehide', () => socket.close(), { once: true });
-  let profileId;
-  let serverProfiling = false;
-  socket.onopen = () => channel.postMessage({ type: 'open' });
-  socket.onmessage = ({ data }) => {
-    if (typeof data === 'string') return channel.postMessage({ type: 'frame', data });
-    const socketAt = profileId === undefined ? undefined : performance.timeOrigin + performance.now();
-    channel.postMessage({ type: 'frame', data, socketAt }, [data]);
-  };
-  socket.onclose = event => channel.postMessage({ type: 'close', code: event.code });
-  channel.onmessage = ({ data }) => {
-    if (data?.type === 'stop') return socket.close();
-    if (data?.type === 'diagnostic-start' || data?.type === 'diagnostic-stop') {
-      profileId = data.type === 'diagnostic-start' ? data.id : undefined;
-      const enabled = profileId !== undefined && data.server === true;
-      if (socket.readyState === WebSocket.OPEN && enabled !== serverProfiling) {
-        socket.send(JSON.stringify({ type: 'profile', enabled }));
-        serverProfiling = enabled;
-      }
-    }
-    else if (socket.readyState === WebSocket.OPEN && typeof data === 'string') socket.send(data);
-    else if (socket.readyState === WebSocket.OPEN && data instanceof ArrayBuffer) {
-      const socketAt = profileId === undefined ? undefined : performance.timeOrigin + performance.now();
-      socket.send(data);
-      const recycle = { type: 'recycle', data };
-      if (socketAt !== undefined) {
-        recycle.id = profileId++;
-        recycle.socketAt = socketAt;
-        recycle.sendMs = performance.timeOrigin + performance.now() - socketAt;
-      }
-      channel.postMessage(recycle, [data]);
-    }
-  };
+  relayFrames(channel, connection);
 });

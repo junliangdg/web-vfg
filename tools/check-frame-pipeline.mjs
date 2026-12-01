@@ -7,8 +7,8 @@ const flush = () => new Promise(setImmediate);
 const direct = { port: 14200, ticket: 'direct-ticket' };
 const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 
-function fixture(permission = 'granted', { width = 4, height = 4, fps = 60 } = {}) {
-  const sockets = [], iframes = [], ports = [], copies = [];
+function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, pageWorkers = false } = {}) {
+  const sockets = [], iframes = [], ports = [], copies = [], workers = [];
   const timers = new Map();
   let now = 0, nextTimer = 0;
   const document = new EventTarget();
@@ -55,7 +55,15 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60 } = {
   const video = Object.assign(new Video(), { videoWidth: width, videoHeight: height, readyState: 2, playbackRate: 1 });
   const context = {
     ArrayBuffer, AbortController, atob, document, WebSocket: Socket, window: new EventTarget(),
-    URL: class extends URL { static createObjectURL() { return 'blob:test'; } },
+    URL: class extends URL { static createObjectURL() { return 'blob:test'; } static revokeObjectURL() {} },
+    Blob,
+    Worker: pageWorkers ? class {
+      sent = [];
+      constructor(_url, { name }) { this.name = name; workers.push(this); }
+      postMessage(data) { this.sent.push(data); }
+      receive(data) { this.onmessage?.({ data }); }
+      terminate() { this.terminated = true; }
+    } : undefined,
     ResizeObserver: class { observe() {} disconnect() {} },
     MediaSource: class extends EventTarget { static isTypeSupported() { return true; } },
     VideoFrame: class {
@@ -63,6 +71,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60 } = {
       colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
       visibleRect = { x: 0, y: 0, width, height };
       copyTo() { return new Promise(resolve => copies.push(resolve)); }
+      clone() { return new this.constructor(); }
       close() {}
     },
     location: { hostname: 'video.example' }, performance: { timeOrigin: 1000, now: () => now },
@@ -89,7 +98,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60 } = {
   };
   vm.runInNewContext(script.replace('  chrome.runtime.onMessage.addListener',
     '  globalThis.pipeline = { frameStream, sourceCadence, start };\n  chrome.runtime.onMessage.addListener'), context);
-  return { ...context.pipeline, sockets, iframes, ports, copies, video, document,
+  return { ...context.pipeline, sockets, iframes, ports, copies, workers, video, document,
     advance: ms => { now += ms; },
     timeout() { const [[id, callback]] = timers; timers.delete(id); callback(); },
     frame(index) {
@@ -240,4 +249,35 @@ qhdSession.stop();
 const qhdCounters = JSON.parse(qhd.document.documentElement.dataset.webVfgLastReport).counters;
 assert.equal(qhdCounters.uplinkReadbackWaits, 3);
 assert.equal(qhdCounters.queueDrops, 0);
-console.log('Direct WebSocket, relay fallback, bounded readback, uplink protection, expiration, and seek passed.');
+
+const parallel = fixture('granted', { pageWorkers: true });
+parallel.sourceCadence(parallel.video);
+for (let index = 0; index < 10; index++) parallel.frame(index);
+const parallelSession = parallel.start(parallel.video, { ...connection, direct: { ...direct,
+  outputPort: 14201, outputTicket: 'output-ticket', bufferedPipeline: true } });
+await flush();
+const [upload, receive] = parallel.workers;
+assert.match(upload.sent[0].path, /ticket=direct-ticket&split=1$/);
+assert.equal(receive.sent.length, 0);
+upload.receive({ type: 'open' });
+assert.equal(receive.sent[0].path, '/output?ticket=output-ticket');
+receive.receive({ type: 'open' });
+const [, , firstCopy, secondCopy] = parallel.workers;
+for (const worker of [firstCopy, secondCopy]) worker.receive('ready');
+const parallelConfig = JSON.parse(upload.sent[1]);
+receive.receive({ type: 'frame', data: JSON.stringify({ ...parallelConfig, inputWidth: parallelConfig.width,
+  inputHeight: parallelConfig.height, pixelFormat: 'hevc-lossless', asyncUplink: true, init: '' }) });
+parallel.frame(10);
+parallel.frame(11);
+assert.equal(firstCopy.sent.length, 1);
+assert.equal(secondCopy.sent.length, 1);
+const uploadedFrames = () => upload.sent.filter(packet => packet instanceof ArrayBuffer);
+secondCopy.receive({ packet: secondCopy.sent[0].packet });
+await flush();
+assert.equal(uploadedFrames().length, 0);
+firstCopy.receive({ packet: firstCopy.sent[0].packet });
+await flush();
+assert.deepEqual(uploadedFrames().map(packet => Math.round(new DataView(packet).getFloat64(4, true) * 60)), [10, 11]);
+parallelSession.stop();
+assert.ok(parallel.workers.every(worker => worker.terminated));
+console.log('Direct WebSocket, split Worker pairing, ordered concurrent readback, relay fallback, expiration, and seek passed.');

@@ -136,17 +136,26 @@ async function inspectTab(tabId, limits, { playingOnly, findEmbedded = false }, 
   return selected;
 }
 
-async function start(tabId, { documentId, origin }, replaceSessionId, stats, limits) {
+async function start(tabId, { documentId, origin, preferParallel }, replaceSessionId, stats, limits) {
   const target = { documentId };
   const response = await nativeRequest({
-    action: 'start', owner: `${tabId}:${documentId}`, origin, replaceSessionId,
+    action: 'start', owner: `${tabId}:${documentId}`, origin, replaceSessionId, preferParallel: preferParallel === true,
   });
   if (response.busy) return { busy: true };
   const registration = { tabId, documentId, origin, ticket: response.ticket, port: response.port,
+    outputPort: response.outputPort, bufferedPipeline: response.bufferedPipeline === true,
     timeout: setTimeout(() => streams.delete(response.sessionId), 12000) };
   streams.set(response.sessionId, registration);
   try {
-    const direct = response.directTicket ? { port: response.port, ticket: response.directTicket } : undefined;
+    let direct;
+    if (response.directTicket) {
+      if (response.pageOutputTicket) {
+        direct = { port: response.port, ticket: response.directTicket, outputPort: registration.outputPort,
+          outputTicket: response.pageOutputTicket, bufferedPipeline: registration.bufferedPipeline };
+      } else if (!Number.isInteger(registration.outputPort)) {
+        direct = { port: response.port, ticket: response.directTicket };
+      }
+    }
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
       sessionId: response.sessionId, direct, playingOnly: true, stats: stats === true, limits }, target);
     if (!result || result.error) throw Error(result?.error || '播放器已改变，请重试。');
@@ -362,7 +371,8 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if (frame?.documentLifecycle !== 'active' || registration.bridge ||
           streams.get(message.sessionId) !== registration) return reply();
       registration.bridge = true;
-      reply({ port: registration.port, ticket: registration.ticket });
+      reply({ port: registration.port, ticket: registration.ticket, outputPort: registration.outputPort,
+        splitFrames: Number.isInteger(registration.outputPort), bufferedPipeline: registration.bufferedPipeline });
     }, () => reply());
     return true;
   }

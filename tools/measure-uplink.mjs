@@ -38,9 +38,9 @@ const deferredSend = process.env.WEBVFG_UPLINK_DEFER_SEND === '1';
 const leadOverride = process.env.WEBVFG_MSE_TARGET_MS;
 const startupOverride = process.env.WEBVFG_MSE_STARTUP_MS;
 const benchmarkTransport = process.env.WEBVFG_BENCH_TRANSPORT;
-const expectedTransport = benchmarkTransport ?? 'direct';
-assert.ok(!benchmarkTransport || ['direct', 'transferable', 'relay'].includes(benchmarkTransport), 'Invalid benchmark transport.');
-assert.ok(youtube || expectedTransport === 'direct', 'Local loopback playback always tries direct first.');
+let expectedTransport = benchmarkTransport ?? 'direct';
+assert.ok(!benchmarkTransport || ['direct', 'page-workers', 'transferable', 'relay'].includes(benchmarkTransport), 'Invalid benchmark transport.');
+assert.ok(youtube || ['direct', 'page-workers'].includes(expectedTransport), 'Local loopback playback always tries direct first.');
 assert.ok(!deferredSend || expectedTransport === 'direct', 'Deferred send requires direct transport.');
 assert.ok(!(checkPixels && traceMse), 'Pixel and MSE trace diagnostics must run separately.');
 assert.ok(!traceChrome || (youtube && !checkPixels && !traceMse && !sampleNv12 && expectedTransport === 'direct'),
@@ -248,10 +248,10 @@ try {
       player = player.replace(marker, 'const protectUplinkReadback = false;');
     }
     if (deferredSend) {
-      const setup = '    let waitingInput, readyInput;';
-      const drain = '        copying = false;\n        drainCapture();';
+      const setup = '    let waitingInput;';
+      const drain = '        releaseCopy?.();\n        drainCapture();';
       assert.ok(player.includes(setup) && player.includes(drain));
-      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        copying = false;
+      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        releaseCopy?.();
         if (!globalThis.scheduler || stream.transport !== 'direct') drainCapture();
         else if (!captureDrainPosted) {
           captureDrainPosted = true;
@@ -302,7 +302,7 @@ ${marker}`);
     await writeFile(playerPath, player);
   }
   const { id: extension } = await command('Extensions.loadUnpacked', { path: extensionPath });
-  const loopbackPermission = youtube ? (expectedTransport === 'direct' ? 'granted' : 'denied') : undefined;
+  const loopbackPermission = youtube ? (['direct', 'page-workers'].includes(expectedTransport) ? 'granted' : 'denied') : undefined;
   if (youtube) await command('Browser.setPermission', { origin: watch.origin,
     permission: { name: 'loopback-network' }, setting: loopbackPermission });
   const tabUrl = youtube ? 'about:blank#webvfg-benchmark' : url;
@@ -395,6 +395,7 @@ ${marker}`);
   }, 'HEVC output', youtube ? 30000 : undefined);
   const transport = (await snapshot()).report.transport;
   console.log('HEVC output:', transport);
+  if (!benchmarkTransport && !youtube && transport === 'page-workers') expectedTransport = transport;
   assert.equal(transport, expectedTransport);
   await foreground(true);
   if (youtube) {

@@ -7,7 +7,8 @@ endif()
 enable_language(RC)
 
 set(extension_dir "${CMAKE_CURRENT_BINARY_DIR}/chrome-extension")
-set(extension_files worker.js popup.html popup.js media-cors.js frame-player.js frame-relay.html frame-relay.js)
+set(extension_files worker.js popup.html popup.js media-cors.js frame-player.js frame-relay.html frame-relay.js
+    frame-relay-transport.js frame-relay-worker.js)
 configure_file(chrome-extension/manifest.json.in "${extension_dir}/manifest.json" @ONLY)
 foreach(file IN LISTS extension_files)
     configure_file("chrome-extension/${file}" "${extension_dir}/${file}" COPYONLY)
@@ -28,8 +29,8 @@ endforeach()
 target_link_libraries(nvidia-video PRIVATE d3d11 d3dcompiler dxgi)
 target_link_libraries(vfg-frames PRIVATE nvidia-video d3d11 d3dcompiler)
 target_compile_definitions(webvfg-native-host PRIVATE BOOST_ALL_NO_LIB _WIN32_WINNT=0x0A00)
-# Debug builds of the Boost-based host exceed MSVC's default object section limit.
-target_compile_options(webvfg-native-host PRIVATE "$<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:/bigobj>")
+# The Boost-based host exceeds MSVC's default object section limit.
+target_compile_options(webvfg-native-host PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
 target_link_libraries(webvfg-native-host PRIVATE bcrypt crypt32 ws2_32 mswsock)
 
 include(cmake/Boost.cmake)

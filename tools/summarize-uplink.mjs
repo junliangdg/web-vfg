@@ -17,6 +17,64 @@ function tail(values) {
   return { p95: percentile(.95), p99: percentile(.99), max: percentile(1) };
 }
 
+function summarizeReadSchedule(reads) {
+  const rows = reads.flatMap(read => {
+    if (read.previousRead?.length !== 3 || !Array.isArray(read.readStalls)) return [];
+    const delayMs = Math.max(0, read.sendToArmMs);
+    // Host timestamps are relative to the next read's arm time. Count only time after Chrome sends.
+    const overlap = (start, end) => Math.max(0, Math.min(0, end) - Math.max(-delayMs, start));
+    const [previousArm, previousFirstChunk, previousEnd] = read.previousRead;
+    const row = { delayMs, previousReadMs: overlap(previousArm, previousEnd),
+      previousPayloadReadMs: overlap(previousFirstChunk, previousEnd), pendingFullMs: 0, workerOnlyMs: 0,
+      hevcOnlyMs: 0, workerAndHevcMs: 0, hevcQueueMs: 0, controlQueueMs: 0 };
+    for (const [start, end, blockers] of read.readStalls) {
+      const elapsed = overlap(start, end);
+      row.pendingFullMs += elapsed;
+      if (blockers === 1) row.workerOnlyMs += elapsed;
+      if (blockers === 2) row.hevcOnlyMs += elapsed;
+      if (blockers === 3) row.workerAndHevcMs += elapsed;
+      if (blockers & 2) row.hevcQueueMs += elapsed;
+      if (blockers & 4) row.controlQueueMs += elapsed;
+    }
+    row.unattributedMs = Math.max(0, delayMs - row.previousReadMs - row.pendingFullMs);
+    return [row];
+  });
+  if (!rows.length) return;
+  return { samples: rows.length, ...Object.fromEntries(Object.keys(rows[0]).map(key => {
+    const values = rows.map(row => row[key]);
+    return [key, { ...tail(values), total: round(values.reduce((sum, value) => sum + value, 0)),
+      framesOverPointOneMs: values.filter(value => value > .1).length }];
+  })) };
+}
+
+function summarizeOverlap(capture, transport, sends, reads) {
+  const countOverlap = (first, second) => {
+    const overlaps = first.map(a => Math.max(0, ...second.filter(b => a.id !== b.id)
+      .map(b => Math.min(a.end, b.end) - Math.max(a.start, b.start))));
+    return { samples: overlaps.length, overlapped: overlaps.filter(ms => ms > 1).length, p95Ms: p95(overlaps) };
+  };
+  const intervals = (rows, id, start, end) => rows.map(row => ({ id: id(row), start: start(row), end: end(row) }))
+    .filter(row => [row.start, row.end].every(Number.isFinite) && row.end >= row.start);
+  const sendByPacket = new Map(sends.map(row => [row[0], row]));
+  const readback = intervals(capture, row => row.sourceId, row => row.copyStartedAt, row => row.copiedAt);
+  const chromeUpload = intervals(transport, row => row.sourceId, row => row.uploadSocketAt,
+    row => row.uploadSocketAt + row.socketSendMs);
+  const hostRead = intervals(transport, row => row.sourceId,
+    row => row.hostReceivedAt - sendByPacket.get(row.packetId)?.[9]?.readSpanMs, row => row.hostReceivedAt);
+  const hostWrite = intervals(transport, row => row.sourceId, row => row.hostSendAt,
+    row => row.hostSendAt + sendByPacket.get(row.packetId)?.[1]);
+  const chromeReceive = intervals(transport, row => row.sourceId, row => row.hostSendAt, row => row.receiveSocketAt);
+  if (!readback.length || !hostRead.length || !hostWrite.length) return;
+  return {
+    readbackWithChromeUpload: countOverlap(readback, chromeUpload),
+    readbackWithHostRead: countOverlap(readback, hostRead),
+    hostReadWithHostWrite: countOverlap(hostRead, hostWrite),
+    chromeUploadWithDownlinkDelivery: countOverlap(chromeUpload, chromeReceive),
+    hostInputQueueDepth: tail(reads.map(row => row.queueDepth)),
+    downlinkWorkerToPageMs: tail(transport.map(row => row.returnPortMs)),
+  };
+}
+
 function displayChains(csv, run) {
   const [header, ...lines] = csv.trim().split(/\r?\n/);
   const names = header.replace(/^\uFEFF/, '').split(',');
@@ -252,7 +310,9 @@ async function runStats(dir) {
       sendToFirstMs: tail(reads.map(row => row.sendToFirstMs)),
       firstToLastMs: tail(reads.map(row => row.readSpanMs)),
       maxIntraMessageGapMs: tail(reads.map(row => row.maxChunkGapMs)),
+      schedule: summarizeReadSchedule(reads),
     } : null,
+    overlap: summarizeOverlap(capture, transport, sends, reads),
     mse: { waits: finish.report.media.waits - start.report.media.waits, dropped: finish.report.media.dropped - start.report.media.dropped,
       catchUps: finish.report.media.catchUps - start.report.media.catchUps, leadP95: metric(mse, row => row.bufferLeadMs),
       acceleratedSamples: mse.filter(row => row.playbackRate > 1).length,

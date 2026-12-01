@@ -167,14 +167,78 @@
     }
   }
 
+  function copyFramesOnWorker() {
+    self.onmessage = async ({ data: { frame, packet, offset, options } }) => {
+      let copyCallMs, failed = false;
+      try {
+        const destination = new Uint8Array(packet, offset);
+        const started = performance.now();
+        const copy = frame.copyTo(destination, options);
+        copyCallMs = performance.now() - started;
+        await copy;
+      } catch {
+        failed = true;
+      } finally {
+        frame.close();
+      }
+      self.postMessage({ packet, copyCallMs, failed }, [packet]);
+    };
+    self.postMessage('ready');
+  }
+
+  function runSocketWorker() {
+    const now = () => performance.timeOrigin + performance.now();
+    self.onmessage = ({ data: { port, path, upload } }) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+      socket.binaryType = 'arraybuffer';
+      let diagnosticId, serverProfiling = false;
+      socket.onopen = () => self.postMessage({ type: 'open' });
+      socket.onerror = () => self.postMessage({ type: 'close', code: 1006 });
+      socket.onclose = ({ code }) => self.postMessage({ type: 'close', code });
+      socket.onmessage = ({ data }) => {
+        if (typeof data === 'string') self.postMessage({ type: 'frame', data });
+        else self.postMessage({ type: 'frame', data, socketAt: now() }, [data]);
+      };
+      if (!upload) return;
+      self.onmessage = ({ data }) => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        if (typeof data === 'string') return socket.send(data);
+        if (data instanceof ArrayBuffer) {
+          const socketAt = diagnosticId === undefined ? undefined : now();
+          socket.send(data);
+          const timing = socketAt === undefined ? {} : { id: diagnosticId++, socketAt, sendMs: now() - socketAt };
+          self.postMessage({ type: 'recycle', data, ...timing }, [data]);
+          return;
+        }
+        diagnosticId = data.type === 'diagnostic-start' ? data.id : undefined;
+        const enabled = diagnosticId !== undefined && data.server === true;
+        if (enabled !== serverProfiling) {
+          socket.send(JSON.stringify({ type: 'profile', enabled }));
+          serverProfiling = enabled;
+        }
+      };
+    };
+  }
+
+  function pageWorker(run, name) {
+    const script = URL.createObjectURL(new Blob([`(${run})();`], { type: 'text/javascript' }));
+    try {
+      return new Worker(script, { name });
+    } finally {
+      URL.revokeObjectURL(script);
+    }
+  }
+
   function frameStream({ sessionId, direct }) {
     if (typeof sessionId !== 'string') throw Error('本机帧会话无效。');
-    let socket, channel, bridge, relayFrame, connectionTimer;
+    let socket, channel, bridge, relayFrame, connectionTimer, downlink, uploadWorker, receiveWorker;
+    const readbacks = [];
     let profileId, serverProfiling = false;
     let delivery = Promise.resolve();
     const stream = {
       readyState: WebSocket.CONNECTING,
       get bufferedAmount() { return socket?.bufferedAmount ?? 0; },
+      get readbackConcurrency() { return readbacks.filter(slot => slot.ready).length || 1; },
       send(data) {
         if (socket) {
           if (typeof data === 'string' || profileId === undefined) return socket.send(data);
@@ -183,9 +247,10 @@
           stream.ondiagnostic?.({ id: profileId++, socketAt, sendMs: absoluteTime() - socketAt });
           return;
         }
-        if (bridge) {
-          if (data instanceof ArrayBuffer) return bridge.postMessage(data, [data]);
-          return bridge.postMessage(data);
+        const endpoint = uploadWorker ?? bridge;
+        if (endpoint) {
+          if (data instanceof ArrayBuffer) return endpoint.postMessage(data, [data]);
+          return endpoint.postMessage(data);
         }
         channel.postMessage(data);
       },
@@ -194,14 +259,35 @@
           profileId = id;
           return profileServer(server === true);
         }
-        (bridge ?? channel)?.postMessage({ type: 'diagnostic-start', id, server });
+        (uploadWorker ?? bridge ?? channel)?.postMessage({ type: 'diagnostic-start', id, server });
       },
       disableProfiling() {
         if (socket) {
           profileId = undefined;
           return profileServer(false);
         }
-        (bridge ?? channel)?.postMessage({ type: 'diagnostic-stop' });
+        (uploadWorker ?? bridge ?? channel)?.postMessage({ type: 'diagnostic-stop' });
+      },
+      copyFrame(frame, packet, offset, options) {
+        const slot = readbacks.find(slot => slot.ready && !slot.reply);
+        if (!slot) return;
+        return new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => closeReadback(slot), 200);
+          slot.reply = result => {
+            clearTimeout(timeout);
+            slot.reply = undefined;
+            if (result) resolve(result);
+            else reject(Error('Frame readback worker unavailable.'));
+          };
+          let copy;
+          try {
+            copy = frame.clone();
+            slot.worker.postMessage({ frame: copy, packet, offset, options }, [copy, packet]);
+          } catch {
+            copy?.close();
+            closeReadback(slot);
+          }
+        });
       },
       close() {
         stream.readyState = WebSocket.CLOSED;
@@ -224,6 +310,9 @@
       stream.onopen?.();
     }
     function closeDirect() {
+      uploadWorker?.terminate();
+      receiveWorker?.terminate();
+      uploadWorker = receiveWorker = undefined;
       if (!socket) return;
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
       socket.close();
@@ -249,6 +338,7 @@
       const allowed = await directAllowed();
       if (stream.readyState !== WebSocket.CONNECTING || relayFrame || channel) return;
       if (!allowed) return fallbackFromDirect();
+      if (direct.outputTicket) return connectPageWorkers();
       try {
         socket = new WebSocket(`ws://127.0.0.1:${direct.port}/frames?ticket=${encodeURIComponent(direct.ticket)}`);
       } catch {
@@ -269,12 +359,71 @@
         else stream.onclose?.(event);
       };
     }
+    function connectPageWorkers() {
+      const failed = event => {
+        event?.preventDefault?.();
+        if (stream.readyState === WebSocket.CONNECTING) fallbackFromDirect();
+        else if (stream.readyState === WebSocket.OPEN) stream.onclose?.({ code: event?.code ?? 1006 });
+      };
+      try {
+        uploadWorker = pageWorker(runSocketWorker, 'Web VFG NV12 sender');
+        receiveWorker = pageWorker(runSocketWorker, 'Web VFG HEVC receiver');
+        const uploader = uploadWorker, receiver = receiveWorker;
+        uploader.onerror = uploader.onmessageerror = receiver.onerror = receiver.onmessageerror = failed;
+        uploader.onmessage = ({ data }) => {
+          if (uploadWorker !== uploader) return;
+          if (data.type === 'open') {
+            receiver.postMessage({ port: direct.outputPort, path: `/output?ticket=${encodeURIComponent(direct.outputTicket)}` });
+          } else if (data.type === 'close') failed(data);
+          else if (data.type === 'recycle') receiveRecycled(data);
+          else onRelayMessage(data);
+        };
+        receiver.onmessage = ({ data }) => {
+          if (receiveWorker !== receiver) return;
+          if (data.type === 'close') return failed(data);
+          if (data.type !== 'open') return receiveBridgeFrame(data);
+          stream.usesDedicatedWorker = stream.splitSockets = true;
+          stream.bufferedPipeline = direct.bufferedPipeline === true;
+          startReadback();
+          if (stream.bufferedPipeline) startReadback();
+          open('page-workers');
+        };
+        uploader.postMessage({ port: direct.port, path: `/frames?ticket=${encodeURIComponent(direct.ticket)}&split=1`, upload: true });
+      } catch {
+        fallbackFromDirect();
+      }
+    }
     function closeBridge() {
       bridge?.postMessage({ type: 'stop' });
       bridge?.close();
       bridge = undefined;
+      downlink?.close();
+      downlink = undefined;
+      for (const slot of readbacks.splice(0)) closeReadback(slot);
       relayFrame?.remove();
       relayFrame = undefined;
+    }
+    function closeReadback(slot) {
+      slot.ready = false;
+      slot.worker.terminate();
+      slot.reply?.();
+    }
+    function startReadback() {
+      // VideoFrame transfer requires a Worker in the video's agent cluster.
+      try {
+        const worker = pageWorker(copyFramesOnWorker, 'Web VFG frame readback');
+        const slot = { worker, ready: false };
+        readbacks.push(slot);
+        worker.onmessage = ({ data }) => {
+          if (data === 'ready') slot.ready = true;
+          else slot.reply?.(data);
+        };
+        worker.onmessageerror = () => closeReadback(slot);
+        worker.onerror = event => {
+          event.preventDefault();
+          closeReadback(slot);
+        };
+      } catch {}
     }
     function connectRelay() {
       clearTimeout(connectionTimer);
@@ -322,20 +471,34 @@
         const pair = new MessageChannel();
         bridge = pair.port1;
         bridge.onmessage = ({ data: message }) => {
-          if (message.type === 'open') open('transferable');
-          else if (message.type === 'unavailable' || (message.type === 'close' && stream.readyState === WebSocket.CONNECTING)) connectRelay();
-          else if (message.type === 'frame') {
-            const now = message.socketAt === undefined ? undefined : absoluteTime();
-            stream.onmessage?.({ data: message.data, socketAt: message.socketAt, arrivedAt: now, bufferedAt: now });
-          } else if (message.type === 'recycle') {
-            stream.onrecycle?.(message.data);
-            if (message.socketAt !== undefined) stream.ondiagnostic?.(message);
-          } else onRelayMessage(message);
+          if (message.type === 'open') {
+            stream.usesDedicatedWorker = message.worker === true;
+            downlink = message.downlink;
+            stream.splitSockets = !!downlink;
+            stream.bufferedPipeline = !!downlink && message.bufferedPipeline === true;
+            if (downlink) {
+              downlink.onmessage = ({ data }) => receiveBridgeFrame(data);
+              startReadback();
+            }
+            open('transferable');
+          } else if (message.type === 'unavailable' || (message.type === 'close' && stream.readyState === WebSocket.CONNECTING)) connectRelay();
+          else if (message.type === 'frame') receiveBridgeFrame(message);
+          else if (message.type === 'recycle') receiveRecycled(message);
+          else onRelayMessage(message);
         };
         frame.contentWindow.postMessage({ type: 'webvfg-relay', sessionId }, new URL(relayUrl).origin, [pair.port2]);
       }, { once: true });
       connectionTimer = setTimeout(connectRelay, 900);
       document.documentElement.append(frame);
+    }
+    function receiveBridgeFrame(message) {
+      if (message.type !== 'frame') return onRelayMessage(message);
+      const now = message.socketAt === undefined ? undefined : absoluteTime();
+      stream.onmessage?.({ data: message.data, socketAt: message.socketAt, arrivedAt: now, bufferedAt: now });
+    }
+    function receiveRecycled(message) {
+      stream.onrecycle?.(message.data);
+      if (message.socketAt !== undefined) stream.ondiagnostic?.(message);
     }
     if (direct) void connectDirect();
     else connectBridge();
@@ -345,8 +508,9 @@
   const asyncHevcTargetLeadMs = 43;
   const asyncHevcStartupMs = 19;
   const directQhdLeadMs = 100;
+  const workerFrameGroupLimit = 4;
 
-  function mseOutput(element, settings, onFrame, onError, playbackMode, diagnostics) {
+  function mseOutput(element, settings, onFrame, onError, playbackMode, diagnostics, onCreditReleased) {
     if (!globalThis.MediaSource?.isTypeSupported(settings.mime)) throw Error('Chrome 不支持无损 HEVC Main MSE 回显。');
     const source = new MediaSource();
     const url = URL.createObjectURL(source);
@@ -359,6 +523,7 @@
     let startupLeadMs = 25;
     let lastAppendAt, sourceJitterMs = 0, jitterHoldUntil = 0;
     let lastAppended, lastPresented;
+    let pendingFragments = 0;
     const bufferLead = () => Math.max(0, readyThrough - element.currentTime);
     element.muted = true;
     element.playsInline = true;
@@ -386,12 +551,12 @@
 
     function updateBuffer() {
       if (disposed) return;
+      const completed = appending;
       try {
         const now = performance.now();
         const mode = playbackMode();
         const useLowLatency = (asyncHevcTargetLeadMs || asyncHevcStartupMs) && mode === 'lowLatency';
-        const useDirectReserve = mode === 'directQhd';
-        const completed = appending;
+        const usePlaybackReserve = mode === 'directQhd' || mode === 'buffered';
         if (appending) {
           if (appending.entries[0]?.measured) for (const entry of appending.entries) entry.appendedAt = now;
           if (useLowLatency && appending.entries.length) {
@@ -408,6 +573,7 @@
         readyThrough = tail >= 0 ? ranges.end(tail) : 0;
         const bufferStart = tail >= 0 ? ranges.start(tail) : 0;
         if (completed?.entries.length) {
+          pendingFragments--;
           const first = completed.entries[0];
           const last = completed.entries.at(-1);
           lastAppended = last.tick;
@@ -415,7 +581,7 @@
             receivedAt: first.receivedAt, appendStart: first.appendStart, playTick: Math.round(element.currentTime * 90000),
             tailTick: Math.round(readyThrough * 90000), leadMs: bufferLead() * 1000, rate: element.playbackRate });
         }
-        const startupMs = useDirectReserve ? directQhdLeadMs : useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25;
+        const startupMs = usePlaybackReserve ? directQhdLeadMs : useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25;
         const startupLead = Math.max(startupMs / 1000, frameDuration * 2 - 0.001);
         if (anchor !== undefined && !starting && tail >= 0 &&
             anchor + 0.00001 >= bufferStart && readyThrough - anchor >= startupLead) {
@@ -427,10 +593,10 @@
           });
         } else if (!element.paused && !element.seeking) {
           const lead = bufferLead();
-          lowLead = (useDirectReserve ? directQhdLeadMs : useLowLatency ? asyncHevcTargetLeadMs : 0) / 1000;
+          lowLead = (usePlaybackReserve ? directQhdLeadMs : useLowLatency ? asyncHevcTargetLeadMs : 0) / 1000;
           const reserve = useLowLatency && lowLead ? (sourceJitterMs + (now < jitterHoldUntil ? 8 : 0)) / 1000 : 0;
-          const catchUpAt = useDirectReserve ? lowLead + 0.045 : lowLead ? lowLead + 0.010 + reserve : Math.max(0.080, frameDuration * 5);
-          const stopAt = useDirectReserve ? lowLead + 0.020 : lowLead ? lowLead + 0.004 + reserve : Math.max(0.047, frameDuration * 3);
+          const catchUpAt = usePlaybackReserve ? lowLead + 0.045 : lowLead ? lowLead + 0.010 + reserve : Math.max(0.080, frameDuration * 5);
+          const stopAt = usePlaybackReserve ? lowLead + 0.020 : lowLead ? lowLead + 0.004 + reserve : Math.max(0.047, frameDuration * 3);
           if (element.playbackRate === 1 && lead > catchUpAt) {
             element.playbackRate = lowLead ? 1.02 : 1.06;
             catchUps++;
@@ -442,6 +608,7 @@
         return onError(error);
       }
       pump();
+      if (completed?.entries.length) onCreditReleased();
     }
 
     function presented(now, metadata) {
@@ -486,6 +653,7 @@
     ticket = element.requestVideoFrameCallback(presented);
     return {
       configuration: { output: 'MSE', mime: settings.mime },
+      get pendingFragments() { return pendingFragments; },
       quality: () => {
         const quality = element.getVideoPlaybackQuality();
         return { waits, catchUps, total: quality.totalVideoFrames, dropped: quality.droppedVideoFrames,
@@ -499,6 +667,7 @@
         for (const entry of entries) timestamps.set(entry.tick, entry);
         while (timestamps.size > 180) timestamps.delete(timestamps.keys().next().value);
         segments.push({ bytes, entries, duration });
+        pendingFragments++;
         pump();
       },
       reset() {
@@ -538,15 +707,17 @@
     delete document.documentElement.dataset.webVfgLastStatus;
     const listeners = new AbortController();
     const pending = [];
+    const pendingAdmissions = [];
     const samples = [];
     let profile, debugProfiling = false, nextDiagnosticId = 0, statsPanel, statsWindow, statsPosition, statsEpochAt = 0;
     const counters = { captured: 0, sent: 0, received: 0, queueDrops: 0, lateDrops: 0, drawn: 0, resets: 0,
       captureGaps: 0, outputVisibilityChanges: 0, originalVisibilityChanges: 0, nv12Inputs: 0,
       i420Inputs: 0, inputAllocations: 0, callbackMisses: 0, bufferedFrames: 0, drainedFrames: 0, sendBufferedFrames: 0,
       copyBusyDrops: 0, uplinkCreditDrops: 0, replyCreditDrops: 0, socketBackpressureDrops: 0, expiredDrops: 0,
-      uplinkReadbackWaits: 0 };
-    let active = true, copying = false;
-    let waitingInput, readyInput;
+      uplinkReadbackWaits: 0, workerReadbacks: 0, workerReadbackFallbacks: 0 };
+    let active = true, copying = 0, copyDelivery = Promise.resolve();
+    let waitingInput;
+    const readyInputs = [];
     let readbackRetry;
     let output, settings, frameTicket, animationTicket, epoch = 0, previous, lastDrawn;
     let geometry = '', usable = false, checkGeometry = true, lastGeometryCheck = 0, lastDiscovery = 0;
@@ -560,7 +731,9 @@
     const recycleInput = data => {
       const bytes = data.byteLength - inputPrefix;
       if (active && (bytes === width * height * 1.5 || bytes === width * height * 4)) {
-        inputBuffers.set(data.byteLength, data);
+        const pool = inputBuffers.get(data.byteLength) ?? [];
+        if (pool.length < (stream.splitSockets ? 4 : 1)) pool.push(data);
+        inputBuffers.set(data.byteLength, pool);
       }
     };
     stream.onrecycle = recycleInput;
@@ -685,8 +858,9 @@
         '近 5 秒 P95 (ms)',
         `取帧 ${p95(capture.map(row => row.captureMs))}  像素读回 ${p95(capture.map(row => row.copyMs))}`,
         `页面线程读回调用 ${p95(capture.map(row => row.copyCallMs))}  后台写共享内存 ${p95(mappingTimes)}`,
-        `页面→中继 ${p95(transport.map(row => row.uploadPortMs))}  中继→后台 ${p95(transport.map(row => row.socketToBackendMs))}`,
-        `取帧→后台 ${p95(transport.map(row => row.captureToBackendMs))}  后台→网页 ${p95(transport.map(row => row.backendToPageMs))}`,
+        `页面→上传 ${p95(transport.map(row => row.uploadPortMs))}  上传→后台收齐 ${p95(transport.map(row => row.socketToBackendMs))}`,
+        `后台下行排队 ${p95(transport.map(row => row.backendQueueMs))}  发出→网页 ${p95(transport.map(row => row.wsToChromeMs + row.returnPortMs + row.materializeMs + row.deliveryWaitMs))}`,
+        `取帧→后台收齐 ${p95(transport.map(row => row.captureToBackendMs))}  HEVC 就绪→网页 ${p95(transport.map(row => row.backendToPageMs))}`,
         `入帧→VFG 就绪 ${p95(transport.map(row => row.vfgMs))}  CUDA 模型 ${p95(inferenceTimes)}`,
         `收包→预期呈现 ${p95(render.map(row => row.receiveToDisplayMs))}  取帧→预期呈现 ${p95(render.map(row => row.captureToDisplayMs))}`,
       ].join('\n');
@@ -823,8 +997,13 @@
     }
 
     function sendBlock() {
-      if (pending.filter(input => !input.admitted).length >= 2) return 'uplinkCreditDrops';
-      if (pending.length >= 6) return 'replyCreditDrops';
+      const unadmitted = stream.splitSockets ? pendingAdmissions.length : pending.filter(input => !input.admitted).length;
+      const buffered = stream.bufferedPipeline;
+      if (unadmitted >= (buffered ? 4 : 2)) return 'uplinkCreditDrops';
+      // A Worker group keeps its slot from upload through the MSE updateend for its fragment.
+      const groupLimit = buffered ? 8 : workerFrameGroupLimit;
+      if (stream.usesDedicatedWorker && pending.length + output.pendingFragments >= groupLimit) return 'replyCreditDrops';
+      if (pending.length >= (buffered ? groupLimit : 6)) return 'replyCreditDrops';
       if (stream.bufferedAmount > width * height * 4) return 'socketBackpressureDrops';
     }
 
@@ -841,12 +1020,12 @@
     }
 
     function clearReadyInput() {
-      if (readyInput) recycleInput(readyInput.packet);
-      readyInput = undefined;
+      for (const ready of readyInputs.splice(0)) recycleInput(ready.packet);
     }
 
     function expired(now) {
-      return performance.now() - now > Math.min(40, (frameInterval() || 1000 / 60) * 1.5);
+      const limit = stream.bufferedPipeline ? 120 : Math.min(40, (frameInterval() || 1000 / 60) * 1.5);
+      return performance.now() - now > limit;
     }
 
     function deferReadback() {
@@ -865,28 +1044,33 @@
     }
 
     function drainCapture(readWaiting = true) {
-      if (!active || (!readyInput && !(readWaiting && waitingInput))) return;
+      if (!active || (!readyInputs.length && !(readWaiting && waitingInput))) return;
       if (!output || !enabled() || stream.readyState !== WebSocket.OPEN || !sourceAllowed()) {
         clearReadyInput();
         clearWaitingInput();
         return;
       }
       if (video.videoWidth !== sourceWidth || video.videoHeight !== sourceHeight) return configure();
-      if (readyInput) {
+      while (readyInputs.length) {
+        const ready = readyInputs[0];
+        if (previous && ready.input.pts <= previous.pts) {
+          recycleInput(readyInputs.shift().packet);
+          continue;
+        }
         const blocked = sendBlock();
-        if ((readyInput.blocked || blocked) && expired(readyInput.input.now)) {
-          clearReadyInput();
+        if ((ready.blocked || blocked) && expired(ready.input.now)) {
+          recycleInput(readyInputs.shift().packet);
           countCaptureDrop('expiredDrops');
         } else if (blocked) {
-          if (!readyInput.blocked) counters.sendBufferedFrames++;
-          readyInput.blocked = blocked;
+          if (!ready.blocked) counters.sendBufferedFrames++;
+          ready.blocked = blocked;
+          break;
         } else {
-          const ready = readyInput;
-          readyInput = undefined;
-          sendInput(ready);
+          sendInput(readyInputs.shift());
+          if (!active) return;
         }
       }
-      if (!active || !readWaiting || !waitingInput || copying || readyInput) return;
+      if (!active || !readWaiting || !waitingInput || copying >= stream.readbackConcurrency || readyInputs.length) return;
       if (waitingInput.readbackUntil > performance.now() && deferReadback()) return retryReadback();
       clearTimeout(readbackRetry);
       readbackRetry = undefined;
@@ -911,6 +1095,7 @@
         header.setUint32(0, formatFlags | (adjacent ? 0 : 1), true);
         header.setFloat64(4, input.pts / 1000, true);
         pending.push(input);
+        if (stream.splitSockets) pendingAdmissions.push(input);
         previous = { pts: input.pts, presented: input.presented, display: input.display };
         if (profile) {
           input.id = nextDiagnosticId++;
@@ -920,7 +1105,7 @@
         stream.send(packet);
         if (measure && profile === measure) record(measure.capture, { at: input.now, sourceId: input.id, pts: input.pts,
           presented: input.presented, captureMs: input.copyMs, sendWaitMs: input.postedAt - (performance.timeOrigin + copiedAt),
-          portSendMs: absoluteTime() - input.postedAt, ...timings });
+          portSendMs: absoluteTime() - input.postedAt, copiedAt, ...timings });
         if (formatFlags === 2) counters.nv12Inputs++;
         if (formatFlags === i420InputFlag) counters.i420Inputs++;
         counters.sent++;
@@ -946,7 +1131,7 @@
         retained?.close();
         return;
       }
-      const blocked = copying ? 'copyBusyDrops' : readyInput?.blocked;
+      const blocked = copying >= stream.readbackConcurrency ? 'copyBusyDrops' : readyInputs[0]?.blocked;
       const waitToRead = !blocked && !retained && deferReadback();
       if (blocked || waitToRead) {
         if (retained) {
@@ -980,7 +1165,12 @@
         clearWaitingInput();
       }
       const input = { epoch, pts, now, presented: metadata.presentedFrames, display: metadata.expectedDisplayTime };
-      copying = true;
+      copying++;
+      let previousCopy, releaseCopy;
+      if (stream.bufferedPipeline && stream.transport === 'page-workers') {
+        previousCopy = copyDelivery;
+        copyDelivery = new Promise(resolve => { releaseCopy = resolve; });
+      }
       const inputWidth = width, inputHeight = height;
       const measure = profile;
       let frame, decoded, packet;
@@ -1007,23 +1197,44 @@
         const nv12 = nativeYuv && frame.format === 'NV12';
         const i420 = nativeYuv && frame.format === 'I420';
         const bytes = inputPrefix + inputWidth * inputHeight * (nv12 || i420 ? 1.5 : 4);
-        packet = inputBuffers.get(bytes);
-        if (packet) inputBuffers.delete(bytes);
-        else {
+        packet = inputBuffers.get(bytes)?.pop();
+        if (!packet) {
           packet = new ArrayBuffer(bytes);
           counters.inputAllocations++;
         }
-        const destination = new Uint8Array(packet, inputPrefix);
+        const copyOptions = nv12 || i420 ? undefined : rgbaCopy;
         const copyingAt = measure ? performance.now() : 0;
-        const readback = frame.copyTo(destination, nv12 || i420 ? undefined : rgbaCopy);
-        const copyCallMs = measure ? performance.now() - copyingAt : undefined;
-        await readback;
+        let copyCallMs, workerCopy;
+        const offThread = stream.copyFrame(frame, packet, inputPrefix, copyOptions);
+        if (offThread) {
+          const result = await offThread.catch(() => undefined);
+          if (!active || input.epoch !== epoch) return;
+          if (result) packet = result.packet;
+          if (result && !result.failed) {
+            workerCopy = true;
+            copyCallMs = result.copyCallMs;
+            counters.workerReadbacks++;
+          } else {
+            counters.workerReadbackFallbacks++;
+            if (!packet.byteLength) {
+              packet = new ArrayBuffer(bytes);
+              counters.inputAllocations++;
+            }
+          }
+        }
+        if (!workerCopy) {
+          const started = measure ? performance.now() : 0;
+          const readback = frame.copyTo(new Uint8Array(packet, inputPrefix), copyOptions);
+          copyCallMs = measure ? performance.now() - started : undefined;
+          await readback;
+        }
         const copiedAt = performance.now();
         input.copyMs = copiedAt - now;
+        if (previousCopy) await previousCopy;
         if (!active || input.epoch !== epoch) return;
-        readyInput = { input, packet, copiedAt, measure, formatFlags: nv12 ? 2 : i420 ? i420InputFlag : 0,
+        readyInputs.push({ input, packet, copiedAt, measure, formatFlags: nv12 ? 2 : i420 ? i420InputFlag : 0,
           timings: measure ? { wrapMs: retainedWrapMs ?? wrapped - begin, captureWaitMs: retained ? begin - now : 0,
-            copyMs: copiedAt - copyingAt, copyCallMs, format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA' } : undefined };
+            copyStartedAt: copyingAt, copyMs: copiedAt - copyingAt, copyCallMs, format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA' } : undefined });
         packet = undefined;
       })().catch(error => {
         if (input.epoch !== epoch) return;
@@ -1033,7 +1244,8 @@
         if (packet?.byteLength) recycleInput(packet);
         if (frame !== decoded) frame?.close();
         decoded?.close();
-        copying = false;
+        copying--;
+        releaseCopy?.();
         drainCapture();
       });
       return true;
@@ -1128,7 +1340,7 @@
         try {
           const configuration = JSON.parse(data);
           if ('accepted' in configuration) {
-            const input = pending.find(entry => !entry.admitted);
+            const input = stream.splitSockets ? pendingAdmissions.shift() : pending.find(entry => !entry.admitted);
             if (!input || !Number.isFinite(configuration.accepted) || Math.abs(input.pts - configuration.accepted * 1000) > .001) {
               throw Error('本机帧后台的上行确认顺序异常。');
             }
@@ -1169,11 +1381,14 @@
               appendToDisplayMs: display - entry.appendedAt, bufferLeadMs: entry.bufferLeadMs, receiveToDisplayMs: display - entry.receivedAt,
               captureToDisplayMs: display - entry.capturedAt, presentedFrames: metadata.presentedFrames });
           }, error => stop(`HEVC 回显失败：${error.message}`), () => {
+            if (stream.bufferedPipeline) return 'buffered';
             const interval = frameInterval();
             if (interval <= 20) return 'lowLatency';
             if (stream.transport === 'direct' && width * height === 2560 * 1440 && interval >= 31 && interval <= 36) return 'directQhd';
           }, (series, row) => {
             if (profile) record(profile[series], typeof row === 'function' ? row() : row);
+          }, () => {
+            if (stream.usesDedicatedWorker) drainCapture();
           });
           updateProfiling();
           status = '实时 VFG 无损 HEVC 回显已就绪。';
@@ -1203,17 +1418,20 @@
       const measure = profile;
       if (measure && input.socketAt !== undefined && socketAt !== undefined) {
         const stages = { at: receivedAt, sourceId: input.id, pts: input.pts, first: true, uploadPortMs: input.socketAt - input.postedAt,
+          uploadSocketAt: input.socketAt - performance.timeOrigin, receiveSocketAt: socketAt - performance.timeOrigin,
           socketSendMs: input.sendMs, nativeMs: worker, socketOutsideNativeMs: socketAt - input.socketAt - worker,
           returnPortMs: arrivedAt - socketAt, materializeMs: bufferedAt - arrivedAt,
           deliveryWaitMs: performance.timeOrigin + receivedAt - bufferedAt, payloadBytes: data.byteLength - prefixSize,
           backendToPageMs: Math.max(0, performance.timeOrigin + receivedAt - backendReady), rttMs: rtt };
         const backendReceived = header.getFloat64(20, true);
+        stages.hostReceivedAt = backendReceived - performance.timeOrigin;
         stages.uploadToBackendMs = Math.max(0, backendReceived - input.postedAt);
         stages.socketToBackendMs = Math.max(0, backendReceived - input.socketAt);
         stages.captureToBackendMs = Math.max(0, backendReceived - (performance.timeOrigin + input.now));
         stages.inputPayloadBytes = input.inputPayloadBytes;
         const sendAt = header.getFloat64(12, true);
         if (sendAt) {
+          stages.hostSendAt = sendAt - performance.timeOrigin;
           stages.packetId = header.getUint32(28, true);
           stages.backendQueueMs = sendAt - backendReady;
           stages.wsToChromeMs = socketAt - sendAt;
@@ -1296,7 +1514,11 @@
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
       if (cors?.pending()) return reply({ canStart: false, canStop: false, status: '正在用原地址尝试 CORS 兼容并恢复进度…' });
       const { video, score, reason, corsRetry } = inspectVideos(message.limits, message.playingOnly);
+      const fpsInterval = video ? sourceCadence(video) : [];
+      const first = fpsInterval[0], last = fpsInterval.at(-1);
+      const sourceFps = first && last !== first ? (last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime) : 0;
       return reply({ canStart: !!video && !reason, canStop: false, origin: location.origin,
+        preferParallel: !!video && video.videoWidth * video.videoHeight >= 3840 * 2160 && sourceFps > 0 && sourceFps <= 31,
         score, corsRetry, status: reason || `找到 ${video.videoWidth}×${video.videoHeight} 视频。` });
     }
     if (message.type === 'webvfg-frame-cors' && !session && !cors?.pending()) {
