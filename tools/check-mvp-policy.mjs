@@ -150,14 +150,18 @@ assert.equal(cors.inspect(media(null, secondMedia, distinctSources)).corsRetry, 
 const unlisted = cors.inspect(media(null, 'https://other.example/video.mp4', distinctSources));
 assert.equal(unlisted.corsRetry, false);
 assert.match(unlisted.reason, /未找到/);
-assert.match(cors.inspect(media('blob:https://video.example/stream', 'blob:https://video.example/stream')).reason, /未找到/);
+assert.match(cors.inspect(media('blob:https://video.example/stream', 'blob:https://video.example/stream')).reason, /无法用原地址重载/);
+assert.match(cors.inspect({ ...media(firstMedia, firstMedia), crossOrigin: 'use-credentials' }).reason, /播放器已设置 CORS/);
 
 const workerScript = await extensionFile('worker.js');
 const state = {};
 const tab = { id: 1, url: domain + '/watch' };
 const popup = 'chrome-extension://example/popup.html';
-function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbeds = [], nativeStatus = { state: 'idle' }) {
-  let onMessage, onNativeMessage, inspections = 0;
+const probeHost = { state: 'idle', port: 14200, permissionProbe: true, ticket: 'permission-ticket', proof: 'permission-proof' };
+function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbeds = [], nativeStatus = { state: 'idle' },
+  loopback = 'granted', probe = async () => 'failed', browserError) {
+  let onMessage, onNativeMessage, onSocketError, inspections = 0, wake;
+  const frames = [{ frameId: 0, documentId: 'document', url: tab.url }, ...embeddedFrames];
   const messages = [], nativeActions = [];
   const chrome = {
     runtime: {
@@ -170,19 +174,35 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
           queueMicrotask(() => onNativeMessage({ requestId: packet.requestId, ...nativeStatus }));
         },
       }),
-      onStartup: event(), onInstalled: event(), onConnect: event(),
+      onStartup: event(), onInstalled: event(),
       onMessage: { addListener: listener => { onMessage = listener; } },
     },
     storage: { local: { get: async defaults => structuredClone({ ...defaults, ...state }),
       set: async changes => Object.assign(state, structuredClone(changes)) } },
-    tabs: { get: async () => tab, query: async () => [tab], onRemoved: event(), onActivated: event(), onUpdated: event(),
+    tabs: { get: async () => tab, query: async () => [tab], onRemoved: event(),
+      onActivated: { addListener: listener => { wake = listener; } }, onUpdated: event(),
       sendMessage: async (_tabId, message, { documentId }) => {
         messages.push(structuredClone(message));
         if (message.type === 'webvfg-frame-embeds') return visibleEmbeds;
+        if (message.type === 'webvfg-frame-loopback') return loopback;
+        if (message.type === 'webvfg-frame-request-loopback') return probe();
+        if (message.type === 'webvfg-frame-verify-loopback') return 'reachable';
+        if (message.type === 'webvfg-frame-start' && browserError) {
+          const endpoint = `ws://127.0.0.1:${message.direct.port}/frames?ticket=${message.direct.ticket}`;
+          onSocketError({ tabId: tab.id, url: endpoint, error: browserError });
+          onSocketError({ tabId: tab.id, url: endpoint, error: 'net::ERR_ABORTED' });
+          onSocketError({ tabId: tab.id + 1, url: endpoint, error: 'net::ERR_CONNECTION_REFUSED' });
+          onSocketError({ tabId: tab.id, url: `${endpoint}stale`, error: 'net::ERR_CONNECTION_REFUSED' });
+          return { handshake: 'upload', error: '源帧上传 WebSocket 握手失败，已保留原视频。' };
+        }
         return inspectedVideos[documentId];
       } },
     windows: { onFocusChanged: event() },
-    webNavigation: { getAllFrames: async () => [{ frameId: 0, documentId: 'document', url: tab.url }, ...embeddedFrames] },
+    webNavigation: { getAllFrames: async () => frames, onCommitted: event() },
+    declarativeNetRequest: { getSessionRules: async () => [] },
+    webRequest: { onBeforeRedirect: event(), onHeadersReceived: event(), onResponseStarted: event(), onErrorOccurred: { addListener: (listener, filter) => {
+      if (filter.types.includes('websocket')) onSocketError = listener;
+    } } },
     scripting: { executeScript: async () => { inspections++; return [{}]; },
       getRegisteredContentScripts: async () => [], registerContentScripts: async () => {} },
     permissions: { contains: async ({ origins }) => origins.every(origin => allowed === true || allowed?.has?.(origin)),
@@ -192,6 +212,8 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
   return {
     messages,
     nativeActions,
+    frames,
+    async detectAgain() { wake(); await new Promise(setImmediate); },
     get inspections() { return inspections; },
     send: type => data => new Promise((resolve, reject) => onMessage({ type, tabId: tab.id, ...data }, { url: popup },
       result => result.error ? reject(Error(result.error)) : resolve(result))),
@@ -239,7 +261,7 @@ const embeddedFrames = [
 ];
 const inspectedVideos = {
   document: blocked,
-  embedded: { canStart: true, canStop: false, score: 1, origin: embeddedOrigin },
+  embedded: { canStart: true, canStop: false, score: 1 },
 };
 const hints = [{ origin: embeddedOrigin, score: 300000 }, { origin: 'https://small.example', score: 35000 }];
 const ungrantedEmbed = worker(false, embeddedFrames, inspectedVideos, hints);
@@ -254,10 +276,240 @@ assert.equal(grantedSelection.origin, embeddedOrigin);
 assert.equal(grantedEmbed.inspections, 2);
 const unreadableEmbed = worker(false, embeddedFrames, inspectedVideos);
 assert.equal((await unreadableEmbed.send('inspect')()).embeddedSite, undefined);
+const redirectedHint = [{ origin: 'https://redirect.example', score: 300000 }];
+const redirectedEmbed = worker(false, embeddedFrames.slice(0, 1), inspectedVideos, redirectedHint);
+assert.equal((await redirectedEmbed.send('inspect')()).embeddedSite, embeddedPermission);
+const ambiguousEmbed = worker(false, embeddedFrames, inspectedVideos, redirectedHint);
+assert.equal((await ambiguousEmbed.send('inspect')()).embeddedSite, undefined);
+
+const laterAllowed = new Set();
+const embedPrompt = worker(laterAllowed, embeddedFrames.slice(0, 1), { ...inspectedVideos, document: blocked }, redirectedHint,
+  probeHost, 'prompt');
+await embedPrompt.send('follow')({ requestLoopback: true, embeddedSite: embeddedPermission });
+assert.ok(!embedPrompt.messages.some(message => message.type === 'webvfg-frame-request-loopback'));
+assert.match((await embedPrompt.send('status')()).followStatus, /等待授权检测嵌入播放器/);
+laterAllowed.add(embeddedPermission);
+await embedPrompt.detectAgain();
+assert.ok(embedPrompt.messages.some(message => message.type === 'webvfg-frame-request-loopback'));
+await embedPrompt.send('stop')();
 
 const corsWorker = worker(true, [], { document: needsCors });
 await corsWorker.send('follow')();
-assert.deepEqual(corsWorker.messages.map(message => message.type), ['webvfg-frame-inspect', 'webvfg-frame-cors']);
-assert.deepEqual(corsWorker.messages[1].limits, corsWorker.messages[0].limits);
+assert.deepEqual(corsWorker.messages.map(message => message.type), ['webvfg-frame-inspect', 'webvfg-frame-loopback', 'webvfg-frame-cors']);
+assert.deepEqual(corsWorker.messages[2].limits, corsWorker.messages[0].limits);
 assert.deepEqual(corsWorker.nativeActions, ['status']);
+await corsWorker.send('stop')();
+
+const denied = worker(true, [], { document: { canStart: true } }, [], { state: 'idle' }, 'denied');
+await denied.send('follow')();
+const deniedStatus = await denied.send('status')();
+assert.match(deniedStatus.followStatus, /video\.example.*回环网络访问.*继续播放原视频/);
+assert.equal((await denied.send('inspect')()).loopback.settingsSite, domain);
+assert.ok(!denied.nativeActions.includes('start'));
+await denied.send('stop')();
+
+const waitingCors = worker(true, [], { document: needsCors }, [], { state: 'idle' }, 'prompt');
+await waitingCors.send('follow')();
+assert.ok(!waitingCors.messages.some(message => message.type === 'webvfg-frame-cors'));
+assert.ok(!waitingCors.messages.some(message => message.type === 'webvfg-frame-request-loopback'));
+assert.ok(!waitingCors.nativeActions.includes('start'));
+assert.equal((await waitingCors.send('inspect')()).loopback.settingsSite, domain);
+await waitingCors.send('stop')();
+
+const loadingVideos = { document: { canStart: false, waiting: true, score: 1, status: '正在检测源视频帧率。' } };
+const userPrompt = worker(true, [], loadingVideos, [], probeHost, 'prompt');
+await userPrompt.send('follow')({ requestLoopback: true });
+assert.ok(!userPrompt.messages.some(message => message.type === 'webvfg-frame-request-loopback'));
+assert.match((await userPrompt.send('status')()).followStatus, /视频就绪后继续/);
+loadingVideos.document = needsCors;
+await userPrompt.detectAgain();
+await userPrompt.detectAgain();
+assert.deepEqual(userPrompt.messages.filter(message => message.type === 'webvfg-frame-request-loopback'),
+  [{ type: 'webvfg-frame-request-loopback', port: 14200, ticket: probeHost.ticket, proof: probeHost.proof }]);
+assert.ok(!userPrompt.messages.some(message => message.type === 'webvfg-frame-cors'));
+assert.ok(!userPrompt.nativeActions.includes('start'));
+assert.match((await userPrompt.send('inspect')()).loopback.status, /权限仍为「询问」/);
+await userPrompt.send('follow')({ requestLoopback: true });
+assert.equal(userPrompt.messages.filter(message => message.type === 'webvfg-frame-request-loopback').length, 2);
+await userPrompt.send('stop')();
+
+const undelivered = worker(true, [], { document: needsCors }, [], probeHost, 'prompt', async () => {
+  throw Error('Receiving end does not exist.');
+});
+await undelivered.send('follow')({ requestLoopback: true });
+await undelivered.detectAgain();
+assert.match((await undelivered.send('inspect')()).loopback.status, /授权请求未送达/);
+assert.ok(!undelivered.nativeActions.includes('start'));
+await undelivered.send('stop')();
+
+const reachable = worker(true, [], { document: needsCors }, [], probeHost, 'prompt', async () => 'reachable');
+await reachable.send('follow')({ requestLoopback: true });
+await new Promise(setImmediate);
+assert.equal((await reachable.send('inspect')()).loopback, undefined);
+assert.equal(reachable.messages.filter(message => message.type === 'webvfg-frame-request-loopback').length, 1);
+assert.ok(reachable.messages.some(message => message.type === 'webvfg-frame-cors'));
+await reachable.send('stop')();
+
+const oldHost = worker(true, [], { document: needsCors }, [], { state: 'idle', port: 14200 }, 'prompt');
+await oldHost.send('follow')({ requestLoopback: true });
+assert.match((await oldHost.send('inspect')()).loopback.status, /本机后台和扩展一起更新/);
+assert.ok(!oldHost.messages.some(message => message.type === 'webvfg-frame-request-loopback'));
+await oldHost.send('stop')();
+
+const nextDocument = worker(true, [], { ...loadingVideos, document: { waiting: true }, next: needsCors }, [],
+  probeHost, 'prompt');
+await nextDocument.send('follow')({ requestLoopback: true });
+nextDocument.frames[0].documentId = 'next';
+await nextDocument.detectAgain();
+assert.ok(!nextDocument.messages.some(message => message.type === 'webvfg-frame-request-loopback'));
+await nextDocument.send('stop')();
+
+const blockedEmbed = worker(true, embeddedFrames, inspectedVideos, hints, { state: 'idle' }, 'policy-blocked');
+const blockedEmbedPermission = (await blockedEmbed.send('inspect')()).loopback;
+assert.match(blockedEmbedPermission.status, /权限策略禁止 https:\/\/embed\.example.*独立标签页/);
+assert.equal(blockedEmbedPermission.settingsSite, undefined);
+
+const waitingEmbed = worker(true, embeddedFrames, inspectedVideos, hints, { state: 'idle' }, 'prompt');
+const waitingEmbedPermission = (await waitingEmbed.send('inspect')()).loopback;
+assert.match(waitingEmbedPermission.status, /播放器来自 https:\/\/embed\.example.*允许 https:\/\/video\.example/);
+assert.equal(waitingEmbedPermission.settingsSite, domain);
+
+const insecure = worker(true, [], { document: needsCors }, [], { state: 'idle' }, 'insecure');
+const insecurePermission = (await insecure.send('inspect')()).loopback;
+assert.match(insecurePermission.status, /不安全上下文.*HTTPS/);
+assert.equal(insecurePermission.settingsSite, undefined);
+
+const browserBlocked = worker(true, [], { document: { canStart: true } }, [], {
+  ...probeHost, probePort: probeHost.port, sessionId: 'test-session', directTicket: 'upload-ticket',
+  outputPort: 14201, outputTicket: 'output-ticket', upload: 'not-received',
+}, 'granted', undefined, 'net::ERR_BLOCKED_BY_CLIENT');
+await browserBlocked.send('follow')();
+const blockedStatus = (await browserBlocked.send('status')()).followStatus;
+assert.match(blockedStatus, /HTTP 回环探测成功.*net::ERR_BLOCKED_BY_CLIENT.*放行 Web VFG 的本机 WebSocket 后重试.*已保留原视频/);
+assert.doesNotMatch(blockedStatus, /ticket|ERR_ABORTED|ERR_CONNECTION_REFUSED/);
+assert.equal(browserBlocked.messages.filter(message => message.type === 'webvfg-frame-handshake-status').at(-1).status, blockedStatus);
+await browserBlocked.send('stop')();
+
+const hlsOrigin = 'https://cdn.example';
+const masterPlaylist = `${hlsOrigin}/stream?token=main`;
+const variantPlaylist = `${hlsOrigin}/video/copy.m3u8?token=v`;
+const audioPlaylist = `${hlsOrigin}/audio/main.m3u8`;
+const videoPlaylistBody = '#EXTM3U\n#EXT-X-MAP:URI="init.mp4?token=i"\n#EXTINF:2,\none.m4s?token=1\n#EXT-X-ENDLIST\n';
+const playlists = new Map([
+  [masterPlaylist, '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="A,B",URI="audio/main.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=640000,AUDIO="aud"\nvideo/copy.m3u8?token=v\n'],
+  [variantPlaylist, videoPlaylistBody],
+  [audioPlaylist, '#EXTM3U\n#EXTINF:2,\nsound.ts\n#EXT-X-ENDLIST\n'],
+]);
+const manifestRequests = [];
+const playlistResponses = new Map();
+let installedMediaRules = [];
+const hlsContext = vm.createContext({
+  URL, AbortSignal, TextDecoder,
+  chrome: {
+    runtime: { getURL: name => name, onMessage: event(), onStartup: event(), onInstalled: event() },
+    storage: { local: { get: async defaults => defaults } },
+    declarativeNetRequest: { MAX_NUMBER_OF_SESSION_RULES: 5000, MAX_NUMBER_OF_REGEX_RULES: 1000,
+      getSessionRules: async () => installedMediaRules, isRegexSupported: async () => ({ isSupported: true }) },
+    webRequest: { onBeforeRedirect: event(), onHeadersReceived: event(), onResponseStarted: event(), onErrorOccurred: event() },
+    tabs: { onRemoved: event(), onActivated: event(), onUpdated: event() },
+    windows: { onFocusChanged: event() }, webNavigation: { onCommitted: event() },
+    permissions: { onAdded: event(), onRemoved: event() },
+  },
+  fetch: async (url, options) => {
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'manual');
+    assert.equal(options.headers.Range, 'bytes=0-');
+    manifestRequests.push(url);
+    assert.ok(playlists.has(url));
+    return playlistResponses.get(url) ?? new Response(playlists.get(url));
+  },
+});
+vm.runInContext(workerScript, hlsContext);
+const clearResources = await hlsContext.hlsResources(masterPlaylist);
+assert.deepEqual([...clearResources.media], [
+  audioPlaylist, variantPlaylist, `${hlsOrigin}/audio/sound.ts`, `${hlsOrigin}/video/init.mp4?token=i`, `${hlsOrigin}/video/one.m4s?token=1`,
+]);
+assert.equal(clearResources.keys.size, 0);
+assert.deepEqual(manifestRequests, [masterPlaylist, audioPlaylist, variantPlaylist]);
+playlistResponses.set(masterPlaylist, new Response(null, { status: 403 }));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /^Error: HLS 入口清单返回 HTTP 403。$/);
+playlistResponses.set(masterPlaylist, new Response(null, { status: 403 }));
+const pageManifestRequests = [];
+const pageResources = await hlsContext.hlsResources(masterPlaylist, async url => {
+  pageManifestRequests.push(url);
+  return { text: playlists.get(url) };
+});
+assert.deepEqual(pageManifestRequests, [masterPlaylist]);
+assert.deepEqual([...pageResources.media], [...clearResources.media]);
+await assert.rejects(hlsContext.hlsResources(masterPlaylist, async () => ({ status: 403 })), /页面重试后仍返回 HTTP 403/);
+await assert.rejects(hlsContext.hlsResources(masterPlaylist, async () => ({ failure: 'network' })), /播放器页面也无法读取/);
+playlistResponses.delete(masterPlaylist);
+playlistResponses.set(variantPlaylist, Response.redirect(`${hlsOrigin}/other`, 302));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /HLS 子清单请求发生重定向/);
+playlistResponses.set(variantPlaylist, new Response('<html>', { headers: { 'Content-Type': 'text/html' } }));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /HLS 子清单返回 HTML/);
+playlistResponses.set(variantPlaylist, new Response(videoPlaylistBody, { status: 206, headers: { 'Content-Range': 'bytes 0-7/100' } }));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /HLS 子清单仅返回了部分内容/);
+playlistResponses.set(variantPlaylist, new Response(videoPlaylistBody, { status: 206,
+  headers: { 'Content-Range': `bytes 0-${videoPlaylistBody.length - 1}/${videoPlaylistBody.length}` } }));
+assert.deepEqual([...(await hlsContext.hlsResources(masterPlaylist)).media], [...clearResources.media]);
+playlistResponses.delete(variantPlaylist);
+const signedAddress = `${hlsOrigin}/video/one.ts?sig=a%2Fb&part=1`;
+const signedRule = await hlsContext.makeMediaRule(1, new URL(domain), signedAddress);
+assert.equal(signedRule.condition.urlFilter, `|${signedAddress}|`);
+assert.equal(signedRule.condition.isUrlFilterCaseSensitive, true);
+const literalOperator = `${hlsOrigin}/video/one.ts?sig=ab*cd`;
+const operatorRule = await hlsContext.makeMediaRule(1, new URL(domain), literalOperator);
+const operatorFilter = new RegExp(operatorRule.condition.regexFilter);
+assert.equal(operatorFilter.test(literalOperator), true);
+assert.equal(operatorFilter.test(literalOperator.replace('*', 'xx')), false);
+playlists.set(variantPlaylist, videoPlaylistBody.replace('#EXT-X-ENDLIST', ''));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /清单仍在更新/);
+const keyUrl = 'https://keys.example/enc.key?token=k';
+const aesPlaylistBody = videoPlaylistBody.replace('#EXTINF', `#EXT-X-KEY:METHOD=AES-128,URI="${keyUrl}"\n#EXTINF`);
+playlists.set(variantPlaylist, aesPlaylistBody);
+const aesResources = await hlsContext.hlsResources(masterPlaylist);
+assert.deepEqual([...aesResources.keys], [keyUrl]);
+assert.deepEqual([...aesResources.media], [...clearResources.media]);
+assert.ok(!manifestRequests.includes(keyUrl));
+const sameCdnKey = `${hlsOrigin}/enc.key?token=k`;
+const keyRule = structuredClone(await hlsContext.makeMediaRule(1, new URL(domain), sameCdnKey, true));
+assert.equal(keyRule.condition.urlFilter, `|${sameCdnKey}|`);
+assert.deepEqual(keyRule.condition.tabIds, [1]);
+assert.deepEqual(keyRule.condition.resourceTypes, ['media']);
+assert.deepEqual(keyRule.action.responseHeaders, [{ header: 'access-control-allow-origin', operation: 'set', value: domain }]);
+assert.deepEqual(keyRule.condition.responseHeaders, [{ header: 'content-length', values: ['16'] }]);
+assert.deepEqual(keyRule.condition.excludedResponseHeaders, [
+  { header: 'access-control-allow-origin' }, { header: 'access-control-allow-credentials' }, { header: 'location' },
+  { header: 'content-type', excludedValues: ['application/octet-stream', 'application/octet-stream;*'] },
+]);
+playlists.set(variantPlaylist, aesPlaylistBody.replace(keyUrl, 'one.m4s?token=1'));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /媒体与密钥声明使用了同一个地址/);
+playlists.set(variantPlaylist, aesPlaylistBody.replace('AES-128', 'SAMPLE-AES'));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /不支持的加密方式/);
+playlists.set(variantPlaylist, videoPlaylistBody.replace('one.m4s', 'https://another.example/one.m4s'));
+await assert.rejects(hlsContext.hlsResources(masterPlaylist), /来自另一个来源/);
+
+const longPlaylist = `${hlsOrigin}/long.m3u8`;
+const longSegment = index => `segment-${index}.ts?token=exact&part=${index}`;
+const longPlaylistBody = count => '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXT-X-KEY:METHOD=AES-128,URI="enc.key"\n' +
+  Array.from({ length: count }, (_, index) => `#EXTINF:2,\n${longSegment(index === 1 ? 0 : index)}\n`).join('') + '#EXT-X-ENDLIST\n';
+playlists.set(longPlaylist, longPlaylistBody(651));
+const longResources = await hlsContext.hlsResources(longPlaylist);
+assert.equal(longResources.media.size, 651);
+assert.ok(longResources.media.has(`${hlsOrigin}/${longSegment(650)}`));
+assert.deepEqual([...longResources.keys], [`${hlsOrigin}/enc.key`]);
+installedMediaRules = Array.from({ length: 4350 }, () => ({ condition: {} }));
+await assert.rejects(hlsContext.makeHlsMediaRules(1, new URL(domain), longResources.media), /需要 651 条.*仅剩 650 条/);
+installedMediaRules.pop();
+const longRules = await hlsContext.makeHlsMediaRules(1, new URL(domain), longResources.media);
+assert.equal(longRules.length, 651);
+assert.equal(longRules.at(-1).condition.urlFilter, `|${hlsOrigin}/${longSegment(650)}|`);
+installedMediaRules = Array.from({ length: 1000 }, () => ({ condition: { regexFilter: '^unused$' } }));
+await assert.rejects(hlsContext.makeHlsMediaRules(1, new URL(domain), new Set([literalOperator])), /需要 1 条正则规则.*仅剩 0 条/);
+playlists.set(longPlaylist, longPlaylistBody(4999));
+assert.equal((await hlsContext.hlsResources(longPlaylist)).media.size, 4999);
+playlists.set(longPlaylist, longPlaylistBody(5000));
+await assert.rejects(hlsContext.hlsResources(longPlaylist), /超过 Chrome 会话的 4999 条附加规则上限/);
 console.log('MVP source limits, Chrome preference persistence, and readable video selection passed.');

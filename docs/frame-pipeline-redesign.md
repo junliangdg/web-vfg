@@ -1,5 +1,7 @@
 # 严格 CSP 下的端到端高吞吐流水线
 
+> 本页记录历史 Port 中继提案。现行链路由 ISOLATED 内容脚本通过两条 WebSocket 直连 Host，详见[技术设计](web-vfg-design.md)。
+
 本方案面向未修改的 Windows Chrome、MV3 隔离世界内容脚本和本机 Host，只处理已获授权、Chrome 可读的非 DRM SDR 视频。原播放器负责解码源视频、音频、控件和媒体时钟。设计目标是在有限的在途帧数下，让每个阶段持续工作，并以源帧覆盖率和实际显示的帧间隔验证吞吐。
 
 **唯一传输路径为内容脚本 ⇄ 扩展 Port ⇄ 扩展 Service Worker ⇄ 本机全双工 WebSocket ⇄ Host。** 首版由 MV3 清单注册一个扩展 Service Worker，每个增强会话使用一个 `chrome.runtime.Port` 和一条全双工 WebSocket。网页侧通过隔离世界内容脚本接入，严格 CSP 验收覆盖网页 Worker、iframe 和网页回环连接均不可用的情形。连接失败、会话断开或增强无法继续时，结束该代并恢复原视频。重新启动时沿同一路径建立新会话。

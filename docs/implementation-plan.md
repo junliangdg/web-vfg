@@ -1,5 +1,7 @@
 # Web VFG 实施计划
 
+> 文中的网页 Worker、iframe 和 Port 路线属于历史试验。现行帧链路及故障行为见[技术设计](web-vfg-design.md)。
+
 ## 网页取帧与 HEVC 回显 WebSocket 直连
 
 **状态为已实现，已完成 1440p30 真实播放 A/B 和直连尾延迟优化；源帧中断时仍不能保证稳定 60 FPS。**

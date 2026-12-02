@@ -1,10 +1,13 @@
 (() => {
   if (globalThis.webVfgMediaCors) return;
-  const keyPrefix = `mediaCors:${location.origin}:`;
-  const learned = new Set();
   const owned = new WeakMap();
   const attempted = new WeakMap();
-  let enabled = false, sites = [], repair;
+  const patchVideos = new WeakMap();
+  const encryptedProbe = Symbol();
+  const corsProbesFailed = '匿名和带凭据的 CORS 测试均未取得可读画面。原播放器继续播放。';
+  const patchedProbeFailed = '补充 CORS 响应头后仍无法读取画面。';
+  let repair;
+  let patched;
 
   function sourceUrl(element) {
     const raw = element.getAttribute('src');
@@ -17,7 +20,7 @@
   }
 
   function mediaAddress(video, selected) {
-    if (video.srcObject || video.mediaKeys || 'webVfg' in video.dataset) return {};
+    if (!selected || video.srcObject || video.mediaKeys || 'webVfg' in video.dataset) return {};
     let address;
     let multiple = false;
     if (video.hasAttribute('src')) {
@@ -30,16 +33,22 @@
         if (url) addresses.set(url.href, url);
       }
       multiple = addresses.size > 1;
-      address = selected ? addresses.get(selected) : !multiple ? addresses.values().next().value : undefined;
+      address = addresses.get(selected);
     }
     if (!address || !/^https?:$/.test(address.protocol) || address.username || address.password) return {};
-    if (selected && address.href !== selected) return {};
+    if (address.href !== selected) return {};
     return { address, multiple };
   }
 
   function rememberAttempt(video, address, reason) {
     if (!attempted.has(video)) attempted.set(video, new Map());
     attempted.get(video).set(address.href, reason);
+  }
+
+  function previousFailure(video) {
+    if (video.crossOrigin !== null) return;
+    const selected = video.currentSrc || sourceUrl(video)?.href;
+    if (selected && mediaAddress(video, selected).address) return attempted.get(video)?.get(selected);
   }
 
   function mediaError(event, video, address) {
@@ -53,8 +62,7 @@
     return { video, address, time: video.currentTime, playing: !video.paused, rate: video.playbackRate };
   }
 
-  function waitForMedia(state, condition, signal) {
-    const { video, address } = state;
+  function waitForMedia(video, address, condition, signal, stillCurrent) {
     return new Promise((resolve, reject) => {
       const listeners = new AbortController();
       const options = { signal: listeners.signal, capture: true };
@@ -64,8 +72,11 @@
       }
       function changed(event) {
         if (signal.aborted) return finish(signal.reason);
-        if (!video.isConnected || !mediaAddress(video, address.href).address || video.error ||
-            mediaError(event, video, address)) return finish(Error('媒体加载失败。'));
+        if (!stillCurrent()) return finish(Error('播放器更换了媒体。'));
+        if (event?.type === 'encrypted') return finish(encryptedProbe);
+        if (video.error || mediaError(event, video, address)) {
+          return finish(Error('媒体加载失败。'));
+        }
         if (condition()) finish();
       }
       for (const event of ['loadedmetadata', 'loadeddata', 'canplay', 'progress', 'seeked', 'playing', 'error', 'emptied', 'encrypted']) {
@@ -78,23 +89,27 @@
 
   async function reload(state, signal) {
     const { video, address, time, playing, rate } = state;
+    const current = () => video.isConnected && !!mediaAddress(video, address.href).address;
+    const wait = condition => waitForMedia(video, address, condition, signal, current);
     video.load();
-    await waitForMedia(state, () => video.readyState >= HTMLMediaElement.HAVE_METADATA, signal);
+    await wait(() => video.readyState >= HTMLMediaElement.HAVE_METADATA);
     if (video.currentSrc !== address.href) throw Error('播放器更换了媒体。');
     video.playbackRate = rate;
-    if (playing) void video.play().catch(() => {});
     if (Math.abs(video.currentTime - time) > 0.1) {
       video.currentTime = time;
-      await waitForMedia(state, () => !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA, signal);
+      await wait(() => !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
       if (Math.abs(video.currentTime - time) > 0.5) throw Error('无法恢复媒体进度。');
     }
-    if (playing) await waitForMedia(state, () => !video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA, signal);
+    if (playing) {
+      const resume = video.play();
+      await Promise.all([resume, wait(() => !video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)]);
+    }
   }
 
   function clearCors(video, entry) {
     if (!entry.corsOwned) return false;
     entry.corsOwned = false;
-    if (video.crossOrigin !== 'anonymous') return false;
+    if (video.crossOrigin !== entry.mode) return false;
     video.removeAttribute('crossorigin');
     return true;
   }
@@ -107,6 +122,12 @@
     entry.rollback?.abort();
     clearCors(video, entry);
     unpinSource(video, entry);
+    if (patched?.entry === entry) patched = undefined;
+    if (entry.ruleToken) releaseRule(entry.ruleToken);
+  }
+
+  function releaseRule(ruleToken) {
+    void chrome.runtime.sendMessage({ type: 'webvfg-release-media-rule', ruleToken }).catch(() => {});
   }
 
   function pinSource(video, entry) {
@@ -124,21 +145,23 @@
 
   async function restore(state, entry) {
     const { video, address } = state;
-    if (owned.get(video) !== entry || entry.rollback) return;
+    if (owned.get(video) !== entry || entry.rollback) return '';
     try {
-      if (!clearCors(video, entry) || !video.isConnected || !mediaAddress(video, address.href).address) return;
+      if (!clearCors(video, entry) || !video.isConnected || !mediaAddress(video, address.href).address) return '';
       entry.rollback = new AbortController();
       entry.listeners.abort();
       pinSource(video, entry);
       await reload(state, AbortSignal.any([entry.rollback.signal, AbortSignal.timeout(8000)]));
-    } catch {
-      // A failed original request is left to the page's player.
+      return '已恢复原播放方式。';
+    } catch (error) {
+      if (owned.get(video) !== entry) return '';
+      return error.name === 'NotAllowedError' ? '请在原播放器点播放。' : '原播放器也未能恢复，请重新播放。';
     } finally {
       release(video, entry);
     }
   }
 
-  function apply(video, address, multiple = false) {
+  function apply(video, address, multiple, mode, ruleToken) {
     const usesSources = !video.hasAttribute('src');
     const sources = new MutationObserver(records => {
       const changedSources = usesSources && records.some(record =>
@@ -148,51 +171,118 @@
       release(video, entry);
       if (repair?.video === video) repair.controller.abort();
     });
-    const entry = { address, multiple, pinned: false, corsOwned: true, listeners: new AbortController(), sources };
+    const entry = { address, multiple, mode, ruleToken, pinned: false, corsOwned: true, listeners: new AbortController(), sources };
     owned.set(video, entry);
-    video.crossOrigin = 'anonymous';
+    if (ruleToken) patched = { video, entry };
+    video.crossOrigin = mode;
     pinSource(video, entry);
     sources.observe(video, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'type', 'media'] });
     return entry;
   }
 
-  function retryInfo(video) {
+  function retryInfo(video, allowRetry) {
+    if (video.srcObject || video.currentSrc?.startsWith('blob:')) {
+      return { reason: 'Chrome 拒绝读取此播放器的流，无法用原地址重载。当前播放原视频。' };
+    }
     const { address, multiple } = mediaAddress(video, video.currentSrc);
     if (!address || !video.currentSrc) return { reason: 'Chrome 拒绝读取画面，未找到可确认的当前视频地址。已保留原视频。' };
-    const previous = attempted.get(video);
-    if (previous?.has(address.href)) return { reason: previous.get(address.href) };
     if (video.crossOrigin !== null) return { reason: '播放器已设置 CORS 模式，Chrome 仍拒绝读取画面。已保留原视频。' };
-    if (!repair && video.isConnected && Number.isFinite(video.currentTime)) return { address, multiple };
+    const previous = previousFailure(video);
+    if (previous && !allowRetry) {
+      const canPatch = (previous === corsProbesFailed || previous.startsWith(patchedProbeFailed)) && address.protocol === 'https:' && !address.hash &&
+        globalThis.origin === location.origin && address.origin !== location.origin;
+      let patch;
+      if (canPatch) {
+        patch = patchVideos.get(video);
+        if (patch?.address !== address.href) {
+          patch = { address: address.href, id: crypto.randomUUID() };
+          patchVideos.set(video, patch);
+        }
+      }
+      return { reason: previous, corsFailed: true, patchAddress: patch?.address, patchVideo: patch?.id,
+        autoPatch: !!patch && previous === corsProbesFailed };
+    }
+    if (!repair && !owned.get(video)?.rollback && video.isConnected && Number.isFinite(video.currentTime)) return { address, multiple };
     return {};
   }
 
-  async function retry(video) {
-    const { address, multiple } = retryInfo(video);
-    if (!address) return;
-    const state = stateOf(video, address);
-    const entry = apply(video, address, multiple);
-    const controller = new AbortController();
-    repair = { video, controller };
+  async function probe(address, time, mode, signal, current) {
+    const probeVideo = document.createElement('video');
+    probeVideo.preload = 'auto';
+    probeVideo.crossOrigin = mode;
+    probeVideo.src = address.href;
+    let stage = 'load';
     try {
-      await reload(state, AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]));
-      if (controller.signal.aborted || video.crossOrigin !== 'anonymous') throw Error('媒体加载方式已改变。');
-      new VideoFrame(video, { timestamp: 0 }).close();
-      if (address.origin !== location.origin) {
-        learned.add(address.origin);
-        void chrome.storage.local.set({ [keyPrefix + address.origin]: true }).catch(() => {});
-      }
-      unpinSource(video, entry);
-      watchFallback(video, entry);
+      const wait = condition => waitForMedia(probeVideo, address, condition, signal, current);
+      await wait(() => probeVideo.readyState >= HTMLMediaElement.HAVE_METADATA);
+      stage = 'seek';
+      if (time > 0.1) probeVideo.currentTime = time;
+      await wait(() => !probeVideo.seeking && probeVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
+      if (Math.abs(probeVideo.currentTime - time) > 0.5) return { stage };
+      stage = 'frame';
+      new VideoFrame(probeVideo, { timestamp: 0 }).close();
+      return { stage: 'ok' };
     } catch (error) {
-      if (!controller.signal.aborted) {
-        const reason = error.name === 'SecurityError' ?
-          '按 CORS 重载后，Chrome 仍拒绝读取画面。已恢复原加载方式。' :
-          '用原地址尝试 CORS 时加载或续播失败。已恢复原加载方式。';
-        rememberAttempt(video, address, reason);
+      if (error.name === 'TimeoutError') stage = 'timeout';
+      else if (error === encryptedProbe) stage = 'encrypted';
+      return { stage, mediaError: probeVideo.error?.code };
+    } finally {
+      probeVideo.removeAttribute('src');
+      probeVideo.load();
+    }
+  }
+
+  async function runRetry(video, address, multiple, ruleToken) {
+    const controller = new AbortController();
+    repair = { video, controller, ruleToken };
+    const current = () => video.isConnected && video.currentSrc === address.href && video.crossOrigin === null &&
+      !!mediaAddress(video, address.href).address;
+    let state, entry, detail;
+    try {
+      for (const mode of ['anonymous', 'use-credentials']) {
+        let result, diagnosis;
+        do {
+          if (controller.signal.aborted || !current()) return;
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]);
+          result = await probe(address, video.currentTime, mode, signal, current);
+          if (controller.signal.aborted || !current()) return;
+          if (ruleToken) {
+            diagnosis = await chrome.runtime.sendMessage({ type: 'webvfg-media-probe-result', ruleToken, mode, ...result }).catch(() => null);
+          }
+        } while (diagnosis?.retryWithPlaylist);
+        if (ruleToken) {
+          detail = diagnosis?.detail;
+          if (result.stage !== 'ok' && !diagnosis?.retryWithCredentials) break;
+        }
+        if (result.stage !== 'ok') continue;
+        if (controller.signal.aborted || !current()) return;
+        state = stateOf(video, address);
+        entry = apply(video, address, multiple, mode, ruleToken);
+        await reload(state, AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]));
+        if (controller.signal.aborted || video.crossOrigin !== mode) throw Error('媒体加载方式已改变。');
+        new VideoFrame(video, { timestamp: 0 }).close();
+        attempted.get(video)?.delete(address.href);
+        unpinSource(video, entry);
+        watchFallback(video, entry);
+        return;
       }
-      await restore(state, entry);
+      if (!controller.signal.aborted && current()) {
+        rememberAttempt(video, address, ruleToken ? `${patchedProbeFailed}${detail || ''}原播放器继续播放。` : corsProbesFailed);
+      }
+    } catch (error) {
+      if (!entry) {
+        if (!controller.signal.aborted && current()) rememberAttempt(video, address, '无法检查当前地址的 CORS 兼容性。原播放器继续播放。');
+      } else if (!controller.signal.aborted && owned.get(video) === entry) {
+        const reason = error.name === 'SecurityError' ? '原播放器重载后，Chrome 仍拒绝读取画面。' :
+          error.name === 'NotAllowedError' ? 'Chrome 阻止了原播放器的自动续播。' : '原播放器用 CORS 重载或恢复进度失败。';
+        const outcome = await restore(state, entry);
+        if (outcome) rememberAttempt(video, address, reason + outcome);
+        return;
+      }
+      if (entry) await restore(state, entry);
     } finally {
       repair = undefined;
+      if (ruleToken && !entry) releaseRule(ruleToken);
     }
   }
 
@@ -204,15 +294,14 @@
     let playing = !video.paused || video.autoplay;
     let opening = video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA;
     function disarm() { clearTimeout(timer); timer = undefined; }
-    function fallback(reason = '按 CORS 加载时播放失败。已恢复原加载方式。') {
+    function fallback(reason = '按 CORS 加载时播放失败。') {
       if (video.currentSrc && video.currentSrc !== address.href) {
         release(video, entry);
         return;
       }
-      rememberAttempt(video, address, reason);
-      learned.delete(address.origin);
-      void chrome.storage.local.remove(keyPrefix + address.origin).catch(() => {});
-      void restore({ ...stateOf(video, address), playing }, entry);
+      void restore({ ...stateOf(video, address), playing }, entry).then(outcome => {
+        if (outcome) rememberAttempt(video, address, reason + outcome);
+      });
     }
     function arm() {
       if (!timer && opening && playing && !video.seeking) {
@@ -227,66 +316,60 @@
     video.addEventListener('pause', () => { if (!video.error) playing = false; disarm(); }, options);
     video.addEventListener('loadstart', () => {
       if (video.currentSrc && video.currentSrc !== address.href) release(video, entry);
-      else arm();
+      else { opening = true; arm(); }
     }, options);
     video.addEventListener('loadeddata', () => { opening = false; disarm(); }, options);
     video.addEventListener('error', event => {
       if (mediaError(event, video, address)) fallback();
     }, options);
     video.addEventListener('encrypted', () => fallback(), options);
-    entry.unreadable = () => fallback('播放中 Chrome 拒绝读取后续画面。已恢复原加载方式。');
+    entry.unreadable = () => fallback('播放中 Chrome 拒绝读取后续画面。');
+    if (entry.ruleToken) {
+      const checkSource = setInterval(() => {
+        if (!video.isConnected || !mediaAddress(video, address.href).address ||
+            (video.currentSrc && video.currentSrc !== address.href)) release(video, entry);
+      }, 1000);
+      signal.addEventListener('abort', () => clearInterval(checkSource), { once: true });
+    }
     arm();
   }
 
-  function prepare(video) {
-    if (video.crossOrigin !== null || video.currentSrc) return;
-    const { address } = mediaAddress(video);
-    if (address && learned.has(address.origin) && !attempted.get(video)?.has(address.href)) watchFallback(video, apply(video, address));
-  }
-
-  function prepareFrom(node) {
-    if (node.localName === 'video') prepare(node);
-    if (node.localName === 'source' && node.parentElement?.localName === 'video') prepare(node.parentElement);
-  }
-
-  new MutationObserver(records => {
-    if (!enabled || !sites.includes(location.origin) || !learned.size) return;
-    for (const record of records) {
-      prepareFrom(record.target);
-      for (const node of record.addedNodes) {
-        prepareFrom(node);
-        node.querySelectorAll?.('video').forEach(prepare);
-      }
-    }
-  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'type'] });
-
-  function update(key, value) {
-    if (key === 'enabled') {
-      enabled = value === true;
-      if (!enabled) repair?.controller.abort();
-    } else if (key === 'enabledOrigins') sites = value ?? [];
-    else if (key.startsWith(keyPrefix)) {
-      const origin = key.slice(keyPrefix.length);
-      if (value === true) learned.add(origin);
-      else learned.delete(origin);
-    }
-  }
-
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local') return;
-    for (const [key, { newValue }] of Object.entries(changes)) update(key, newValue);
+    if (area !== 'local' || changes.enabled?.newValue !== false) return;
+    repair?.controller.abort();
+    if (patched) void restore(stateOf(patched.video, patched.entry.address), patched.entry);
   });
-  void chrome.storage.local.get(null).then(values => {
-    for (const [key, value] of Object.entries(values)) update(key, value);
-    if (enabled && sites.includes(location.origin) && learned.size) document.querySelectorAll('video').forEach(prepare);
-  }).catch(() => {});
 
   globalThis.webVfgMediaCors = {
-    inspect(video) {
-      const { address, reason } = retryInfo(video);
-      return { corsRetry: !!address, reason };
+    inspect(video, allowRetry) {
+      const { address, reason, corsFailed, patchAddress, patchVideo, autoPatch } = retryInfo(video, allowRetry);
+      return { corsRetry: !!address, corsFailed, reason, patchAddress, patchVideo, autoPatch };
     },
-    retry,
+    retry(video, allowRetry) {
+      const { address, multiple } = retryInfo(video, allowRetry);
+      if (!address) return false;
+      void runRetry(video, address, multiple);
+      return true;
+    },
+    retryPatched(video, expected, ruleToken) {
+      if (retryInfo(video, false).patchAddress !== expected) return false;
+      const { address, multiple } = retryInfo(video, true);
+      if (!address) return false;
+      void runRetry(video, address, multiple, ruleToken);
+      return true;
+    },
+    stopPatched(ruleToken) {
+      if (repair?.ruleToken && (!ruleToken || repair.ruleToken === ruleToken)) {
+        repair.controller.abort();
+        return;
+      }
+      if (patched && (!ruleToken || patched.entry.ruleToken === ruleToken)) {
+        const { video: current, entry } = patched;
+        if (!current.isConnected) release(current, entry);
+        else void restore(stateOf(current, entry.address), entry);
+      }
+    },
+    previousFailure,
     pending: () => !!repair,
     unreadable(video) { owned.get(video)?.unreadable?.(); },
   };

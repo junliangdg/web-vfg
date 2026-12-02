@@ -3,6 +3,8 @@
   globalThis.webVfgFramePlayerInstalled = true;
   const cadenceSampleCount = 10;
   const sourceCadences = new WeakMap();
+  const enhancementFailures = new WeakMap();
+  let lastHandshakeFailure;
   const cors = globalThis.webVfgMediaCors;
   const absoluteTime = () => performance.timeOrigin + performance.now();
   const protectUplinkReadback = true;
@@ -95,31 +97,31 @@
     return false;
   }
 
-  function candidates(root) {
+  function candidates(root, matches) {
     return Array.from(root.querySelectorAll('*')).flatMap(element => {
-      if (element instanceof HTMLVideoElement) return 'webVfg' in element.dataset ? [] : [element];
-      return element.shadowRoot ? candidates(element.shadowRoot) : [];
+      const found = matches(element) ? [element] : [];
+      if (element.shadowRoot) found.push(...candidates(element.shadowRoot, matches));
+      return found;
     });
   }
 
   function visibleEmbeds() {
-    return Array.from(document.querySelectorAll('iframe[src]')).flatMap(frame => {
-      const url = URL.parse(frame.src);
-      if (!url || !/^https?:$/.test(url.protocol)) return [];
+    return candidates(document, element => element.localName === 'iframe').flatMap(frame => {
+      const url = frame.hasAttribute('src') ? URL.parse(frame.src) : null;
       const bounds = frame.getBoundingClientRect();
       const area = viewportArea(frame);
       if (bounds.width < 240 || bounds.height < 135 || area < 240 * 135) return [];
       const fullscreen = frame.allowFullscreen || /\bfullscreen\b/.test(frame.allow);
-      return [{ origin: url.origin, score: area * (fullscreen ? 2 : 1) }];
+      return [{ origin: url && /^https?:$/.test(url.protocol) ? url.origin : null, score: area * (fullscreen ? 2 : 1) }];
     });
   }
 
-  function inspectVideos(limits, playingOnly = false) {
+  function inspectVideos(limits, playingOnly = false, retryFailed = false) {
     let frameArea = Infinity;
     for (let view = window; view.frameElement; view = view.parent) {
       frameArea = Math.min(frameArea, viewportArea(view.frameElement));
     }
-    const entries = candidates(document).map(video => {
+    const entries = candidates(document, element => element instanceof HTMLVideoElement && !('webVfg' in element.dataset)).map(video => {
       const fullscreen = fullscreenElement(video);
       const area = fullscreen && !inside(video, fullscreen) ? 0 : Math.min(frameArea, viewportArea(video));
       const score = area * (video.paused || video.ended ? 1 : 4);
@@ -128,21 +130,28 @@
     let unavailable;
     for (const entry of entries) {
       const { video } = entry;
-      let blocked;
-      if (playingOnly && (video.paused || video.ended || video.playbackRate !== 1)) blocked = '正在等待视频以 1× 播放。';
-      else if (video.mediaKeys) blocked = '当前视频受保护，无法读取画面。';
-      else blocked = sourceEligibility(video, limits).reason;
+      let blocked, waiting;
+      if ((playingOnly && (video.paused || video.ended || video.playbackRate !== 1)) || video.error) {
+        blocked = cors?.previousFailure?.(video) || (video.error ? '播放器无法加载原视频。' : '正在等待视频以 1× 播放。');
+        waiting = true;
+      } else if (video.mediaKeys) blocked = '当前视频受保护，无法读取画面。';
+      else ({ reason: blocked, waiting } = sourceEligibility(video, limits));
       if (!blocked) {
-        const issue = readabilityIssue(video);
+        const issue = readabilityIssue(video, retryFailed);
         if (issue) {
           if (!unavailable || (issue.corsRetry && !unavailable.corsRetry)) {
-            unavailable = { score: entry.score, ...issue, retryVideo: issue.corsRetry ? video : undefined };
+            unavailable = { score: entry.score, ...issue, retryVideo: issue.corsRetry || issue.patchAddress ? video : undefined };
           }
+          continue;
+        }
+        const failure = enhancementFailures.get(video);
+        if (!retryFailed && failure && failure.source === (video.srcObject || video.currentSrc)) {
+          unavailable ??= { score: entry.score, startFailed: true, reason: failure.reason };
           continue;
         }
       }
       if (!blocked) return entry;
-      unavailable ??= { score: entry.score, reason: blocked };
+      unavailable ??= { score: entry.score, reason: blocked, waiting };
     }
     return unavailable ?? { reason: '此页面没有可访问的可见 HTML 视频。' };
   }
@@ -154,361 +163,166 @@
     return `无法读取解码帧：${error.message}`;
   }
 
-  function readabilityIssue(video) {
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { reason: '请先播放视频，等待解码画面就绪。' };
+  function readabilityIssue(video, retryFailed) {
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { waiting: true, reason: '请先播放视频，等待解码画面就绪。' };
     try {
       const frame = new VideoFrame(video, { timestamp: 0 });
       const alreadyHdr = nativeHdr(frame);
       frame.close();
       if (alreadyHdr) return { reason: '源视频已是 HDR，已保留原视频。' };
     } catch (error) {
-      const compatibility = error.name === 'SecurityError' ? cors?.inspect(video) : undefined;
-      return { reason: compatibility?.reason || frameReadError(error), corsRetry: compatibility?.corsRetry };
+      const compatibility = error.name === 'SecurityError' ? cors?.inspect(video, retryFailed) : undefined;
+      return { ...compatibility, reason: compatibility?.reason || frameReadError(error) };
     }
   }
 
-  function copyFramesOnWorker() {
-    self.onmessage = async ({ data: { frame, packet, offset, options } }) => {
-      let copyCallMs, failed = false;
-      try {
-        const destination = new Uint8Array(packet, offset);
-        const started = performance.now();
-        const copy = frame.copyTo(destination, options);
-        copyCallMs = performance.now() - started;
-        await copy;
-      } catch {
-        failed = true;
-      } finally {
-        frame.close();
-      }
-      self.postMessage({ packet, copyCallMs, failed }, [packet]);
-    };
-    self.postMessage('ready');
-  }
-
-  function runSocketWorker() {
-    const now = () => performance.timeOrigin + performance.now();
-    self.onmessage = ({ data: { port, path, upload } }) => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`);
-      socket.binaryType = 'arraybuffer';
-      let diagnosticId, serverProfiling = false;
-      socket.onopen = () => self.postMessage({ type: 'open' });
-      socket.onerror = () => self.postMessage({ type: 'close', code: 1006 });
-      socket.onclose = ({ code }) => self.postMessage({ type: 'close', code });
-      socket.onmessage = ({ data }) => {
-        if (typeof data === 'string') self.postMessage({ type: 'frame', data });
-        else self.postMessage({ type: 'frame', data, socketAt: now() }, [data]);
-      };
-      if (!upload) return;
-      self.onmessage = ({ data }) => {
-        if (socket.readyState !== WebSocket.OPEN) return;
-        if (typeof data === 'string') return socket.send(data);
-        if (data instanceof ArrayBuffer) {
-          const socketAt = diagnosticId === undefined ? undefined : now();
-          socket.send(data);
-          const timing = socketAt === undefined ? {} : { id: diagnosticId++, socketAt, sendMs: now() - socketAt };
-          self.postMessage({ type: 'recycle', data, ...timing }, [data]);
-          return;
-        }
-        diagnosticId = data.type === 'diagnostic-start' ? data.id : undefined;
-        const enabled = diagnosticId !== undefined && data.server === true;
-        if (enabled !== serverProfiling) {
-          socket.send(JSON.stringify({ type: 'profile', enabled }));
-          serverProfiling = enabled;
-        }
-      };
-    };
-  }
-
-  function pageWorker(run, name) {
-    const script = URL.createObjectURL(new Blob([`(${run})();`], { type: 'text/javascript' }));
+  async function loopbackPermission() {
     try {
-      return new Worker(script, { name });
-    } finally {
-      URL.revokeObjectURL(script);
+      return await navigator.permissions.query({ name: 'loopback-network' });
+    } catch {}
+  }
+
+  async function loopbackState() {
+    if (!globalThis.isSecureContext) return 'insecure';
+    const policy = document.featurePolicy;
+    if (policy?.features().includes('loopback-network') && !policy.allowsFeature('loopback-network')) return 'policy-blocked';
+    return (await loopbackPermission())?.state ?? 'unsupported';
+  }
+
+  async function probeLoopback({ port, ticket, proof }, signal) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !ticket || !proof) return 'unavailable';
+    const url = `http://127.0.0.1:${port}/permission?ticket=${encodeURIComponent(ticket)}`;
+    const response = await fetch(url, { method: 'HEAD', cache: 'no-store', credentials: 'omit', redirect: 'error',
+      targetAddressSpace: 'loopback', signal });
+    return response.status === 204 && response.headers.get('X-Web-VFG-Probe') === proof ? 'reachable' : 'unexpected-response';
+  }
+
+  async function verifyLoopback(probe) {
+    const permission = await loopbackPermission();
+    if (permission?.state !== 'granted') return permission?.state;
+    try {
+      return await probeLoopback(probe, AbortSignal.timeout(2000));
+    } catch (error) {
+      return error.name === 'TimeoutError' ? 'timed-out' : 'failed';
     }
   }
 
-  function frameStream({ sessionId, direct }) {
-    if (typeof sessionId !== 'string') throw Error('本机帧会话无效。');
-    let socket, channel, bridge, relayFrame, connectionTimer, downlink, uploadWorker, receiveWorker;
-    const readbacks = [];
-    let profileId, serverProfiling = false;
-    let delivery = Promise.resolve();
+  async function requestLoopback(probe) {
+    if (document.visibilityState !== 'visible') return 'background';
+    const permission = await loopbackPermission();
+    if (permission?.state !== 'prompt') return permission?.state ?? 'unavailable';
+    const controller = new AbortController();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => finish('timed-out'), 60000);
+      const changed = () => { if (permission.state !== 'prompt') finish(permission.state); };
+      permission.addEventListener('change', changed, { signal: controller.signal });
+      // Chrome applies the same site permission to this request and the media sockets.
+      void probeLoopback(probe, controller.signal).then(finish, () => finish('failed'));
+      function finish(result) {
+        if (controller.signal.aborted) return;
+        clearTimeout(timer);
+        controller.abort();
+        resolve(permission.state === 'prompt' ? result : permission.state);
+      }
+    });
+  }
+
+  function frameStream({ direct }) {
+    if (!direct?.ticket || !direct.outputTicket || !Number.isInteger(direct.port) || !Number.isInteger(direct.outputPort)) {
+      throw Error('本机后台缺少双 WebSocket 连接信息，请更新后台。');
+    }
+    let uplink, downlink, connectionTimer, rejectConnection, profileId, serverProfiling = false;
+    const upload = { path: '/frames', port: direct.port, label: '源帧上传', stage: 'upload' };
+    const output = { path: '/output', port: direct.outputPort, label: 'HEVC 回传', stage: 'output' };
     const stream = {
+      transport: 'direct',
       readyState: WebSocket.CONNECTING,
-      get bufferedAmount() { return socket?.bufferedAmount ?? 0; },
-      get readbackConcurrency() { return readbacks.filter(slot => slot.ready).length || 1; },
+      get bufferedAmount() { return uplink?.bufferedAmount ?? 0; },
+      connect() {
+        return new Promise((resolve, reject) => {
+          rejectConnection = reject;
+          uplink = connectSocket(upload, direct.ticket, () => {
+            downlink = connectSocket(output, direct.outputTicket, () => {
+              clearTimeout(connectionTimer);
+              stream.readyState = WebSocket.OPEN;
+              stream.onopen?.();
+              rejectConnection = undefined;
+              resolve();
+            });
+          });
+        });
+      },
       send(data) {
-        if (socket) {
-          if (typeof data === 'string' || profileId === undefined) return socket.send(data);
-          const socketAt = absoluteTime();
-          socket.send(data);
-          stream.ondiagnostic?.({ id: profileId++, socketAt, sendMs: absoluteTime() - socketAt });
-          return;
-        }
-        const endpoint = uploadWorker ?? bridge;
-        if (endpoint) {
-          if (data instanceof ArrayBuffer) return endpoint.postMessage(data, [data]);
-          return endpoint.postMessage(data);
-        }
-        channel.postMessage(data);
+        if (typeof data === 'string' || profileId === undefined) return uplink.send(data);
+        const socketAt = absoluteTime();
+        uplink.send(data);
+        stream.ondiagnostic?.({ id: profileId++, socketAt, sendMs: absoluteTime() - socketAt });
       },
       enableProfiling(id, server) {
-        if (socket) {
-          profileId = id;
-          return profileServer(server === true);
-        }
-        (uploadWorker ?? bridge ?? channel)?.postMessage({ type: 'diagnostic-start', id, server });
+        profileId = id;
+        profileServer(server === true);
       },
       disableProfiling() {
-        if (socket) {
-          profileId = undefined;
-          return profileServer(false);
-        }
-        (uploadWorker ?? bridge ?? channel)?.postMessage({ type: 'diagnostic-stop' });
-      },
-      copyFrame(frame, packet, offset, options) {
-        const slot = readbacks.find(slot => slot.ready && !slot.reply);
-        if (!slot) return;
-        return new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => closeReadback(slot), 200);
-          slot.reply = result => {
-            clearTimeout(timeout);
-            slot.reply = undefined;
-            if (result) resolve(result);
-            else reject(Error('Frame readback worker unavailable.'));
-          };
-          let copy;
-          try {
-            copy = frame.clone();
-            slot.worker.postMessage({ frame: copy, packet, offset, options }, [copy, packet]);
-          } catch {
-            copy?.close();
-            closeReadback(slot);
-          }
-        });
+        profileId = undefined;
+        profileServer(false);
       },
       close() {
         stream.readyState = WebSocket.CLOSED;
         clearTimeout(connectionTimer);
-        closeDirect();
-        channel?.disconnect();
-        closeBridge();
+        rejectConnection?.(Error('已停止连接本机帧后台。'));
+        rejectConnection = undefined;
+        for (const socket of [uplink, downlink]) {
+          if (!socket) continue;
+          socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+          socket.close();
+        }
       },
     };
+    function connectionFailed(endpoint, cause) {
+      const { label, port, stage } = endpoint;
+      const error = Error(`${label} WebSocket ${cause}（127.0.0.1:${port}），已保留原视频。`);
+      const reject = rejectConnection;
+      if (reject) error.handshake = stage;
+      rejectConnection = undefined;
+      stream.close();
+      reject?.(error);
+      stream.onerror?.(error);
+    }
+    function connectSocket(endpoint, ticket, onopen) {
+      const { port, path } = endpoint;
+      clearTimeout(connectionTimer);
+      connectionTimer = setTimeout(() => connectionFailed(endpoint, '握手超时'), 5000);
+      try {
+        const socket = new WebSocket(`ws://127.0.0.1:${port}${path}?ticket=${encodeURIComponent(ticket)}`);
+        socket.binaryType = 'arraybuffer';
+        socket.onopen = onopen;
+        socket.onerror = () => connectionFailed(endpoint, rejectConnection ? '握手失败' : '连接出错');
+        socket.onclose = ({ code }) => connectionFailed(endpoint,
+          `${rejectConnection ? '握手期间连接关闭' : '连接已关闭'}，关闭码 ${code}`);
+        socket.onmessage = ({ data }) => {
+          const socketAt = profileId === undefined || typeof data === 'string' ? undefined : absoluteTime();
+          stream.onmessage?.({ data, socketAt });
+        };
+        return socket;
+      } catch {
+        connectionFailed(endpoint, '无法发起连接');
+      }
+    }
     function profileServer(enabled) {
-      if (socket.readyState === WebSocket.OPEN && serverProfiling !== enabled) {
-        socket.send(JSON.stringify({ type: 'profile', enabled }));
+      if (stream.readyState === WebSocket.OPEN && serverProfiling !== enabled) {
+        uplink.send(JSON.stringify({ type: 'profile', enabled }));
         serverProfiling = enabled;
       }
     }
-    function open(transport) {
-      clearTimeout(connectionTimer);
-      stream.transport = transport;
-      stream.readyState = WebSocket.OPEN;
-      stream.onopen?.();
-    }
-    function closeDirect() {
-      uploadWorker?.terminate();
-      receiveWorker?.terminate();
-      uploadWorker = receiveWorker = undefined;
-      if (!socket) return;
-      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
-      socket.close();
-      socket = undefined;
-    }
-    async function directAllowed() {
-      const host = location.hostname.replace(/\.$/, '');
-      if (host === '[::1]' || host === 'localhost' || host.endsWith('.localhost') || /^127(?:\.\d{1,3}){3}$/.test(host)) return true;
-      try {
-        return (await navigator.permissions.query({ name: 'loopback-network' })).state === 'granted';
-      } catch {
-        return false;
-      }
-    }
-    function fallbackFromDirect() {
-      if (stream.readyState !== WebSocket.CONNECTING) return;
-      clearTimeout(connectionTimer);
-      closeDirect();
-      connectBridge();
-    }
-    async function connectDirect() {
-      connectionTimer = setTimeout(fallbackFromDirect, 900);
-      const allowed = await directAllowed();
-      if (stream.readyState !== WebSocket.CONNECTING || relayFrame || channel) return;
-      if (!allowed) return fallbackFromDirect();
-      if (direct.outputTicket) return connectPageWorkers();
-      try {
-        socket = new WebSocket(`ws://127.0.0.1:${direct.port}/frames?ticket=${encodeURIComponent(direct.ticket)}`);
-      } catch {
-        return fallbackFromDirect();
-      }
-      socket.binaryType = 'arraybuffer';
-      socket.onopen = () => open('direct');
-      socket.onmessage = ({ data }) => {
-        const socketAt = profileId === undefined || typeof data === 'string' ? undefined : absoluteTime();
-        stream.onmessage?.({ data, socketAt, arrivedAt: socketAt, bufferedAt: socketAt });
-      };
-      socket.onerror = () => {
-        if (stream.readyState === WebSocket.CONNECTING) fallbackFromDirect();
-        else stream.onerror?.();
-      };
-      socket.onclose = event => {
-        if (stream.readyState === WebSocket.CONNECTING) fallbackFromDirect();
-        else stream.onclose?.(event);
-      };
-    }
-    function connectPageWorkers() {
-      const failed = event => {
-        event?.preventDefault?.();
-        if (stream.readyState === WebSocket.CONNECTING) fallbackFromDirect();
-        else if (stream.readyState === WebSocket.OPEN) stream.onclose?.({ code: event?.code ?? 1006 });
-      };
-      try {
-        uploadWorker = pageWorker(runSocketWorker, 'Web VFG NV12 sender');
-        receiveWorker = pageWorker(runSocketWorker, 'Web VFG HEVC receiver');
-        const uploader = uploadWorker, receiver = receiveWorker;
-        uploader.onerror = uploader.onmessageerror = receiver.onerror = receiver.onmessageerror = failed;
-        uploader.onmessage = ({ data }) => {
-          if (uploadWorker !== uploader) return;
-          if (data.type === 'open') {
-            receiver.postMessage({ port: direct.outputPort, path: `/output?ticket=${encodeURIComponent(direct.outputTicket)}` });
-          } else if (data.type === 'close') failed(data);
-          else if (data.type === 'recycle') receiveRecycled(data);
-          else onRelayMessage(data);
-        };
-        receiver.onmessage = ({ data }) => {
-          if (receiveWorker !== receiver) return;
-          if (data.type === 'close') return failed(data);
-          if (data.type !== 'open') return receiveBridgeFrame(data);
-          stream.usesDedicatedWorker = stream.splitSockets = true;
-          stream.bufferedPipeline = direct.bufferedPipeline === true;
-          startReadback();
-          if (stream.bufferedPipeline) startReadback();
-          open('page-workers');
-        };
-        uploader.postMessage({ port: direct.port, path: `/frames?ticket=${encodeURIComponent(direct.ticket)}&split=1`, upload: true });
-      } catch {
-        fallbackFromDirect();
-      }
-    }
-    function closeBridge() {
-      bridge?.postMessage({ type: 'stop' });
-      bridge?.close();
-      bridge = undefined;
-      downlink?.close();
-      downlink = undefined;
-      for (const slot of readbacks.splice(0)) closeReadback(slot);
-      relayFrame?.remove();
-      relayFrame = undefined;
-    }
-    function closeReadback(slot) {
-      slot.ready = false;
-      slot.worker.terminate();
-      slot.reply?.();
-    }
-    function startReadback() {
-      // VideoFrame transfer requires a Worker in the video's agent cluster.
-      try {
-        const worker = pageWorker(copyFramesOnWorker, 'Web VFG frame readback');
-        const slot = { worker, ready: false };
-        readbacks.push(slot);
-        worker.onmessage = ({ data }) => {
-          if (data === 'ready') slot.ready = true;
-          else slot.reply?.(data);
-        };
-        worker.onmessageerror = () => closeReadback(slot);
-        worker.onerror = event => {
-          event.preventDefault();
-          closeReadback(slot);
-        };
-      } catch {}
-    }
-    function connectRelay() {
-      clearTimeout(connectionTimer);
-      if (stream.readyState !== WebSocket.CONNECTING || channel) return;
-      closeBridge();
-      channel = chrome.runtime.connect({ name: 'webvfg-frames:' + sessionId });
-      channel.onMessage.addListener(onRelayMessage);
-      channel.onDisconnect.addListener(() => {
-        void chrome.runtime.lastError;
-        stream.onclose?.({ code: 1006 });
-      });
-    }
-    function onRelayMessage(message) {
-      if (message.type === 'open') {
-        open('relay');
-      } else if (message.type === 'frame') {
-        const arrivedAt = message.socketAt === undefined ? undefined : absoluteTime();
-        let bufferedAt;
-        const bytes = message.data instanceof Blob ? message.data.arrayBuffer().catch(() => {
-          if (stream.readyState === WebSocket.OPEN) stream.onerror?.();
-        }) : message.data;
-        const measured = arrivedAt === undefined ? bytes : Promise.resolve(bytes).then(data => {
-          bufferedAt = absoluteTime();
-          return data;
-        });
-        delivery = delivery.then(async () => {
-          const data = await measured;
-          if (data !== undefined && stream.readyState === WebSocket.OPEN) stream.onmessage?.({ data,
-            socketAt: message.socketAt, arrivedAt, bufferedAt });
-        }).catch(() => stream.onerror?.());
-      }
-      else if (message.type === 'diagnostic-input') stream.ondiagnostic?.(message);
-      else if (message.type === 'error') stream.onerror?.();
-      else if (message.type === 'close') stream.onclose?.(message);
-    }
-    function connectBridge() {
-      const relayUrl = chrome.runtime.getURL('frame-relay.html');
-      const frame = relayFrame = document.createElement('iframe');
-      frame.hidden = true;
-      frame.setAttribute('aria-hidden', 'true');
-      frame.style.setProperty('display', 'none', 'important');
-      frame.src = relayUrl;
-      frame.addEventListener('load', () => {
-        if (relayFrame !== frame || !frame.contentWindow) return;
-        const pair = new MessageChannel();
-        bridge = pair.port1;
-        bridge.onmessage = ({ data: message }) => {
-          if (message.type === 'open') {
-            stream.usesDedicatedWorker = message.worker === true;
-            downlink = message.downlink;
-            stream.splitSockets = !!downlink;
-            stream.bufferedPipeline = !!downlink && message.bufferedPipeline === true;
-            if (downlink) {
-              downlink.onmessage = ({ data }) => receiveBridgeFrame(data);
-              startReadback();
-            }
-            open('transferable');
-          } else if (message.type === 'unavailable' || (message.type === 'close' && stream.readyState === WebSocket.CONNECTING)) connectRelay();
-          else if (message.type === 'frame') receiveBridgeFrame(message);
-          else if (message.type === 'recycle') receiveRecycled(message);
-          else onRelayMessage(message);
-        };
-        frame.contentWindow.postMessage({ type: 'webvfg-relay', sessionId }, new URL(relayUrl).origin, [pair.port2]);
-      }, { once: true });
-      connectionTimer = setTimeout(connectRelay, 900);
-      document.documentElement.append(frame);
-    }
-    function receiveBridgeFrame(message) {
-      if (message.type !== 'frame') return onRelayMessage(message);
-      const now = message.socketAt === undefined ? undefined : absoluteTime();
-      stream.onmessage?.({ data: message.data, socketAt: message.socketAt, arrivedAt: now, bufferedAt: now });
-    }
-    function receiveRecycled(message) {
-      stream.onrecycle?.(message.data);
-      if (message.socketAt !== undefined) stream.ondiagnostic?.(message);
-    }
-    if (direct) void connectDirect();
-    else connectBridge();
     return stream;
   }
 
   const asyncHevcTargetLeadMs = 43;
   const asyncHevcStartupMs = 19;
   const directQhdLeadMs = 100;
-  const workerFrameGroupLimit = 4;
+  const direct4kLeadMs = 110;
+  const frameGroupLimit = 8;
+  const readbackConcurrency = 2;
 
   function hevcSyncSamples(bytes, count) {
     const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -610,7 +424,7 @@
         const now = performance.now();
         const mode = playbackMode();
         const useLowLatency = (asyncHevcTargetLeadMs || asyncHevcStartupMs) && mode === 'lowLatency';
-        const usePlaybackReserve = mode === 'directQhd' || mode === 'buffered';
+        const playbackReserveMs = mode === 'directQhd' ? directQhdLeadMs : mode === 'direct4k' ? direct4kLeadMs : 0;
         if (appending) {
           if (shortHistory) {
             const mask = hevcSyncSamples(appending.bytes, appending.entries.length);
@@ -639,7 +453,7 @@
             receivedAt: first.receivedAt, appendStart: first.appendStart, playTick: Math.round(element.currentTime * 90000),
             tailTick: Math.round(readyThrough * 90000), leadMs: bufferLead() * 1000, rate: element.playbackRate });
         }
-        const startupMs = usePlaybackReserve ? directQhdLeadMs : useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25;
+        const startupMs = playbackReserveMs || (useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25);
         const startupLead = Math.max(startupMs / 1000, frameDuration * 2 - 0.001);
         if (anchor !== undefined && !starting && tail >= 0 &&
             anchor + 0.00001 >= bufferStart && readyThrough - anchor >= startupLead) {
@@ -651,10 +465,10 @@
           });
         } else if (!element.paused && !element.seeking) {
           const lead = bufferLead();
-          lowLead = (usePlaybackReserve ? directQhdLeadMs : useLowLatency ? asyncHevcTargetLeadMs : 0) / 1000;
+          lowLead = (playbackReserveMs || (useLowLatency ? asyncHevcTargetLeadMs : 0)) / 1000;
           const reserve = useLowLatency && lowLead ? (sourceJitterMs + (now < jitterHoldUntil ? 8 : 0)) / 1000 : 0;
-          const catchUpAt = usePlaybackReserve ? lowLead + 0.045 : lowLead ? lowLead + 0.010 + reserve : Math.max(0.080, frameDuration * 5);
-          const stopAt = usePlaybackReserve ? lowLead + 0.020 : lowLead ? lowLead + 0.004 + reserve : Math.max(0.047, frameDuration * 3);
+          const catchUpAt = playbackReserveMs ? lowLead + 0.045 : lowLead ? lowLead + 0.010 + reserve : Math.max(0.080, frameDuration * 5);
+          const stopAt = playbackReserveMs ? lowLead + 0.020 : lowLead ? lowLead + 0.004 + reserve : Math.max(0.047, frameDuration * 3);
           if (element.playbackRate === 1 && lead > catchUpAt) {
             element.playbackRate = lowLead ? 1.02 : 1.06;
             catchUps++;
@@ -693,6 +507,12 @@
         pump();
       } catch (error) {
         onError(error);
+      }
+    }, options);
+    document.addEventListener('securitypolicyviolation', event => {
+      if (source.readyState === 'closed' && event.disposition === 'enforce' && event.effectiveDirective === 'media-src' &&
+          (event.blockedURI === url || (event.blockedURI === 'blob' && (!element.error || element.error.code === 4)))) {
+        onError(Error('网页 CSP 的 media-src 禁止 HEVC 回显使用的 blob 地址'));
       }
     }, options);
     element.addEventListener('waiting', () => {
@@ -768,34 +588,34 @@
     const pendingAdmissions = [];
     const samples = [];
     let profile, debugProfiling = false, nextDiagnosticId = 0, statsPanel, statsWindow, statsPosition, statsEpochAt = 0;
-    const counters = { captured: 0, sent: 0, received: 0, queueDrops: 0, lateDrops: 0, drawn: 0, resets: 0,
+    const counters = { captured: 0, sent: 0, accepted: 0, received: 0, queueDrops: 0, lateDrops: 0, drawn: 0, resets: 0,
       captureGaps: 0, outputVisibilityChanges: 0, originalVisibilityChanges: 0, nv12Inputs: 0,
       i420Inputs: 0, inputAllocations: 0, callbackMisses: 0, bufferedFrames: 0, drainedFrames: 0, sendBufferedFrames: 0,
       copyBusyDrops: 0, uplinkCreditDrops: 0, replyCreditDrops: 0, socketBackpressureDrops: 0, expiredDrops: 0,
-      uplinkReadbackWaits: 0, workerReadbacks: 0, workerReadbackFallbacks: 0, asyncNv12Readbacks: 0, asyncNv12Fallbacks: 0 };
+      uplinkReadbackWaits: 0, asyncNv12Readbacks: 0, asyncNv12Fallbacks: 0 };
     let active = true, copying = 0, copyDelivery = Promise.resolve();
-    let nv12Scratch, asyncNv12Unavailable = false;
+    const nv12Slots = Array.from({ length: readbackConcurrency }, () => ({ busy: false, pixels: undefined }));
+    let asyncNv12Unavailable = false;
     let waitingInput;
     const readyInputs = [];
     let readbackRetry;
     let output, settings, frameTicket, animationTicket, epoch = 0, previous, lastDrawn;
     let geometry = '', usable = false, checkGeometry = true, lastGeometryCheck = 0, lastDiscovery = 0;
     let presentation = 'window';
+    let fullscreenTarget, pictureInPicture = false, controlsUntil = 0, pointerOverControls = false;
     let originalStyle, copiedStyle, outputVisible = false;
     let padding, videoListeners;
     let width, height, sourceWidth = video.videoWidth, sourceHeight = video.videoHeight;
     const inputPrefix = 12;
     const inputBuffers = new Map();
-    // The transferable bridge returns ownership of the packet after queuing it on the socket.
     const recycleInput = data => {
       const bytes = data.byteLength - inputPrefix;
       if (active && (bytes === width * height * 1.5 || bytes === width * height * 4)) {
         const pool = inputBuffers.get(data.byteLength) ?? [];
-        if (pool.length < (stream.splitSockets ? 4 : 1)) pool.push(data);
+        if (pool.length < 4) pool.push(data);
         inputBuffers.set(data.byteLength, pool);
       }
     };
-    stream.onrecycle = recycleInput;
     let generation = 0, configuring = false, missingSince, setupTimer;
     let lastInputPts, lastInputNumber;
     const intervals = [];
@@ -865,22 +685,34 @@
       }
     }
 
+    function statsSnapshot(at) {
+      return { at, sent: counters.sent, accepted: counters.accepted, drawn: counters.drawn,
+        missed: counters.callbackMisses, queueDrops: counters.queueDrops,
+        outputDrops: outputVideo.getVideoPlaybackQuality().droppedVideoFrames };
+    }
+
+    function restartStatsWindow() {
+      if (!statsPanel) return;
+      statsWindow = statsSnapshot(performance.now());
+      statsPanel.textContent = '正在收集当前播放段的统计…';
+    }
+
     function setStats(enabled) {
       if (enabled === !!statsPanel) return;
       if (enabled) {
         statsPanel = document.createElement('pre');
         statsPanel.dataset.webVfgStats = '';
         statsPanel.setAttribute('aria-hidden', 'true');
-        statsPanel.textContent = '正在收集帧率与延迟…';
         const styles = { position: 'fixed', display: 'block', visibility: 'hidden', 'z-index': '2147483647',
           'pointer-events': 'none', 'user-select': 'none', margin: '0', padding: '7px 9px', border: '0',
-          width: 'max-content', 'max-width': 'none', 'border-radius': '4px', contain: 'content',
-          background: 'rgba(16, 19, 24, .86)', color: '#fff', 'white-space': 'pre',
+          width: 'max-content', 'max-width': 'calc(100vw - 16px)', 'box-sizing': 'border-box',
+          'border-radius': '4px', contain: 'content',
+          background: 'rgba(16, 19, 24, .86)', color: '#fff', 'white-space': 'pre-wrap',
           font: '12px/1.45 ui-monospace, Consolas, monospace', 'text-align': 'left', 'color-scheme': 'dark' };
         for (const [name, value] of Object.entries(styles)) statsPanel.style.setProperty(name, value, 'important');
         outputVideo.before(statsPanel);
-        statsWindow = { at: performance.now(), captured: counters.captured, drawn: counters.drawn,
-          dropped: counters.queueDrops + counters.lateDrops };
+        if (presentation === 'native-fullscreen') showInTopLayer(statsPanel);
+        restartStatsWindow();
         statsPosition = undefined;
         checkGeometry = true;
       } else {
@@ -891,39 +723,49 @@
     }
 
     function updateStats(now) {
-      if (!statsPanel || !profile || now - statsWindow.at < 1000) return;
-      const elapsed = now - statsWindow.at;
-      const fps = (count, previousCount) => ((count - previousCount) * 1000 / elapsed).toFixed(1);
+      if (!statsPanel || !profile) return;
+      if (!enabled()) {
+        const message = '增强帧统计等待原视频正常播放…';
+        if (statsPanel.textContent !== message) statsPanel.textContent = message;
+        return;
+      }
+      if (now - statsWindow.at < 1000) return;
+      const current = statsSnapshot(now);
+      const elapsed = (current.at - statsWindow.at) / 1000;
+      const change = key => current[key] - statsWindow[key];
+      const fps = key => (change(key) / elapsed).toFixed(1);
       const since = Math.max(statsEpochAt, now - 5000);
-      const recent = rows => rows.filter(row => row.at >= since);
+      const recent = rows => rows.filter(row => row.at >= since && (row.capturedAt ?? row.at) >= statsEpochAt);
       const p95 = values => {
         const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
-        return sorted.length ? sorted[Math.floor((sorted.length - 1) * 0.95)].toFixed(1) : '—';
+        return sorted.length ? sorted[Math.ceil(sorted.length * .95) - 1].toFixed(1) : '—';
       };
       const capture = recent(profile.capture);
       const transport = recent(profile.transport).filter(row => row.first);
       const render = recent(profile.mse);
       const ids = new Set(transport.map(row => row.packetId));
-      const inferenceTimes = [], mappingTimes = [];
-      for (const [packetId, , , , , , inferenceMs, , mappingCopyMs] of profile.serverSends) {
-        if (!ids.has(packetId)) continue;
-        inferenceTimes.push(inferenceMs);
-        mappingTimes.push(mappingCopyMs);
-      }
-      const drops = counters.queueDrops + counters.lateDrops;
+      const host = profile.serverSends.filter(([packetId]) => ids.has(packetId));
+      const latest = capture.at(-1);
+      const input = latest?.format === 'NV12' ? `NV12 ${latest.sharedReadback ? '共享缓冲' : '普通缓冲'}` : latest?.format;
+      const sourceInterval = frameInterval();
+      const sourceFps = sourceInterval ? (1000 / sourceInterval).toFixed(1) : '—';
+      const positive = value => value >= 0 ? value : undefined;
+      const outputDrops = change('outputDrops');
+      const picture = outputVisible ? '增强画面' : '原画面';
+      const ms = (rows, sample) => p95(rows.map(sample));
       statsPanel.textContent = [
-        `${sourceWidth}×${sourceHeight}  VFG  HEVC`,
-        `输入 ${fps(counters.captured, statsWindow.captured)} FPS  帧回调 ${fps(counters.drawn, statsWindow.drawn)} FPS  队列丢帧 ${drops - statsWindow.dropped}`,
-        '近 5 秒 P95 (ms)',
-        `取帧 ${p95(capture.map(row => row.captureMs))}  像素读回 ${p95(capture.map(row => row.copyMs))}`,
-        `copyTo 调用 ${p95(capture.map(row => row.copyCallMs))}  后台写共享内存 ${p95(mappingTimes)}`,
-        `页面→上传 ${p95(transport.map(row => row.uploadPortMs))}  上传→后台收齐 ${p95(transport.map(row => row.socketToBackendMs))}`,
-        `后台下行排队 ${p95(transport.map(row => row.backendQueueMs))}  发出→网页 ${p95(transport.map(row => row.wsToChromeMs + row.returnPortMs + row.materializeMs + row.deliveryWaitMs))}`,
-        `取帧→后台收齐 ${p95(transport.map(row => row.captureToBackendMs))}  HEVC 就绪→网页 ${p95(transport.map(row => row.backendToPageMs))}`,
-        `入帧→VFG 就绪 ${p95(transport.map(row => row.vfgMs))}  CUDA 模型 ${p95(inferenceTimes)}`,
-        `收包→预期呈现 ${p95(render.map(row => row.receiveToDisplayMs))}  取帧→预期呈现 ${p95(render.map(row => row.captureToDisplayMs))}`,
+        `${sourceWidth}×${sourceHeight} · ISOLATED 双 WebSocket · HEVC/MSE · ${picture}`,
+        `源帧率估算 ${sourceFps} FPS · 发送 ${fps('sent')} · Host 接纳 ${fps('accepted')} FPS`,
+        `增强帧回调 ${fps('drawn')} FPS${input ? ` · 上行 ${input}` : ''}`,
+        `近 ${elapsed.toFixed(1)} 秒 · 源回调漏采 ${change('missed')} · 队列丢弃 ${change('queueDrops')} · Chrome 回显丢帧 ${outputDrops >= 0 ? outputDrops : '—'}`,
+        '近 5 秒 P95（ms，跨进程为估算）',
+        `已发送帧读回 ${ms(capture, row => row.copyMs)} · 上行到 Host 收齐 ${ms(transport, row => positive(row.hostReceivedAt - row.uploadSocketAt))}`,
+        `Host 输入排队 ${ms(host, row => row[3])} · GPU 上传＋VFG ${ms(transport, row => row.vfgMs)}`,
+        `转色＋编码 / 帧组 ${ms(transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0))} · Host 下行排队 ${ms(transport, row => positive(row.backendQueueMs))}`,
+        `Host 开始下发→网页 ${ms(transport, row => positive(row.receiveSocketAt - row.hostSendAt))} · 网页→MSE 写入完成 ${ms(render, row => positive(row.receiveToAppendMs))}`,
+        `源回调→预计呈现 ${ms(render, row => positive(row.captureToDisplayMs))}`,
       ].join('\n');
-      statsWindow = { at: now, captured: counters.captured, drawn: counters.drawn, dropped: drops };
+      statsWindow = current;
     }
 
     stream.ondiagnostic = ({ id, socketAt, sendMs }) => {
@@ -948,7 +790,7 @@
       if (animationTicket !== undefined) cancelAnimationFrame(animationTicket);
       stream.close();
       inputBuffers.clear();
-      nv12Scratch = undefined;
+      for (const slot of nv12Slots) slot.pixels = undefined;
       clearWaitingInput();
       clearReadyInput();
       show(false);
@@ -957,6 +799,14 @@
       document.documentElement.dataset.webVfgLastReport = outputVideo.dataset.report;
       document.documentElement.dataset.webVfgLastStatus = message;
       outputVideo.remove();
+      cors?.stopPatched?.();
+    }
+
+    function failEnhancement(reason) {
+      const failure = { source: video.srcObject || video.currentSrc, reason };
+      enhancementFailures.set(video, failure);
+      stop(reason);
+      return failure;
     }
 
     function reset() {
@@ -969,6 +819,7 @@
       lastInputPts = lastInputNumber = undefined;
       output?.reset();
       show(false);
+      restartStatsWindow();
     }
 
     function configure() {
@@ -979,7 +830,6 @@
       width = even(sourceWidth);
       height = even(sourceHeight);
       inputBuffers.clear();
-      nv12Scratch = undefined;
       generation++;
       configuring = true;
       reset();
@@ -991,9 +841,13 @@
       output = undefined;
       oldOutput?.dispose();
       clearTimeout(setupTimer);
-      setupTimer = setTimeout(() => stop('VFG 分辨率初始化超时，已恢复原视频。'), 18000);
+      setupTimer = setTimeout(() => failEnhancement('VFG 分辨率初始化超时，已恢复原视频。'), 18000);
       status = `正在初始化 ${sourceWidth}×${sourceHeight} VFG…`;
-      stream.send(JSON.stringify({ type: 'configure', width, height, generation }));
+      try {
+        stream.send(JSON.stringify({ type: 'configure', width, height, generation }));
+      } catch {
+        failEnhancement('向本机帧后台发送 VFG 配置失败，已保留原视频。');
+      }
     }
 
     function observeCadence(pts, presented) {
@@ -1013,26 +867,70 @@
         presentation !== 'original';
     }
 
+    function showInTopLayer(element) {
+      // Chrome paints a native fullscreen video above its DOM siblings.
+      element.setAttribute('popover', 'manual');
+      try {
+        element.showPopover();
+        if (element.matches(':popover-open')) return true;
+      } catch {}
+      element.removeAttribute('popover');
+      return false;
+    }
+
     function syncPresentation() {
       const fullscreen = fullscreenElement(video);
-      const next = document.pictureInPictureElement === video || (fullscreen && (fullscreen === video || !inside(video, fullscreen))) ?
-        'original' : fullscreen ? 'fullscreen' : 'window';
+      const pip = document.pictureInPictureElement === video;
       const moved = outputVideo.parentNode !== video.parentNode || outputVideo.nextElementSibling !== video;
-      if (presentation === next && !moved) return;
-      presentation = next;
-      statsPanel?.style.setProperty('visibility', 'hidden', 'important');
-      outputVideo.dataset.presentation = next;
-      reset();
-      geometry = '';
-      checkGeometry = true;
-      if (next !== 'original' && moved) {
+      if (fullscreenTarget === fullscreen && pictureInPicture === pip && !moved) {
+        if (presentation === 'native-fullscreen' && !outputVideo.matches(':popover-open')) {
+          presentation = outputVideo.dataset.presentation = 'original';
+          outputVideo.removeAttribute('popover');
+          statsPanel?.removeAttribute('popover');
+          reset();
+        }
+        return;
+      }
+      fullscreenTarget = fullscreen;
+      pictureInPicture = pip;
+      outputVideo.removeAttribute('popover');
+      statsPanel?.removeAttribute('popover');
+      if (moved) {
         video.before(outputVideo);
         if (statsPanel) outputVideo.before(statsPanel);
       }
+      let next = 'window';
+      if (pip || (fullscreen && !inside(video, fullscreen))) next = 'original';
+      else if (fullscreen === video) {
+        next = showInTopLayer(outputVideo) ? 'native-fullscreen' : 'original';
+        if (next === 'native-fullscreen') {
+          if (statsPanel) showInTopLayer(statsPanel);
+          controlsUntil = performance.now() + 3200;
+          pointerOverControls = false;
+        }
+      } else if (fullscreen) next = 'fullscreen';
+      if (moved || (presentation === 'original') !== (next === 'original')) reset();
+      presentation = next;
+      statsPanel?.style.setProperty('visibility', 'hidden', 'important');
+      outputVideo.dataset.presentation = next;
+      geometry = '';
+      checkGeometry = true;
+    }
+
+    const nativeControlsHeight = 96;
+    function keepNativeControlsVisible(event) {
+      if (presentation !== 'native-fullscreen' || !video.controls) return;
+      const now = performance.now();
+      const wasVisible = pointerOverControls || now < controlsUntil;
+      if (event.type.startsWith('pointer')) {
+        pointerOverControls = event.clientY >= video.getBoundingClientRect().bottom - nativeControlsHeight;
+      }
+      controlsUntil = now + 3200;
+      if (!wasVisible) checkGeometry = true;
     }
 
     function renderStatus() {
-      if (presentation === 'original') return '原生视频全屏或画中画正在使用原画面，退出后继续增强。';
+      if (presentation === 'original') return '当前全屏或画中画方式正在使用原画面，退出后继续增强。';
       if (output && !outputVisible && !video.paused) return '正在等待首个增强画面或播放器恢复…';
       return status;
     }
@@ -1058,13 +956,8 @@
     }
 
     function sendBlock() {
-      const unadmitted = stream.splitSockets ? pendingAdmissions.length : pending.filter(input => !input.admitted).length;
-      const buffered = stream.bufferedPipeline;
-      if (unadmitted >= (buffered ? 4 : 2)) return 'uplinkCreditDrops';
-      // A Worker group keeps its slot from upload through the MSE updateend for its fragment.
-      const groupLimit = buffered ? 8 : workerFrameGroupLimit;
-      if (stream.usesDedicatedWorker && pending.length + output.pendingFragments >= groupLimit) return 'replyCreditDrops';
-      if (pending.length >= (buffered ? groupLimit : 6)) return 'replyCreditDrops';
+      if (pendingAdmissions.length >= 4) return 'uplinkCreditDrops';
+      if (pending.length + output.pendingFragments >= frameGroupLimit) return 'replyCreditDrops';
       if (stream.bufferedAmount > width * height * 4) return 'socketBackpressureDrops';
     }
 
@@ -1085,12 +978,12 @@
     }
 
     function expired(now) {
-      const limit = stream.bufferedPipeline ? 120 : Math.min(40, (frameInterval() || 1000 / 60) * 1.5);
+      const limit = width * height >= 3840 * 2160 ? 90 : Math.min(40, (frameInterval() || 1000 / 60) * 1.5);
       return performance.now() - now > limit;
     }
 
     function deferReadback() {
-      if (!protectUplinkReadback || stream.transport !== 'direct' || width * height !== 2560 * 1440 ||
+      if (!protectUplinkReadback || width * height !== 2560 * 1440 ||
           stream.bufferedAmount < uplinkReadbackBacklog) return false;
       const interval = frameInterval();
       return interval >= 31 && interval <= 36;
@@ -1131,7 +1024,7 @@
           if (!active) return;
         }
       }
-      if (!active || !readWaiting || !waitingInput || copying >= stream.readbackConcurrency || readyInputs.length) return;
+      if (!active || !readWaiting || !waitingInput || copying >= readbackConcurrency || readyInputs.length) return;
       if (waitingInput.readbackUntil > performance.now() && deferReadback()) return retryReadback();
       clearTimeout(readbackRetry);
       readbackRetry = undefined;
@@ -1156,7 +1049,7 @@
         header.setUint32(0, formatFlags | (adjacent ? 0 : 1), true);
         header.setFloat64(4, input.pts / 1000, true);
         pending.push(input);
-        if (stream.splitSockets) pendingAdmissions.push(input);
+        pendingAdmissions.push(input);
         previous = { pts: input.pts, presented: input.presented, display: input.display };
         if (profile) {
           input.id = nextDiagnosticId++;
@@ -1192,7 +1085,7 @@
         retained?.close();
         return;
       }
-      const blocked = copying >= stream.readbackConcurrency ? 'copyBusyDrops' : readyInputs[0]?.blocked;
+      const blocked = copying >= readbackConcurrency ? 'copyBusyDrops' : readyInputs[0]?.blocked;
       const waitToRead = !blocked && !retained && deferReadback();
       if (blocked || waitToRead) {
         if (retained) {
@@ -1227,11 +1120,9 @@
       }
       const input = { epoch, pts, now, presented: metadata.presentedFrames, display: metadata.expectedDisplayTime };
       copying++;
-      let previousCopy, releaseCopy;
-      if (stream.bufferedPipeline && stream.transport === 'page-workers') {
-        previousCopy = copyDelivery;
-        copyDelivery = new Promise(resolve => { releaseCopy = resolve; });
-      }
+      const previousCopy = copyDelivery;
+      let releaseCopy;
+      copyDelivery = new Promise(resolve => { releaseCopy = resolve; });
       const inputWidth = width, inputHeight = height;
       const measure = profile;
       let frame, decoded, packet;
@@ -1265,66 +1156,49 @@
         }
         const copyOptions = nv12 || i420 ? undefined : rgbaCopy;
         const copyingAt = measure ? performance.now() : 0;
-        let copyCallMs, workerCopy;
-        const offThread = stream.copyFrame(frame, packet, inputPrefix, copyOptions);
-        if (offThread) {
-          const result = await offThread.catch(() => undefined);
-          if (!active || input.epoch !== epoch) return;
-          if (result) packet = result.packet;
-          if (result && !result.failed) {
-            workerCopy = true;
-            copyCallMs = result.copyCallMs;
-            counters.workerReadbacks++;
-          } else {
-            counters.workerReadbackFallbacks++;
-            if (!packet.byteLength) {
-              packet = new ArrayBuffer(bytes);
-              counters.inputAllocations++;
+        let copyCallMs, copiedAsync = false;
+        const pixels = new Uint8Array(packet, inputPrefix);
+        const slot = nv12 && !asyncNv12Unavailable && nv12Slots.find(candidate => !candidate.busy);
+        if (slot) {
+          slot.busy = true;
+          try {
+            // A shared destination lets Chrome complete GPU-backed NV12 readback asynchronously.
+            if (!slot.pixels || slot.pixels.byteLength < pixels.byteLength) {
+              const pages = Math.ceil(pixels.byteLength / 65536);
+              slot.pixels = new Uint8Array(new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true }).buffer);
             }
-          }
-        }
-        if (!workerCopy) {
-          const pixels = new Uint8Array(packet, inputPrefix);
-          let scratch;
-          // The ordinary split pipeline allows one readback in flight. A shared destination
-          // lets Chrome complete GPU-backed NV12 readback asynchronously on supported paths.
-          if (nv12 && stream.splitSockets && stream.usesDedicatedWorker && !stream.bufferedPipeline && !asyncNv12Unavailable) {
-            try {
-              if (!nv12Scratch) {
-                const pages = Math.ceil(pixels.byteLength / 65536);
-                nv12Scratch = new Uint8Array(new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true }).buffer);
-              }
-              scratch = nv12Scratch.subarray(0, pixels.byteLength);
-              const started = measure ? performance.now() : 0;
-              const readback = frame.copyTo(scratch);
-              copyCallMs = measure ? performance.now() - started : undefined;
-              await readback;
-            } catch {
-              if (!active || input.epoch !== epoch) return;
-              asyncNv12Unavailable = true;
-              nv12Scratch = undefined;
-              scratch = undefined;
-              counters.asyncNv12Fallbacks++;
-            }
-          }
-          if (scratch) {
-            if (!active || input.epoch !== epoch) return;
-            pixels.set(scratch);
-            counters.asyncNv12Readbacks++;
-          } else {
+            const target = slot.pixels.subarray(0, pixels.byteLength);
             const started = measure ? performance.now() : 0;
-            const readback = frame.copyTo(pixels, copyOptions);
+            const readback = frame.copyTo(target);
             copyCallMs = measure ? performance.now() - started : undefined;
             await readback;
+            if (!active || input.epoch !== epoch) return;
+            pixels.set(target);
+            copiedAsync = true;
+            counters.asyncNv12Readbacks++;
+          } catch {
+            if (!active || input.epoch !== epoch) return;
+            asyncNv12Unavailable = true;
+            slot.pixels = undefined;
+            counters.asyncNv12Fallbacks++;
+          } finally {
+            slot.busy = false;
           }
+        }
+        if (!copiedAsync) {
+          const started = measure ? performance.now() : 0;
+          const readback = frame.copyTo(pixels, copyOptions);
+          copyCallMs = measure ? performance.now() - started : undefined;
+          await readback;
         }
         const copiedAt = performance.now();
         input.copyMs = copiedAt - now;
-        if (previousCopy) await previousCopy;
+        await previousCopy;
         if (!active || input.epoch !== epoch) return;
         readyInputs.push({ input, packet, copiedAt, measure, formatFlags: nv12 ? 2 : i420 ? i420InputFlag : 0,
           timings: measure ? { wrapMs: retainedWrapMs ?? wrapped - begin, captureWaitMs: retained ? begin - now : 0,
-            copyStartedAt: copyingAt, copyMs: copiedAt - copyingAt, copyCallMs, format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA' } : undefined });
+            copyStartedAt: copyingAt, copyMs: copiedAt - copyingAt, copyCallMs, sharedReadback: copiedAsync,
+            format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA' } : undefined });
         packet = undefined;
       })().catch(error => {
         if (input.epoch !== epoch) return;
@@ -1335,7 +1209,8 @@
         if (frame !== decoded) frame?.close();
         decoded?.close();
         copying--;
-        releaseCopy?.();
+        // Keep the chain ordered even when a later readback fails before the previous one completes.
+        void previousCopy.then(releaseCopy);
         drainCapture();
       });
       return true;
@@ -1373,13 +1248,15 @@
           statsPosition = key;
         }
       }
-      const nextGeometry = cssPosition.join();
+      const nativeControls = presentation === 'native-fullscreen' && video.controls && (pointerOverControls || now < controlsUntil);
+      const nextGeometry = [...cssPosition, nativeControls].join();
       if (geometry !== nextGeometry) {
         const [left, top, width, height] = cssPosition.map(value => `${value}px`);
         const cropX = Math.max(0, (videoWidth - rect.width) / 2) / scaleX;
         const cropY = Math.max(0, (videoHeight - rect.height) / 2) / scaleY;
+        const controlsCrop = nativeControls ? Math.max(0, position[1] + videoHeight - (rect.bottom - nativeControlsHeight)) / scaleY : 0;
         for (const [name, value] of Object.entries({ left, top, width, height, right: 'auto', bottom: 'auto',
-          'clip-path': `inset(${cropY}px ${cropX}px ${cropY}px ${cropX}px)` })) {
+          'clip-path': `inset(${cropY}px ${cropX}px ${Math.max(cropY, controlsCrop)}px ${cropX}px)` })) {
           outputVideo.style.setProperty(name, value, 'important');
         }
         if (originalStyle) video.style.setProperty('object-position', `left ${video.offsetWidth + 1}px top 0px`, 'important');
@@ -1424,17 +1301,17 @@
     }
 
     stream.onopen = configure;
-    stream.onmessage = ({ data, socketAt, arrivedAt, bufferedAt }) => {
+    stream.onmessage = ({ data, socketAt }) => {
       if (!active) return;
       if (typeof data === 'string') {
         try {
           const configuration = JSON.parse(data);
           if ('accepted' in configuration) {
-            const input = stream.splitSockets ? pendingAdmissions.shift() : pending.find(entry => !entry.admitted);
+            const input = pendingAdmissions.shift();
             if (!input || !Number.isFinite(configuration.accepted) || Math.abs(input.pts - configuration.accepted * 1000) > .001) {
               throw Error('本机帧后台的上行确认顺序异常。');
             }
-            input.admitted = true;
+            if (input.epoch === epoch) counters.accepted++;
             drainCapture();
             return;
           }
@@ -1464,30 +1341,29 @@
             samples.push([now, entry.pts, +entry.synthetic, entry.rtt, entry.worker, display - entry.display,
               audioTime - entry.pts, 0, metadata.processingDuration * 1000, entry.copyMs]);
             if (samples.length > 2400) samples.shift();
-            if (profile) record(profile.mse, { at: now, mediaTime: metadata.mediaTime, tick: entry.tick, sourceId: entry.sourceId,
+            if (profile && entry.measured) record(profile.mse, { at: now, mediaTime: metadata.mediaTime, tick: entry.tick, sourceId: entry.sourceId,
               capturedAt: entry.capturedAt, receivedAt: entry.receivedAt, appendStart: entry.appendStart, appendedAt: entry.appendedAt,
               presentationTime: metadata.presentationTime, expectedDisplayTime: display, playbackRate: entry.playbackRate,
               decodeMs: metadata.processingDuration * 1000, receiveToAppendMs: entry.appendedAt - entry.receivedAt,
               appendToDisplayMs: display - entry.appendedAt, bufferLeadMs: entry.bufferLeadMs, receiveToDisplayMs: display - entry.receivedAt,
               captureToDisplayMs: display - entry.capturedAt, presentedFrames: metadata.presentedFrames });
-          }, error => stop(`HEVC 回显失败：${error.message}`), () => {
-            if (stream.bufferedPipeline) return 'buffered';
+          }, error => failEnhancement(`HEVC 回显失败（${error.message}）当前继续播放原视频。`), () => {
+            if (width * height >= 3840 * 2160) return 'direct4k';
             const interval = frameInterval();
             if (interval <= 20) return 'lowLatency';
-            if (stream.transport === 'direct' && width * height === 2560 * 1440 && interval >= 31 && interval <= 36) return 'directQhd';
+            if (width * height === 2560 * 1440 && interval >= 31 && interval <= 36) return 'directQhd';
           }, (series, row) => {
             if (profile) record(profile[series], typeof row === 'function' ? row() : row);
-          }, () => {
-            if (stream.usesDedicatedWorker) drainCapture();
-          });
+          }, drainCapture);
           updateProfiling();
+          restartStatsWindow();
           status = '实时 VFG 无损 HEVC 回显已就绪。';
           configuring = false;
           clearTimeout(setupTimer);
           outputVideo.dataset.ready = 'true';
           report();
         } catch (error) {
-          stop(error.message);
+          failEnhancement(error.message);
         }
         return;
       }
@@ -1508,10 +1384,10 @@
       const measure = profile;
       if (measure && input.socketAt !== undefined && socketAt !== undefined) {
         const stages = { at: receivedAt, sourceId: input.id, pts: input.pts, first: true, uploadPortMs: input.socketAt - input.postedAt,
-          uploadSocketAt: input.socketAt - performance.timeOrigin, receiveSocketAt: socketAt - performance.timeOrigin,
+          capturedAt: input.now, uploadSocketAt: input.socketAt - performance.timeOrigin, receiveSocketAt: socketAt - performance.timeOrigin,
           socketSendMs: input.sendMs, nativeMs: worker, socketOutsideNativeMs: socketAt - input.socketAt - worker,
-          returnPortMs: arrivedAt - socketAt, materializeMs: bufferedAt - arrivedAt,
-          deliveryWaitMs: performance.timeOrigin + receivedAt - bufferedAt, payloadBytes: data.byteLength - prefixSize,
+          returnPortMs: 0, materializeMs: 0,
+          deliveryWaitMs: performance.timeOrigin + receivedAt - socketAt, payloadBytes: data.byteLength - prefixSize,
           backendToPageMs: Math.max(0, performance.timeOrigin + receivedAt - backendReady), rttMs: rtt };
         const backendReceived = header.getFloat64(20, true);
         stages.hostReceivedAt = backendReceived - performance.timeOrigin;
@@ -1544,9 +1420,11 @@
       output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, hevcDuration / 90000);
       drainCapture();
     };
-    stream.onerror = () => stop('扩展无法连接本机帧后台，已恢复原始画面。');
-    stream.onclose = event => stop(event.code === 4001 ? '增强已停止，已恢复原始画面。' : '本机帧后台连接已关闭。');
-    setupTimer = setTimeout(() => stop('本机帧后台启动超时。'), 18000);
+    stream.onerror = error => {
+      const failure = failEnhancement(error.message);
+      if (error.handshake) lastHandshakeFailure = { sessionId: connection.sessionId, failure };
+    };
+    setupTimer = setTimeout(() => failEnhancement('本机帧后台启动超时，已保留原视频。'), 18000);
     const events = { signal: listeners.signal };
     const invalidateGeometry = () => { checkGeometry = true; };
     const resizeObserver = new ResizeObserver(invalidateGeometry);
@@ -1582,6 +1460,9 @@
     bindVideo();
     window.addEventListener('scroll', invalidateGeometry, { ...events, capture: true, passive: true });
     window.addEventListener('resize', invalidateGeometry, events);
+    for (const event of ['pointermove', 'pointerdown', 'keydown', 'focusin']) {
+      document.addEventListener(event, keepNativeControlsVisible, { ...events, capture: true, passive: true });
+    }
     outputVideo.addEventListener('webvfg-measure', report, events);
     outputVideo.addEventListener('webvfg-profile', () => { debugProfiling = true; updateProfiling(); }, events);
     outputVideo.addEventListener('webvfg-profile-stop', () => { debugProfiling = false; updateProfiling(); }, events);
@@ -1594,7 +1475,7 @@
       limits = updated;
       sourceAllowed();
     }
-    return { stop, setStats, setLimits, renderStatus, playing: () => video.isConnected &&
+    return { connect: stream.connect, stop, setStats, setLimits, renderStatus, playing: () => video.isConnected &&
       (presentation === 'original' || (!video.paused && !video.ended && viewportArea(video) > 0)) };
   }
 
@@ -1602,21 +1483,46 @@
     if (message.type === 'webvfg-frame-embeds') return reply(visibleEmbeds());
     if (message.type === 'webvfg-frame-inspect') {
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
-      if (cors?.pending()) return reply({ canStart: false, canStop: false, status: '正在用原地址尝试 CORS 兼容并恢复进度…' });
-      const { video, score, reason, corsRetry } = inspectVideos(message.limits, message.playingOnly);
-      const fpsInterval = video ? sourceCadence(video) : [];
-      const first = fpsInterval[0], last = fpsInterval.at(-1);
-      const sourceFps = first && last !== first ? (last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime) : 0;
-      return reply({ canStart: !!video && !reason, canStop: false, origin: location.origin,
-        preferParallel: !!video && video.videoWidth * video.videoHeight >= 3840 * 2160 && sourceFps > 0 && sourceFps <= 31,
-        score, corsRetry, status: reason || `找到 ${video.videoWidth}×${video.videoHeight} 视频。` });
+      if (cors?.pending()) return reply({ canStart: false, canStop: false, status: '正在检测跨域媒体能否读取，并检查续播进度…' });
+      const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting } = inspectVideos(message.limits, message.playingOnly, message.retryFailed);
+      return reply({ canStart: !!video && !reason, canStop: false,
+        score, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting,
+        status: reason || `找到 ${video.videoWidth}×${video.videoHeight} 视频。` });
     }
-    if (message.type === 'webvfg-frame-cors' && !session && !cors?.pending()) {
+    if (message.type === 'webvfg-frame-loopback') {
+      void loopbackState().then(reply);
+      return true;
+    }
+    if (message.type === 'webvfg-frame-request-loopback') {
+      void requestLoopback(message).then(reply, () => reply('failed'));
+      return true;
+    }
+    if (message.type === 'webvfg-frame-verify-loopback') {
+      void verifyLoopback(message).then(reply, () => reply('failed'));
+      return true;
+    }
+    if (message.type === 'webvfg-frame-cors') {
+      if (session || cors?.pending()) return reply({ started: false });
+      const { retryVideo, reason } = inspectVideos(message.limits, true, message.retryFailed);
+      return reply({ started: !!retryVideo && cors.retry(retryVideo, message.retryFailed), status: reason });
+    }
+    if (message.type === 'webvfg-frame-patch-cors') {
+      if (session || cors?.pending()) return reply(false);
       const { retryVideo } = inspectVideos(message.limits, true);
-      if (retryVideo) void cors.retry(retryVideo);
-      return reply({});
+      return reply(!!retryVideo && cors.retryPatched(retryVideo, message.address, message.ruleToken));
+    }
+    if (message.type === 'webvfg-frame-unpatch-cors') {
+      cors?.stopPatched(message.ruleToken);
+      return reply(true);
     }
     if (message.type === 'webvfg-frame-following') return reply(session?.playing() ?? false);
+    if (message.type === 'webvfg-frame-handshake-status') {
+      if (lastHandshakeFailure?.sessionId === message.sessionId) {
+        lastHandshakeFailure.failure.reason = message.status;
+        document.documentElement.dataset.webVfgLastStatus = message.status;
+      }
+      return reply({});
+    }
     if (message.type === 'webvfg-frame-stats') {
       session?.setStats(message.enabled === true);
       return reply({});
@@ -1627,12 +1533,15 @@
     }
     if (message.type === 'webvfg-frame-stop' && session) session.stop();
     if (message.type === 'webvfg-frame-start' && !session) {
-      const { video, reason } = inspectVideos(message.limits, message.playingOnly);
+      const { video, reason } = inspectVideos(message.limits, message.playingOnly, message.retryFailed);
       if (!video || reason) return reply({ error: reason });
       try {
+        lastHandshakeFailure = undefined;
         session = start(video, message);
+        enhancementFailures.delete(video);
         status = '正在初始化本机 VFG 和 HEVC…';
-        return reply({ status });
+        void session.connect().then(() => reply({ status }), error => reply({ error: error.message, handshake: error.handshake }));
+        return true;
       } catch (error) {
         return reply({ error: error.message });
       }

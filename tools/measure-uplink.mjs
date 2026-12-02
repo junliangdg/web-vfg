@@ -37,13 +37,11 @@ const unguardedReadback = process.env.WEBVFG_UPLINK_UNGUARDED_READBACK === '1';
 const deferredSend = process.env.WEBVFG_UPLINK_DEFER_SEND === '1';
 const leadOverride = process.env.WEBVFG_MSE_TARGET_MS;
 const startupOverride = process.env.WEBVFG_MSE_STARTUP_MS;
-const benchmarkTransport = process.env.WEBVFG_BENCH_TRANSPORT;
-let expectedTransport = benchmarkTransport ?? 'direct';
-assert.ok(!benchmarkTransport || ['direct', 'page-workers', 'transferable', 'relay'].includes(benchmarkTransport), 'Invalid benchmark transport.');
-assert.ok(youtube || ['direct', 'page-workers'].includes(expectedTransport), 'Local loopback playback always tries direct first.');
-assert.ok(!deferredSend || expectedTransport === 'direct', 'Deferred send requires direct transport.');
+const expectedTransport = 'direct';
+assert.ok(!process.env.WEBVFG_BENCH_TRANSPORT || process.env.WEBVFG_BENCH_TRANSPORT === expectedTransport,
+  'Only direct WebSocket transport is supported.');
 assert.ok(!(checkPixels && traceMse), 'Pixel and MSE trace diagnostics must run separately.');
-assert.ok(!traceChrome || (youtube && !checkPixels && !traceMse && !sampleNv12 && expectedTransport === 'direct'),
+assert.ok(!traceChrome || (youtube && !checkPixels && !traceMse && !sampleNv12),
   'Chrome uplink tracing requires its own direct YouTube run.');
 assert.ok(!sampleNv12 || (youtube && !checkPixels && !traceMse), 'NV12 sampling requires its own YouTube run.');
 for (const value of [leadOverride, startupOverride]) {
@@ -241,7 +239,7 @@ try {
     await cp(extensionPath, instrumented, { recursive: true });
     extensionPath = instrumented;
     const playerPath = join(extensionPath, 'frame-player.js');
-    let player = await readFile(playerPath, 'utf8');
+    let player = (await readFile(playerPath, 'utf8')).replaceAll('\r\n', '\n');
     if (unguardedReadback) {
       const marker = 'const protectUplinkReadback = true;';
       assert.ok(player.includes(marker));
@@ -249,10 +247,10 @@ try {
     }
     if (deferredSend) {
       const setup = '    let waitingInput;';
-      const drain = '        releaseCopy?.();\n        drainCapture();';
+      const drain = '        void previousCopy.then(releaseCopy);\n        drainCapture();';
       assert.ok(player.includes(setup) && player.includes(drain));
-      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        releaseCopy?.();
-        if (!globalThis.scheduler || stream.transport !== 'direct') drainCapture();
+      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        void previousCopy.then(releaseCopy);
+        if (!globalThis.scheduler) drainCapture();
         else if (!captureDrainPosted) {
           captureDrainPosted = true;
           scheduler.postTask(() => {
@@ -302,8 +300,8 @@ ${marker}`);
     await writeFile(playerPath, player);
   }
   const { id: extension } = await command('Extensions.loadUnpacked', { path: extensionPath });
-  const loopbackPermission = youtube ? (['direct', 'page-workers'].includes(expectedTransport) ? 'granted' : 'denied') : undefined;
-  if (youtube) await command('Browser.setPermission', { origin: watch.origin,
+  const loopbackPermission = 'granted';
+  await command('Browser.setPermission', { origin: new URL(url).origin,
     permission: { name: 'loopback-network' }, setting: loopbackPermission });
   const tabUrl = youtube ? 'about:blank#webvfg-benchmark' : url;
   const tab = await command('Target.createTarget', { url: tabUrl, forTab: true });
@@ -349,15 +347,6 @@ ${marker}`);
     await youtubeSource(session);
     assert.equal(await evaluate(session,
       "navigator.permissions.query({ name: 'loopback-network' }).then(permission => permission.state)"), loopbackPermission);
-    if (expectedTransport === 'relay') await evaluate(session, `(() => {
-      const selector = 'iframe[src^="chrome-extension://"][src$="/frame-relay.html"]';
-      const policy = document.createElement('meta');
-      policy.httpEquiv = 'Content-Security-Policy';
-      policy.content = "frame-src 'none'";
-      document.head.append(policy);
-      new MutationObserver(() => document.querySelectorAll(selector).forEach(frame => frame.remove()))
-        .observe(document.documentElement, { childList: true, subtree: true });
-    })()`);
   } else {
     await until(() => evaluate(session, `${selectSource}?.readyState >= 2`), 'source decoder');
     await evaluate(session, `(() => { const video=${selectSource}; video.volume=.05; void video.play(); })()`, true);
@@ -395,7 +384,6 @@ ${marker}`);
   }, 'HEVC output', youtube ? 30000 : undefined);
   const transport = (await snapshot()).report.transport;
   console.log('HEVC output:', transport);
-  if (!benchmarkTransport && !youtube && transport === 'page-workers') expectedTransport = transport;
   assert.equal(transport, expectedTransport);
   await foreground(true);
   if (youtube) {

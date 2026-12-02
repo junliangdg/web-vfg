@@ -8,6 +8,7 @@
 #include <bcrypt.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -34,25 +35,12 @@ using namespace std::chrono_literals;
 
 constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
 constexpr std::size_t socketReadChunk = 256 * 1024;
-constexpr std::size_t splitInputLimit = 4;
+constexpr std::size_t inputQueueLimit = 4;
 constexpr std::size_t inputHeaderSize = 12;
 constexpr std::size_t outputHeaderSize = 56;
-constexpr std::size_t outputDispatchLimit = 2;
-
-enum class FramePipeline { automatic, legacy, split, buffered, page, pageBuffered };
-
-FramePipeline framePipeline() {
-    wchar_t value[16]{};
-    const auto length = GetEnvironmentVariableW(L"WEBVFG_FRAME_PIPELINE", value, static_cast<DWORD>(std::size(value)));
-    if (!length || length >= std::size(value)) return FramePipeline::automatic;
-    const std::wstring_view mode(value, length);
-    if (mode == L"legacy") return FramePipeline::legacy;
-    if (mode == L"buffered") return FramePipeline::buffered;
-    if (mode == L"split") return FramePipeline::split;
-    if (mode == L"page") return FramePipeline::page;
-    if (mode == L"page-buffered") return FramePipeline::pageBuffered;
-    return FramePipeline::automatic;
-}
+constexpr std::size_t handshakeHeaderLimit = 64 * 1024;
+constexpr std::string_view uploadPrefix = "/frames?ticket=";
+constexpr std::string_view outputPrefix = "/output?ticket=";
 
 double milliseconds(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
@@ -109,6 +97,21 @@ bool sameTicket(std::string_view first, std::string_view second) {
     for (std::size_t index = 0; index < first.size(); ++index)
         difference = difference | (first[index] ^ second[index]);
     return difference == 0;
+}
+
+tcp::acceptor listenForChrome(asio::io_context& context) {
+    // Chromium's default restricted ports in the Windows dynamic TCP range (1024 and up).
+    constexpr std::array restrictedPorts{1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566,
+        6665, 6666, 6667, 6668, 6669, 6697, 10080};
+    std::vector<tcp::acceptor> restrictedListeners;
+    for (std::size_t attempt = 0; attempt <= restrictedPorts.size(); ++attempt) {
+        tcp::acceptor candidate(context, {asio::ip::address_v4::loopback(), 0});
+        if (!std::binary_search(restrictedPorts.begin(), restrictedPorts.end(), candidate.local_endpoint().port()))
+            return candidate;
+        // Keep rejected ports reserved until bind selects a different one.
+        restrictedListeners.push_back(std::move(candidate));
+    }
+    throw std::runtime_error("Unable to allocate a Chrome-compatible loopback port.");
 }
 
 std::string base64(const FrameBytes& bytes) {
@@ -302,9 +305,9 @@ private:
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
     Connection(beast::tcp_stream stream, asio::thread_pool& workers,
-               const std::filesystem::path& root, bool split, std::function<void(bool)> closed)
+               const std::filesystem::path& root, std::function<void()> closed)
         : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), workers_(workers),
-          processor_(root), closed_(std::move(closed)), split_(split) {}
+          processor_(root), closed_(std::move(closed)) {}
 
     void start(http::request<http::empty_body> request) {
         setup(socket_, maxPacket);
@@ -313,7 +316,7 @@ public:
             if (error) self->close();
             else {
                 self->uplinkReady_ = true;
-                if (self->split_ && !self->downlinkReady_) {
+                if (!self->downlinkReady_) {
                     self->deadline_.expires_after(4s);
                     self->deadline_.async_wait([self](beast::error_code waitError) {
                         if (!waitError) self->close();
@@ -324,7 +327,7 @@ public:
         });
     }
 
-    bool canAttachOutput() const { return split_ && !closedFlag_ && !downlink_; }
+    bool canAttachOutput() const { return !closedFlag_ && !downlink_; }
 
     void attachOutput(beast::tcp_stream stream, http::request<http::empty_body> request) {
         downlink_.emplace(std::move(stream));
@@ -362,10 +365,8 @@ public:
             beast::get_lowest_layer(*self->downlink_).socket().close(error);
         });
         processor_.cancel();
-        closed_(claimed_);
+        closed_();
     }
-
-    bool claimed() const { return claimed_; }
 
 private:
     using FrameSocket = ws::stream<beast::tcp_stream, false>;
@@ -391,12 +392,12 @@ private:
 
     bool outputFull() const {
         // Bound encoded output independently from the browser's frame-group credits.
-        return split_ ? outgoingVideo_ >= 4 || outgoingCount_ >= 12 : outgoingCount_ >= outputDispatchLimit;
+        return outgoingVideo_ >= 4 || outgoingCount_ >= 12;
     }
 
     bool inputFull() const {
         // Keep receiving while VFG processes earlier frames or HEVC output drains.
-        return pending_.size() >= (split_ ? splitInputLimit : 1);
+        return pending_.size() >= inputQueueLimit;
     }
 
     void updateReadStall(Clock::time_point now) {
@@ -418,7 +419,7 @@ private:
     }
 
     void read() {
-        if (closedFlag_ || failing_ || reading_ || !uplinkReady_ || (split_ && !downlinkReady_)) return;
+        if (closedFlag_ || failing_ || reading_ || !uplinkReady_ || !downlinkReady_) return;
         if (traceSocketReads_) updateReadStall(Clock::now());
         if (inputFull()) return;
         auto input = spare_.empty() ? std::make_shared<Input>() : std::move(spare_.back());
@@ -467,7 +468,6 @@ private:
             }
             if (!self->socket_.is_message_done()) return self->readChunk(input);
             self->reading_ = false;
-            self->claimed_ = true;
             input->received = Clock::now();
             input->arrived = epoch();
             input->text = self->socket_.got_text();
@@ -526,7 +526,6 @@ private:
     }
 
     void acknowledge(double pts) {
-        if (!split_) return sendJson({{"accepted", pts}});
         if (acknowledgements_.size() >= 12) return close();
         acknowledgements_.push(json::serialize(json::object{{"accepted", pts}}));
         if (acknowledgements_.size() == 1) writeAcknowledgement();
@@ -555,28 +554,22 @@ private:
         }
         if (traceSocketReads_) updateReadStall(Clock::now());
         auto packet = std::make_shared<Output>(std::move(output));
-        if (downlink_) {
-            asio::post(outputNetwork_, [self = shared_from_this(), packet] {
-                if (self->outputClosed_) return;
-                self->downlinkQueue_.push(packet);
-                if (self->downlinkQueue_.size() == 1)
-                    self->writeFront(*self->downlink_, self->downlinkQueue_, self->outputClosed_, true);
-            });
-        } else {
-            outgoing_.push(std::move(packet));
-            if (outgoing_.size() == 1 && !closedFlag_) writeFront(socket_, outgoing_, closedFlag_, false);
-        }
+        asio::post(outputNetwork_, [self = shared_from_this(), packet] {
+            if (self->outputClosed_) return;
+            self->downlinkQueue_.push(packet);
+            if (self->downlinkQueue_.size() == 1) self->writeOutput();
+        });
     }
 
-    // Each socket drains its own FIFO on its executor. Only queue accounting returns to the input executor.
-    void writeFront(FrameSocket& socket, std::queue<std::shared_ptr<Output>>& queue, bool& stopped, bool separateOutput) {
-        const auto output = queue.front();
+    // Keep HEVC writes on the output executor and return queue accounting to the input executor.
+    void writeOutput() {
+        const auto output = downlinkQueue_.front();
         const bool binary = !output->bytes.empty();
-        socket.binary(binary);
+        downlink_->binary(binary);
         const auto start = Clock::now();
         if (output->profile) store(output->bytes, 12, epoch());
         const auto data = binary ? asio::buffer(output->bytes) : asio::buffer(output->text);
-        socket.async_write(data, [self = shared_from_this(), output, start, &socket, &queue, &stopped, separateOutput]
+        downlink_->async_write(data, [self = shared_from_this(), output, start]
                 (beast::error_code error, std::size_t) {
             const auto done = Clock::now();
             if (output->profile) {
@@ -586,14 +579,10 @@ private:
                 output->stages.push_back(json::object{{"writeDoneEpoch", epoch()},
                     {"hostSendQueueMs", milliseconds(start - output->queued)}, {"outputQueueDepth", output->queueDepth}});
             }
-            queue.pop();
-            if (separateOutput && error) stopped = true;
-            if (!stopped && !error && !queue.empty()) self->writeFront(socket, queue, stopped, separateOutput);
-            if (separateOutput) {
-                asio::post(self->network_, [self, output, error] { self->writeDone(output, error); });
-            } else {
-                self->writeDone(output, error);
-            }
+            self->downlinkQueue_.pop();
+            if (error) self->outputClosed_ = true;
+            if (!self->outputClosed_ && !self->downlinkQueue_.empty()) self->writeOutput();
+            asio::post(self->network_, [self, output, error] { self->writeDone(output, error); });
         });
     }
 
@@ -635,10 +624,9 @@ private:
     asio::steady_timer deadline_;
     asio::thread_pool& workers_;
     FrameProcessor processor_;
-    std::function<void(bool)> closed_;
+    std::function<void()> closed_;
     std::queue<std::shared_ptr<Input>> pending_;
     std::vector<std::shared_ptr<Input>> spare_;
-    std::queue<std::shared_ptr<Output>> outgoing_;
     std::queue<std::shared_ptr<Output>> downlinkQueue_;
     std::queue<std::string> acknowledgements_;
     std::size_t outgoingCount_{}, outgoingVideo_{};
@@ -646,12 +634,10 @@ private:
     json::array ingress_;
     std::uint32_t packetId_{};
     bool closedFlag_{};
-    bool claimed_{};
     bool failing_{};
     bool processing_{};
     bool reading_{};
     bool outputClosed_{}; // Accessed by the output executor.
-    const bool split_;
     bool uplinkReady_{}, downlinkReady_{};
     const bool traceSocketReads_ = GetEnvironmentVariableW(L"WEBVFG_UPLINK_TRACE_SOCKET_READS", nullptr, 0) != 0;
     std::optional<Clock::time_point> previousReadEnd_;
@@ -662,19 +648,15 @@ private:
 
 class Host {
 public:
-    Host(std::filesystem::path root, std::string extension)
-        : root_(std::move(root)), extension_(std::move(extension)),
-          listener_(io_, {asio::ip::address_v4::loopback(), 0}),
-          outputListener_(outputIo_), port_(listener_.local_endpoint().port()) {
-        if (pipeline_ != FramePipeline::legacy) {
-            outputListener_ = tcp::acceptor(outputIo_, {asio::ip::address_v4::loopback(), 0});
-            outputPort_ = outputListener_.local_endpoint().port();
-            accept(outputListener_, outputHandshakes_);
-        }
+    explicit Host(std::filesystem::path root)
+        : root_(std::move(root)),
+          listener_(listenForChrome(io_)), outputListener_(listenForChrome(outputIo_)),
+          port_(listener_.local_endpoint().port()), outputPort_(outputListener_.local_endpoint().port()) {
+        accept(outputListener_, outputHandshakes_);
         accept(listener_, handshakes_);
         thread_ = std::thread([this] { io_.run(); });
         try {
-            if (outputPort_) outputThread_ = std::thread([this] { outputIo_.run(); });
+            outputThread_ = std::thread([this] { outputIo_.run(); });
         } catch (...) {
             io_.stop();
             thread_.join();
@@ -688,11 +670,9 @@ public:
             stopSession();
         });
         workers_.join();
-        if (outputThread_.joinable()) {
-            asio::post(outputIo_, [this] { outputListener_.close(); });
-            outputWork_.reset();
-            outputThread_.join();
-        }
+        asio::post(outputIo_, [this] { outputListener_.close(); });
+        outputWork_.reset();
+        outputThread_.join();
         io_.stop();
         thread_.join();
     }
@@ -708,6 +688,7 @@ public:
             const auto requestId = message.if_contains("requestId");
             reply["requestId"] = requestId ? *requestId : json::value(nullptr);
             reply["port"] = port_;
+            reply["permissionProbe"] = true;
             return reply;
         });
     }
@@ -722,14 +703,25 @@ private:
     }
 
     struct Session {
-        std::string id, ticket, directTicket, pageOutputTicket, owner, origin;
+        std::string id, directTicket, outputTicket, owner, origin;
         Clock::time_point expiry;
         std::shared_ptr<Connection> connection;
-        bool split{}, pageConnection{};
+    };
+
+    struct PermissionProbe {
+        std::string origin, ticket, proof;
+        Clock::time_point expiry;
+        bool receiveOnly;
+    };
+
+    struct HandshakeStatus {
+        std::string sessionId;
+        std::string_view upload{"not-received"}, output{"not-received"};
     };
 
     void expire() {
         if (session_ && !session_->connection && Clock::now() >= session_->expiry) session_.reset();
+        std::erase_if(permissionProbes_, [](const PermissionProbe& probe) { return Clock::now() >= probe.expiry; });
     }
 
     void stopSession() {
@@ -747,13 +739,9 @@ private:
 
     json::object connectionDetails() const {
         auto reply = status();
-        reply["ticket"] = session_->ticket;
         reply["directTicket"] = session_->directTicket;
-        if (session_->split) {
-            reply["outputPort"] = outputPort_;
-            reply["bufferedPipeline"] = pipeline_ == FramePipeline::buffered || pipeline_ == FramePipeline::pageBuffered;
-            if (!session_->pageOutputTicket.empty()) reply["pageOutputTicket"] = session_->pageOutputTicket;
-        }
+        reply["outputPort"] = outputPort_;
+        reply["outputTicket"] = session_->outputTicket;
         return reply;
     }
 
@@ -761,9 +749,23 @@ private:
         expire();
         const auto action = string(message, "action");
         if (action == "status") return status();
+        if (action == "handshake-status") {
+            if (handshake_ && handshake_->sessionId == string(message, "sessionId"))
+                return {{"upload", handshake_->upload}, {"output", handshake_->output}};
+            return {};
+        }
         if (action == "stop") {
             if (session_ && session_->id == string(message, "sessionId")) stopSession();
             return status();
+        }
+        if (action == "permission") {
+            const auto origin = string(message, "origin");
+            if (!pageOrigin(origin)) throw std::runtime_error("Invalid video document.");
+            const bool receiveOnly = string(message, "endpoint") == "output";
+            if (permissionProbes_.size() == 16) permissionProbes_.erase(permissionProbes_.begin());
+            const auto& probe = permissionProbes_.emplace_back(std::string(origin), randomHex(), randomHex(), Clock::now() + 70s,
+                receiveOnly);
+            return {{"ticket", probe.ticket}, {"proof", probe.proof}, {"probePort", receiveOnly ? outputPort_ : port_}};
         }
         if (action != "start") throw std::runtime_error("Invalid native command.");
         const auto origin = string(message, "origin");
@@ -780,19 +782,15 @@ private:
             }
             stopSession();
         }
-        const auto preferParallel = message.if_contains("preferParallel");
-        const bool page = pipeline_ == FramePipeline::page || pipeline_ == FramePipeline::pageBuffered ||
-            (pipeline_ == FramePipeline::automatic && preferParallel && preferParallel->is_bool() && preferParallel->as_bool());
-        const bool split = page || pipeline_ == FramePipeline::split || pipeline_ == FramePipeline::buffered;
-        session_ = Session{randomHex(), randomHex(), randomHex(), page ? randomHex() : std::string{},
-                           std::string(owner), std::string(origin), Clock::now() + 12s, {}, split};
+        session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin), Clock::now() + 12s, {}};
+        handshake_ = HandshakeStatus{session_->id};
         return connectionDetails();
     }
 
     struct Upgrade {
-        explicit Upgrade(tcp::socket socket) : stream(std::move(socket)) { parser.header_limit(4096); }
+        explicit Upgrade(tcp::socket socket) : stream(std::move(socket)) { parser.header_limit(handshakeHeaderLimit); }
         beast::tcp_stream stream;
-        beast::flat_buffer buffer{4096};
+        beast::flat_buffer buffer{handshakeHeaderLimit};
         http::request_parser<http::empty_body> parser;
     };
 
@@ -806,10 +804,10 @@ private:
                 http::async_read(upgrade->stream, upgrade->buffer, upgrade->parser,
                     [this, &listener, &handshakes, upgrade](beast::error_code readError, std::size_t) {
                         --handshakes;
-                        if (readError || !listener.is_open()) return;
-                        if (&listener == &listener_) upgradeSocket(upgrade, false);
-                        else asio::post(io_, [this, upgrade] {
-                            if (listener_.is_open()) upgradeSocket(upgrade, true);
+                        if (!listener.is_open()) return;
+                        if (&listener == &listener_) upgradeSocket(upgrade, false, readError);
+                        else asio::post(io_, [this, upgrade, readError] {
+                            if (listener_.is_open()) upgradeSocket(upgrade, true, readError);
                         });
                     });
             }
@@ -817,49 +815,82 @@ private:
         });
     }
 
-    void upgradeSocket(const std::shared_ptr<Upgrade>& upgrade, bool receiveOnly) {
-        expire();
+    void upgradeSocket(const std::shared_ptr<Upgrade>& upgrade, bool receiveOnly, beast::error_code readError = {}) {
+        const auto prefix = receiveOnly ? outputPrefix : uploadPrefix;
+        if (readError) {
+            if (session_) {
+                const std::string_view target(upgrade->parser.get().target());
+                if (target.starts_with(prefix)) {
+                    const auto ticket = target.substr(prefix.size());
+                    const auto& expected = receiveOnly ? session_->outputTicket : session_->directTicket;
+                    if (!expected.empty() && sameTicket(ticket, expected)) {
+                        const bool tooLarge = readError == http::error::header_limit || readError == http::error::buffer_overflow;
+                        recordHandshake(receiveOnly, tooLarge ? "header-too-large" : "unreadable-request");
+                    }
+                }
+            }
+            return;
+        }
         auto request = upgrade->parser.release();
-        auto target = std::string_view(request.target());
-        constexpr std::string_view prefix = "/frames?ticket=";
-        constexpr std::string_view outputPrefix = "/output?ticket=";
-        constexpr std::string_view splitSuffix = "&split=1";
-        if (receiveOnly && session_ && session_->connection && Clock::now() < session_->expiry &&
-                ws::is_upgrade(request) && target.starts_with(outputPrefix) && session_->connection->canAttachOutput()) {
-            const std::string_view origin = session_->pageConnection ? session_->origin : extension_;
-            const std::string_view ticket = session_->pageConnection ? session_->pageOutputTicket : session_->ticket;
-            if (request[http::field::origin] == origin && !ticket.empty() && sameTicket(target.substr(outputPrefix.size()), ticket)) {
-                if (session_->pageConnection) session_->pageOutputTicket.clear();
-                session_->connection->attachOutput(std::move(upgrade->stream), std::move(request));
+        const std::string_view target(request.target());
+        constexpr std::string_view permissionPrefix = "/permission?ticket=";
+        if (request.method() == http::verb::head && target.starts_with(permissionPrefix)) {
+            expire();
+            const auto ticket = target.substr(permissionPrefix.size());
+            const auto match = std::find_if(permissionProbes_.begin(), permissionProbes_.end(), [&](const PermissionProbe& probe) {
+                return probe.receiveOnly == receiveOnly && request[http::field::origin] == probe.origin && sameTicket(ticket, probe.ticket);
+            });
+            if (match != permissionProbes_.end()) {
+                auto reply = std::make_shared<http::response<http::empty_body>>(http::status::no_content, request.version());
+                reply->set(http::field::cache_control, "no-store");
+                reply->set(http::field::access_control_allow_origin, match->origin);
+                reply->set(http::field::access_control_expose_headers, "X-Web-VFG-Probe");
+                reply->set("X-Web-VFG-Probe", match->proof);
+                permissionProbes_.erase(match);
+                writeHttp(upgrade, reply);
                 return;
             }
         }
-        if (!receiveOnly && session_ && Clock::now() < session_->expiry && ws::is_upgrade(request) && target.starts_with(prefix)) {
-            auto ticket = target.substr(prefix.size());
-            const auto split = ticket.ends_with(splitSuffix);
-            if (split) ticket.remove_suffix(splitSuffix.size());
-            const auto origin = request[http::field::origin];
-            const auto relay = (!split || session_->split) && origin == extension_ && sameTicket(ticket, session_->ticket);
-            const auto direct = !session_->connection && origin == session_->origin && !session_->directTicket.empty() &&
-                (split ? !session_->pageOutputTicket.empty() : !session_->split) && sameTicket(ticket, session_->directTicket);
-            if (direct || (relay && (!session_->connection || !session_->connection->claimed()))) {
-                if (auto idle = std::move(session_->connection)) idle->close();
-                session_->directTicket.clear();
-                session_->pageConnection = direct && split;
-                if (!session_->pageConnection) session_->pageOutputTicket.clear();
-                const auto id = session_->id;
-                session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_, split,
-                    [this, id](bool claimed) {
-                        if (session_ && session_->id == id && session_->connection) {
-                            if (claimed) session_.reset();
-                            else session_->connection.reset();
-                        }
-                    });
-                session_->connection->start(std::move(request));
-                return;
+        if (session_ && target.starts_with(prefix)) {
+            const auto ticket = target.substr(prefix.size());
+            const auto& expected = receiveOnly ? session_->outputTicket : session_->directTicket;
+            const bool ticketMatches = !expected.empty() && sameTicket(ticket, expected);
+            const bool originMatches = request[http::field::origin] == session_->origin;
+            if (ticketMatches || originMatches) {
+                if (!originMatches) recordHandshake(receiveOnly, "origin-mismatch");
+                else if (!ticketMatches) recordHandshake(receiveOnly, "invalid-ticket");
+                else if (Clock::now() >= session_->expiry) recordHandshake(receiveOnly, "expired");
+                else if (!ws::is_upgrade(request)) recordHandshake(receiveOnly, "invalid-upgrade");
+                else if (receiveOnly && session_->connection && session_->connection->canAttachOutput()) {
+                    recordHandshake(true, "validated");
+                    session_->outputTicket.clear();
+                    session_->connection->attachOutput(std::move(upgrade->stream), std::move(request));
+                    return;
+                } else if (!receiveOnly && !session_->connection) {
+                    recordHandshake(false, "validated");
+                    session_->directTicket.clear();
+                    const auto id = session_->id;
+                    session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_,
+                        [this, id] {
+                            if (session_ && session_->id == id) session_.reset();
+                        });
+                    session_->connection->start(std::move(request));
+                    return;
+                } else recordHandshake(receiveOnly, "out-of-order");
             }
         }
         auto reply = std::make_shared<http::response<http::empty_body>>(http::status::forbidden, request.version());
+        writeHttp(upgrade, reply);
+    }
+
+    void recordHandshake(bool receiveOnly, std::string_view status) {
+        if (!handshake_) return;
+        auto& handshake = receiveOnly ? handshake_->output : handshake_->upload;
+        if (handshake != "validated") handshake = status;
+    }
+
+    static void writeHttp(const std::shared_ptr<Upgrade>& upgrade,
+            const std::shared_ptr<http::response<http::empty_body>>& reply) {
         reply->keep_alive(false);
         reply->prepare_payload();
         asio::dispatch(upgrade->stream.get_executor(), [upgrade, reply] {
@@ -868,17 +899,16 @@ private:
     }
 
     const std::filesystem::path root_;
-    const std::string extension_;
     asio::io_context io_{1};
     asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
     asio::io_context outputIo_{1};
     asio::executor_work_guard<asio::io_context::executor_type> outputWork_{asio::make_work_guard(outputIo_)};
     asio::thread_pool workers_{1};
     tcp::acceptor listener_, outputListener_;
-    const unsigned port_;
-    const FramePipeline pipeline_ = framePipeline();
-    unsigned outputPort_{};
+    const unsigned port_, outputPort_;
     std::optional<Session> session_;
+    std::optional<HandshakeStatus> handshake_;
+    std::vector<PermissionProbe> permissionProbes_;
     unsigned handshakes_{}, outputHandshakes_{};
     std::thread thread_, outputThread_;
 };
@@ -930,7 +960,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             return 1;
         }
-        Host host(root, origin);
+        Host host(root);
         while (const auto message = readNative()) {
             if (!writeNative(host.command(*message))) break;
         }

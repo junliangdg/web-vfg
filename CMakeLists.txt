@@ -7,8 +7,7 @@ endif()
 enable_language(RC)
 
 set(extension_dir "${CMAKE_CURRENT_BINARY_DIR}/chrome-extension")
-set(extension_files worker.js popup.html popup.js media-cors.js frame-player.js frame-relay.html frame-relay.js
-    frame-relay-transport.js frame-relay-worker.js)
+set(extension_files worker.js popup.html popup.js media-cors.js frame-player.js)
 configure_file(chrome-extension/manifest.json.in "${extension_dir}/manifest.json" @ONLY)
 foreach(file IN LISTS extension_files)
     configure_file("chrome-extension/${file}" "${extension_dir}/${file}" COPYONLY)
