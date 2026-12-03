@@ -1,35 +1,37 @@
-# Web VFG · 网页视频插帧
+# Web VFG
 
-Web VFG 是 Windows 上基于 NVIDIA RTX 的 Chrome 网页视频实时插帧扩展。视频帧在本机处理，以源帧率的两倍为目标，例如 30 → 60 FPS。增强画面在原网页内播放，保留原播放器的音频、控件和进度条。
+**English** · [简体中文](README.zh-CN.md)
 
-## 安装和使用
+Web VFG adds real-time frame interpolation to web videos in Chrome on Windows. It uses your NVIDIA RTX GPU to generate intermediate frames locally, targeting twice the source frame rate, such as 30 → 60 FPS. Video stays in the original player with its audio, controls, and timeline.
 
-1. 从仓库下载 `web-vfg-*-windows-x64.zip`，完整解压到固定目录。
-2. 双击 `Install-Web-VFG.cmd`，阅读包内的 NVIDIA 许可条款，同意后输入 `ACCEPT`，完成本机后台注册。安装包自带插帧运行库，支持离线安装，无需 Python。
-3. 打开 Chrome 扩展管理页（`chrome://extensions`），开启「开发者模式」，点击「加载已解压的扩展程序」，选择包内的 `chrome-extension` 文件夹。
-4. 刷新视频页并以 1× 播放。在 Web VFG 弹窗点击「增强当前视频」或「自动检测并增强」。若 Chrome 询问是否允许访问此设备，请选择「允许」。若弹窗显示「授权检测嵌入视频」，点击并确认对嵌入播放器站点的授权。
+## Requirements
 
-Chrome 会按需启动本机后台。扩展会记住已启用的网站、自动增强开关、开启阈值和性能统计设置。点击「关闭并恢复原视频」可恢复原画面，并关闭自动增强。
+- Windows x64 and Chrome 148 or later.
+- An NVIDIA Ada Lovelace or Blackwell GPU, such as a GeForce RTX 40 or 50 series, with a compatible driver. [NVIDIA hardware requirements](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
+- SDR video that Chrome can read, played at 1× speed and without DRM. Compatibility depends on the site and video.
 
-## 使用条件
+## Install
 
-- **系统和浏览器：** Windows x64、Chrome 148 或更新版本。
-- **显卡和驱动：** Ada Lovelace 或 Blackwell 架构的 NVIDIA GPU（如 GeForce RTX 40 / 50 系列），以及兼容 Maxine VFG 和 NVENC 无损 HEVC 的驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
-- **视频：** Chrome 可读取的非 DRM SDR 视频，以 1× 播放。已在 YouTube 2160p30 和本地 4K30 SDR 样片上验证。能否增强取决于当前视频轨道、站点和硬件。
-- **开启阈值：** 源分辨率可选 720P、1080P、1440P、2160P；源帧率可选 24、30、45、60 FPS。默认上限为 **1440P / 45 FPS**，包含边界。这些是源视频的筛选阈值，不是性能保证；超出阈值或无法增强时仍可播放原视频。
+1. Download `web-vfg-*-windows-x64.zip` and extract the entire archive to a folder you plan to keep. [GitHub Releases](https://github.com/junliangdg/web-vfg/releases)
+2. Run `Install-Web-VFG.cmd`. Review the bundled NVIDIA license terms and enter `ACCEPT` if you agree. The package includes the runtime for offline installation.
+3. Open `chrome://extensions`, turn on **Developer mode**, and click **Load unpacked**. Select the extracted `chrome-extension` folder.
 
-首次增强时，点「增强当前视频」。如果 Chrome 要求授权，请允许地址栏里的站点访问此设备。如果 Chrome 已允许当前连接，扩展会直接开始增强。若出现权限提示失败或之前已拒绝，可用「打开 Chrome 站点设置」修改权限。跨域嵌入播放器还需要网页允许该播放器使用回环网络。扩展通过两条 WebSocket 直连本机后台，分别上传源帧和接收增强画面。Chrome 拒绝访问或连接失败时继续播放原视频。
+## Use Web VFG
 
-若 Chrome 无法读取跨域画面，扩展会先测试当前媒体地址的匿名和带凭据 CORS。对直接 HTTPS 视频，已有播放器和 CDN 权限时，试读失败后会自动尝试为当前标签页的精确视频地址临时补头。对于可匿名读取清单、清单和分片都在同一 CDN 来源的 HLS 点播，扩展也会尝试为清单和分片的精确地址补头。若扩展后台读清单收到 HTTP 403，会在原播放器页面的隔离世界匿名重试清单。明文和普通 AES-128 点播均可试读。普通 AES-128 点播试读时，如果 Chrome 收到同一 CDN 来源的 16 字节二进制密钥响应但缺少 CORS 允许来源，扩展会为该精确媒体请求临时补头并重试一次。密钥由 Chrome 读取和解密。如果弹窗提示需要授权 CDN，点「重试增强」并确认 Chrome 的权限请求。试读取到画面后才用原地址重载播放器并恢复进度。试读失败、结束增强或离开当前文档后会移除临时规则。浏览器的 Cookie、DRM 和网页媒体策略仍适用。
+1. Refresh the video page and start playback at **1×** speed.
+2. Open the Web VFG popup and choose **Enhance this video** or **Find and enhance video**. If Chrome asks, allow the site to access your device. If the popup shows **Allow embedded video detection**, select it and grant access to the embedded player's site.
+3. Select **Turn off and restore video** to return to the original picture and turn off automatic enhancement.
 
-## 测试截图
+Use **Source limits** to set the maximum source resolution and frame rate. The defaults are **1440p** and **45 FPS**. Web VFG remembers enabled sites and your settings. Turn on **Show performance stats on video** to see the estimated source FPS and the rate of enhanced frame callbacks. If enhancement is unavailable, the original video keeps playing.
 
-本地 1080p30 SDR 样片开启插帧后，原播放器的控件仍然可用。左上角的性能面板显示输入帧率、页面帧回调速率和各阶段的近 5 秒 P95 延迟。帧回调速率不等于屏幕实际显示帧率。
+## Screenshots
 
-![本地 1080p30 样片开启 Web VFG，左上角显示 30 FPS 输入和约 60 FPS 页面帧回调](docs/images/vfg-playback.png)
+Frame interpolation on a 1080p30 sample with the original player controls visible.
 
-扩展弹窗显示默认开启阈值和当前增强状态，可调整阈值、切换性能统计或恢复原视频。
+![Web VFG showing performance stats over a 1080p video](docs/images/vfg-playback.png)
 
-![Web VFG 弹窗显示已就绪，源分辨率上限为 1440P，源帧率上限为 45 FPS](docs/images/extension-popup.png)
+The extension popup in Simplified Chinese. The interface follows Chrome's display language, with English as the fallback.
 
-[升级与卸载](docs/windows-package.md) · [项目设计与源码构建](docs/web-vfg-design.md)
+![Web VFG popup with source limits and enhancement controls](docs/images/extension-popup.png)
+
+[Upgrade and uninstall (Chinese)](docs/windows-package.md) · [Build from source (Chinese)](docs/web-vfg-design.md#从源码构建) · [Technical documentation (Chinese)](docs/web-vfg-design.md)
