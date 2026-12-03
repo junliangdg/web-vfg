@@ -34,4 +34,4 @@ Web VFG 为 Windows 上的 Chrome 网页视频提供实时插帧。它用 NVIDIA
 
 ![Web VFG 弹窗中的开启阈值和增强控件](docs/images/extension-popup.png)
 
-[升级与卸载](docs/windows-package.md) · [从源码构建](docs/web-vfg-design.md#从源码构建) · [技术文档](docs/web-vfg-design.md)
+[升级与卸载](docs/windows-package/README.zh-CN.md) · [从源码构建](docs/web-vfg-design.md#从源码构建) · [技术文档](docs/web-vfg-design.md)

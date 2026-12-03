@@ -34,4 +34,4 @@ The extension popup in Simplified Chinese. The interface follows Chrome's displa
 
 ![Web VFG popup with source limits and enhancement controls](docs/images/extension-popup.png)
 
-[Upgrade and uninstall (Chinese)](docs/windows-package.md) · [Build from source (Chinese)](docs/web-vfg-design.md#从源码构建) · [Technical documentation (Chinese)](docs/web-vfg-design.md)
+[Upgrade and uninstall](docs/windows-package/README.md) · [Build from source (Chinese)](docs/web-vfg-design.md#从源码构建) · [Technical documentation (Chinese)](docs/web-vfg-design.md)

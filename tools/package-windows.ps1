@@ -36,17 +36,32 @@ try {
     Run 'cmake' "-DVFX_RUNTIME_DIR=$(Join-Path $stage 'build/sdk-cache/nvvfx')" '-P' (Join-Path $root 'cmake/PrepareVfx.cmake')
     $installer = Join-Path $stage 'Install-Web-VFG.cmd'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Web-VFG.cmd') -Destination $installer
-    Copy-Item -LiteralPath (Join-Path $root 'docs/windows-package.md') -Destination (Join-Path $stage 'README.md')
+    $guideLinks = @{ 'README.md' = 'README.zh-CN.md'; 'README.zh-CN.md' = 'README.md' }
+    $guides = foreach ($guide in $guideLinks.Keys) {
+        Copy-Item -LiteralPath (Join-Path $root "docs/windows-package/$guide") -Destination $stage
+        Join-Path $stage $guide
+    }
 
     $name = "web-vfg-$version-windows-x64.zip"
     $package = Join-Path $Output $name
     $archive = Join-Path $stage $name
-    Compress-Archive -LiteralPath $installer, (Join-Path $stage 'README.md'), $extension, $runtime, (Join-Path $stage 'build') -DestinationPath $archive
+    $packagePaths = @($installer, $extension, $runtime, (Join-Path $stage 'build')) + $guides
+    Compress-Archive -LiteralPath $packagePaths -DestinationPath $archive
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
         foreach ($locale in 'en', 'zh_CN') {
             $entry = $zip.GetEntry("chrome-extension/_locales/$locale/messages.json")
             if (!$entry -or !$entry.Length) { throw "Missing packaged Chrome locale: $locale" }
+        }
+        foreach ($guide in $guideLinks.Keys) {
+            $entry = $zip.GetEntry($guide)
+            if (!$entry -or !$entry.Length) { throw "Missing packaged installation guide: $guide" }
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $target = $guideLinks[$guide]
+            if ($text -cnotmatch "\[[^\]\r\n]+\]\($([regex]::Escape($target))\)") {
+                throw "Missing relative language link from $guide to $target."
+            }
         }
     } finally {
         $zip.Dispose()
