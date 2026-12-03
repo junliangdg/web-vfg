@@ -23,11 +23,6 @@ jobs:
         if: github.event_name == 'push'
         with:
           node-version: '24'
-      - uses: actions/setup-python@v6
-        if: github.event_name == 'push' || vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
-        with:
-          python-version: '3.14'
-          architecture: x64
       - name: Validate extension and scripts
         if: github.event_name == 'push'
         shell: pwsh
@@ -41,8 +36,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'MVP source policy or saved settings regression.' }
           node tools/check-frame-pipeline.mjs
           if ($LASTEXITCODE) { throw 'Frame transport or readback queue regression.' }
-          python -m py_compile tools/install-vfg-runtime.py
-          if ($LASTEXITCODE) { throw 'Invalid VFG runtime preparation script.' }
       # Tag runs can restore the default branch's caches, but cannot share caches with other tags.
       - name: Restore Boost archive
         id: boost-cache
@@ -66,11 +59,11 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: build/sdk-cache/nvidia_vfx-*-win_amd64.whl
-          key: windows-x64-vfx-${{ hashFiles('tools/install-vfg-runtime.py') }}
+          key: windows-x64-vfx-${{ hashFiles('cmake/PrepareVfx.cmake') }}
       - name: Prepare NVIDIA VFX wheel
         if: github.event_name == 'workflow_dispatch' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true' && steps.vfx-cache.outputs.cache-hit != 'true'
         shell: pwsh
-        run: python tools/install-vfg-runtime.py --cache-only
+        run: cmake -D VFX_CACHE_ONLY=ON -P cmake/PrepareVfx.cmake
       - name: Save NVIDIA VFX wheel
         if: github.event_name == 'workflow_dispatch' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true' && steps.vfx-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5

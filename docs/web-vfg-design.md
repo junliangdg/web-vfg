@@ -66,6 +66,7 @@ HLS 入口已取得 CORS 响应、Chrome 仍无法完成试读时，扩展解析
 | HLS 点播 | 验证明文和 AES-128 点播可试读与拖动，附加规则覆盖入口之后的清单与分片。覆盖后台 `403` 后页内重试、实际配额不足、密钥缺头后重试一次及独立密钥来源、持续 `403` 等失败场景。检查失败或离开文档后规则清理。 |
 | 像素与绿屏 | 用源码构建的像素校验比较上行与后台收到的 NV12 字节，以及编码前与解码后的 NV12。离线包用彩条样片确认插帧实际生效后继续播 10 秒，并检查第 10 秒的颜色。 |
 | 性能 | 用相同样片、设置和显示刷新率对比源帧接纳率、队列丢帧、各阶段 P95 与 PresentMon 实显。页面帧回调和 Windows 实显分别报告。 |
+| 开发依赖 | 缺少 NVENC 头文件时，CMake 配置自动下载固定版本并校验 SHA-256。默认开发构建仅用 CMake 自动下载、校验 VFX wheel 并提取 DLL 和许可文件，无需安装 Python。缓存就绪后可离线重新配置和构建，删除单个运行库文件后可用缓存 wheel 补齐。已有 Video Codec SDK 可通过 `NVENC_ROOT` 使用。 |
 | 离线安装 | CI 检查 ZIP 包含两个 C++ 可执行文件和所需 VFG 运行库，并排除 Python 运行时及其依赖。手工升级时重新运行安装入口，并确认 Chrome 注册指向新版 Host。 |
 | 双语界面 | 简体中文和英文环境下分别验证扩展元数据、弹窗、网页状态和关键错误提示。第三种语言使用英文。检查两套资源键和占位符一致，握手及错误分支通过字段判断。 |
 | Host 诊断与语言打包 | 注入已知、未知以及旧版仅有 `error` 的失败响应，验证本地化提示与原画面恢复。检查发行 ZIP 的默认语言与两套资源路径。 |
@@ -76,17 +77,22 @@ HLS 入口已取得 CORS 响应、Chrome 仍无法完成试读时，扩展解析
 - `check-mvp-policy.mjs` 和 `check-frame-pipeline.mjs` 验证两种语言下的握手诊断、已知和未知错误码、旧 Host 的失败响应及停止增强后的恢复。包内 Host 在 Native Messaging 和双 WebSocket 上实测返回英文诊断，覆盖运行组件缺失、无效请求、无效配置、无效源帧和初始化失败。
 - 测试机使用 Intel 核显。RTX 插帧成功后的实播画面和统计叠层尚未实测。
 
+### 开发依赖验证记录
+
+- 在独立构建目录中实测 CMake 首次自动下载并校验 NVENC 头文件及 NVIDIA wheel，随后成功提取运行库。已有缓存时，验证无网络配置、缺失 DLL 的离线补齐和自定义 `NVENC_ROOT`。
+- 本地 `windows-dev` 配置、Release 构建、`windows-clangd`、纯编译模式及发行打包均通过。迁移到纯 CMake 后，在 `PATH` 无 Python 的环境重新验证了离线 Release 构建、单文件补齐和发行打包。发行 ZIP 含完整的 5 个 DLL、5 份许可相关文件及两套扩展语言资源。RTX 实播未测。
+
 ## 维护约定
 
 涉及行为的变更先更新对应需求与验收条件，再改实现。跨扩展和后台的改动同时核对消息字段、上行接纳时机和错误恢复。验证范围按所改链路选择，性能结论标明样片、分辨率、源帧率和测量阶段。
 
-C++ 自有函数、方法、参数和局部变量用 `lowerCamelCase`，例如 `copyPixels()` 和 `inputWidth`。类型用 `PascalCase`，例如 `FrameWorker`。私有数据成员用小驼峰加 `_` 后缀，例如 `pixelCount_`。[clang-tidy 配置](../.clang-tidy)检查这套约定。JavaScript 用 `lowerCamelCase`，Python 构建工具用 `snake_case`，PowerShell 命令用 `Verb-Noun`。跨进程消息字段、环境变量、平台入口和第三方 API 以各自接口约定为准。
+C++ 自有函数、方法、参数和局部变量用 `lowerCamelCase`，例如 `copyPixels()` 和 `inputWidth`。类型用 `PascalCase`，例如 `FrameWorker`。私有数据成员用小驼峰加 `_` 后缀，例如 `pixelCount_`。[clang-tidy 配置](../.clang-tidy)检查这套约定。JavaScript 用 `lowerCamelCase`，PowerShell 命令用 `Verb-Noun`。跨进程消息字段、环境变量、平台入口和第三方 API 以各自接口约定为准。
 
 ## 安装包与发布
 
 产品版本只在 [CMakeLists.txt](../CMakeLists.txt) 的 `project(web_vfg VERSION …)` 中定义。发布补丁版时将第三段加 1。CMake 生成扩展清单和两个原生可执行文件的 Windows 版本信息。打包脚本核对两者并用同一版本命名 ZIP，CI 要求发布标签为 `v` 加该版本。
 
-推送 `v*` 标签时，Windows CI 构建并检查两个本机可执行文件和 Chrome 扩展。打包时校验固定版本的 NVIDIA 官方 wheel，复用 `build/sdk-cache` 中已校验的副本，并将 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll` 和许可文件放入 Windows x64 ZIP。安装入口离线注册本机后台。Python 仅用于构建阶段准备 SDK 文件，终端用户安装和播放均无需 Python。
+推送 `v*` 标签时，Windows CI 构建并检查两个本机可执行文件和 Chrome 扩展。打包与开发构建使用同一个 CMake 脚本准备固定版本的 NVIDIA 官方 wheel。发行 ZIP 包含 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll` 和许可文件。安装入口离线注册本机后台。
 
 可在 GitHub Actions 的 **Windows MVP** 页面选择默认分支，手动预热 Boost 源码归档和 NVIDIA VFX wheel 缓存。这个入口只准备依赖，供后续标签构建恢复。首次启用缓存、依赖更新或缓存被清理后可重新预热。缓存未命中时，标签构建会从官方来源下载并校验 SHA-256。
 
@@ -94,24 +100,25 @@ C++ 自有函数、方法、参数和局部变量用 `lowerCamelCase`，例如 `
 
 确认发行方对具体版本的 NVIDIA VFG 运行库具备再分发权限后，将 GitHub Actions 仓库变量 `WEBVFG_VFX_REDISTRIBUTION` 设为 `true`。该变量启用 NVIDIA wheel 的 Actions 缓存，并允许 [Windows CI](../.github/workflows/windows.yml) 上传 ZIP 和 SHA-256，将产物发布到版本标签对应的 Release。固定版本 wheel 内附的协议可参阅 [NVIDIA 软件许可协议](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/NVIDIA-Software-License-Agreement-2025.05.05.pdf)和 [NVIDIA AI 产品专用条款](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf)。
 
-用 x64 MSVC、CMake 和 Python 3.11 或更新版本可在本地执行 `pwsh -NoProfile -File tools/package-windows.ps1`，输出到 `build/releases`。
+用 x64 MSVC、CMake 和 PowerShell 可在本地执行 `pwsh -NoProfile -File tools/package-windows.ps1`，输出到 `build/releases`。
 
 ### 从源码构建
 
-将 Video Codec SDK 头文件放到 `build/sdk-cache/nvenc/include`，或用 `NVENC_ROOT` 指定 SDK 根目录。CMake 校验并缓存 Boost 1.89，已有本地副本可用 `BOOST_ROOT` 指定。准备 VFG 运行库时可用 `--wheel` 指定已下载的 NVIDIA 官方 wheel。
+CMake 配置自动准备编译所需的 Boost 1.89 和固定版本的 `nvEncodeAPI.h`，并将下载缓存于 `build/sdk-cache`。已有本地 SDK 时，可用 `BOOST_ROOT` 或 `NVENC_ROOT` 指定路径。NVENC 会在指定 SDK 的 `include` 和 `Interface` 中查找头文件，找不到时使用仓库的固定版本。发行构建共用同一份固定版本头文件。
+
+默认开发构建使用 CMake 下载并校验固定版本的 NVIDIA 官方 wheel，再提取 VFX 运行库和许可文件。已有完整运行库时直接复用。离线时可将原名 wheel 放入 `build/sdk-cache`，也可用 `cmake -D "VFX_WHEEL=<wheel路径>" -P cmake/PrepareVfx.cmake` 指定预先取得的副本。`cmake -D VFX_CACHE_ONLY=ON -P cmake/PrepareVfx.cmake` 只准备缓存。只编译时可在配置中指定 `-DWEBVFG_PREPARE_VFX_RUNTIME=OFF`，跳过运行库准备。
 
 [开发预设](../CMakePresets.json)使用本机 Visual Studio 的 x64 工具链，Debug 和 Release 共用 `build/native-player`。注册脚本默认使用 Release 产物。个人 SDK 路径可通过继承 `windows-dev` 的 `CMakeUserPresets.json` 预设设置。
 
 ```powershell
 cmake --preset windows-dev
 cmake --build --preset windows-release
-python tools/install-vfg-runtime.py
 pwsh -NoProfile -File tools/install-native-host.ps1
 ```
 
 从源码开发时，在 Chrome 加载 `build/native-player/chrome-extension`。之后修改扩展或调整版本号，运行 `cmake --build --preset windows-release`，再在 Chrome 重新加载扩展。已解压的发行包仍使用包内的 `chrome-extension`。
 
-使用 clangd 时，在可识别 Ninja 的 Visual Studio x64 开发者 PowerShell 中运行 `cmake --preset windows-clangd`。它在 `build/clangd` 生成编译数据库，仓库的 [clangd 配置](../.clangd) 从这里读取实际编译参数。指定了自定义 SDK 路径时，生成编译数据库也使用相同路径。
+使用 clangd 时，在可识别 Ninja 的 Visual Studio x64 开发者 PowerShell 中运行 `cmake --preset windows-clangd`。它在 `build/clangd` 生成编译数据库，仓库的 [clangd 配置](../.clangd) 从这里读取实际编译参数。指定了自定义 SDK 路径时，生成编译数据库也使用相同路径。只运行配置命令时，CMake 只准备编译依赖。
 
 ### 性能复测
 
