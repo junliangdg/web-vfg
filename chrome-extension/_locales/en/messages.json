@@ -1,0 +1,1039 @@
+{
+  "admissionOrderInvalid": {
+    "message": "The native host acknowledged uploaded frames out of order."
+  },
+  "browserSocketBlocked": {
+    "message": "Chrome blocked this connection ($arg1$). Check request-blocking extensions or DevTools network request blocking, allow the Web VFG loopback WebSocket, and try again.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "configureSendFailed": {
+    "message": "Could not send VFG settings to the native host. The original video keeps playing."
+  },
+  "connectionStopped": {
+    "message": "The connection to the native frame host was stopped."
+  },
+  "corsAutoPatch": {
+    "message": "Adding CORS headers automatically and testing frame access."
+  },
+  "corsAutoplayBlocked": {
+    "message": "Chrome blocked automatic playback in the original player."
+  },
+  "corsCheckFailed": {
+    "message": "Could not check CORS compatibility for this URL. The original player keeps playing."
+  },
+  "corsCheckingAddress": {
+    "message": "Checking CORS compatibility for the current URL."
+  },
+  "corsLaterFramesBlocked": {
+    "message": "Chrome blocked access to later frames during playback."
+  },
+  "corsMediaChanged": {
+    "message": "The player switched to a different media source."
+  },
+  "corsMediaLoadFailed": {
+    "message": "The media failed to load."
+  },
+  "corsModeAlreadySet": {
+    "message": "The player already uses CORS, but Chrome still blocks frame access. The original video keeps playing."
+  },
+  "corsModeChanged": {
+    "message": "The media loading mode changed."
+  },
+  "corsNeedsCdnPermission": {
+    "message": "Access to this video’s CDN is required. The original video keeps playing."
+  },
+  "corsPatchFailed": {
+    "message": "Could not add CORS headers for this video. The original video keeps playing."
+  },
+  "corsPatchTesting": {
+    "message": "CORS headers were added. Testing frame access…"
+  },
+  "corsPermissionsMissing": {
+    "message": "Chrome has not granted access to the player and video CDN. The original video keeps playing."
+  },
+  "corsPlayManually": {
+    "message": "Press play on the original player."
+  },
+  "corsPlaybackFailed": {
+    "message": "Playback failed while loading with CORS."
+  },
+  "corsPlaybackRestored": {
+    "message": "The original playback mode was restored."
+  },
+  "corsProbesFailed": {
+    "message": "Neither anonymous nor credentialed CORS testing returned readable frames. The original player keeps playing."
+  },
+  "corsReloadFailed": {
+    "message": "Could not reload the original player with CORS or restore its playback position."
+  },
+  "corsReloadUnreadable": {
+    "message": "Chrome still blocked frame access after reloading the original player."
+  },
+  "corsRestoreFailed": {
+    "message": "The original player could not resume. Start playback again."
+  },
+  "corsResumeFailed": {
+    "message": "Could not restore the playback position."
+  },
+  "corsRuleFailed": {
+    "message": "Chrome could not create an exact media rule. The original video keeps playing."
+  },
+  "corsSourceCannotReload": {
+    "message": "Chrome blocked access to this player’s stream, and it cannot be reloaded from its original URL. The original video keeps playing."
+  },
+  "corsSourceMissing": {
+    "message": "Chrome blocked frame access, and the current video URL could not be verified. The original video keeps playing."
+  },
+  "corsUrlNotScoped": {
+    "message": "This URL cannot be scoped to a single cross-origin video."
+  },
+  "extensionDescription": {
+    "message": "Real-time video frame interpolation in Chrome on Windows with NVIDIA RTX. Keeps the original player’s audio and controls."
+  },
+  "extensionName": {
+    "message": "Web VFG · Video Frame Interpolation"
+  },
+  "followEmbeddedPermission": {
+    "message": "Waiting for permission to detect the embedded player. The original video keeps playing."
+  },
+  "followEnhanceFirst": {
+    "message": "Click “$arg1$” first.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "followWaiting": {
+    "message": "Waiting for a readable video."
+  },
+  "followWhenReady": {
+    "message": "Enhancement will continue when the video is ready. The original video keeps playing while you wait."
+  },
+  "frameCountUnexpected": {
+    "message": "The native host returned an unexpected number of frames."
+  },
+  "framePlaybackReady": {
+    "message": "Real-time VFG lossless HEVC playback is ready."
+  },
+  "frameProtocolMismatch": {
+    "message": "The native host’s frame protocol is incompatible. Update the native host."
+  },
+  "frameReplyFailed": {
+    "message": "Could not process the native host’s reply."
+  },
+  "handshakeExpired": {
+    "message": "The native host rejected the handshake because the connection ticket expired."
+  },
+  "handshakeHeaderTooLarge": {
+    "message": "The native host received oversized handshake headers."
+  },
+  "handshakeInvalidTicket": {
+    "message": "The native host rejected the handshake because the connection ticket was invalid."
+  },
+  "handshakeInvalidUpgrade": {
+    "message": "The request reached the native host without valid WebSocket upgrade headers."
+  },
+  "handshakeNotReceived": {
+    "message": "The native host did not recognize a WebSocket handshake matching this session."
+  },
+  "handshakeOriginMismatch": {
+    "message": "The native host rejected the handshake because its origin did not match the current player."
+  },
+  "handshakeOutOfOrder": {
+    "message": "The native host rejected the handshake because the two connections opened out of order."
+  },
+  "handshakeUnreadable": {
+    "message": "The native host received the handshake but could not finish reading or parsing its HTTP headers."
+  },
+  "handshakeValidated": {
+    "message": "The native host validated the handshake, but the connection broke before it completed."
+  },
+  "hevcFragmentInvalid": {
+    "message": "The native host sent an invalid HEVC segment."
+  },
+  "hlsChildPlaylist": {
+    "message": "HLS child playlist"
+  },
+  "hlsEmptyBody": {
+    "message": "The response had no body."
+  },
+  "hlsEncryptionUnsupported": {
+    "message": "The HLS playlist declares an unsupported encryption method."
+  },
+  "hlsEntriesIncomplete": {
+    "message": "The $arg1$ contains incomplete media entries.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsEntryUrlMissing": {
+    "message": "A media entry in the $arg1$ has no URL.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsHeaderMissing": {
+    "message": "The response for the $arg1$ is missing #EXTM3U.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsHtmlBody": {
+    "message": "The response contained an HTML page."
+  },
+  "hlsHttpError": {
+    "message": "The $arg1$ returned HTTP $arg2$.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "hlsInvalidBody": {
+    "message": "The response body could not be read or its encoding was invalid."
+  },
+  "hlsInvalidTrack": {
+    "message": "An initialization segment or track in the $arg1$ has no valid URL.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsKeyOtherOrigin": {
+    "message": "The key is on a separate origin. The key server needs to allow the player’s origin."
+  },
+  "hlsKeyRuleInstallFailed": {
+    "message": "Chrome could not install exact key rules for this video."
+  },
+  "hlsLiveUnsupported": {
+    "message": "The HLS playlist is still updating, so temporary rules for on-demand segments cannot be created."
+  },
+  "hlsMasterPlaylist": {
+    "message": "HLS entry playlist"
+  },
+  "hlsMediaKeyConflict": {
+    "message": "The HLS media and key declaration use the same URL."
+  },
+  "hlsNetworkError": {
+    "message": "The request failed without an HTTP response."
+  },
+  "hlsNoSegments": {
+    "message": "No media segments could be verified in the HLS playlist."
+  },
+  "hlsOtherOrigin": {
+    "message": "An HLS child playlist, initialization segment, or media segment is from another origin."
+  },
+  "hlsOversizeBody": {
+    "message": "The response body exceeded 512 KiB."
+  },
+  "hlsParseFailed": {
+    "message": "The extension could not process the HLS playlist."
+  },
+  "hlsPartialBody": {
+    "message": "The response contained only partial content (HTTP 206)."
+  },
+  "hlsPlaylistKeyConflict": {
+    "message": "The HLS playlist and key declaration use the same URL."
+  },
+  "hlsReadError": {
+    "message": "The $arg1$ could not be read. $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "hlsReadFailed": {
+    "message": "The read failed."
+  },
+  "hlsRedirect": {
+    "message": "The request was redirected and the final playlist URL could not be verified."
+  },
+  "hlsRetryDenied": {
+    "message": "The $arg1$ still returned HTTP 403 when retried from the player page.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRetryNetworkFailed": {
+    "message": "The background request for the $arg1$ returned HTTP 403, and the player page could not read it either.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRetryNotSent": {
+    "message": "The background request for the $arg1$ returned HTTP 403, and the retry could not run on the player page.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRuleInstallFailed": {
+    "message": "Chrome could not install exact rules for the HLS segments."
+  },
+  "hlsRulesExceeded": {
+    "message": "HLS segments and child playlists exceed the limit of $arg1$ additional Chrome session rules.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsTimeout": {
+    "message": "The read timed out."
+  },
+  "hlsUnexpectedUrl": {
+    "message": "The $arg1$ contains a URL without a matching media entry.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsUrlUnsupported": {
+    "message": "The HLS playlist contains a URL that cannot be matched exactly."
+  },
+  "hlsVariableUrl": {
+    "message": "The HLS playlist uses URL variables."
+  },
+  "hostBusy": {
+    "message": "The native host is processing another session. The original video keeps playing."
+  },
+  "hostConnectFailed": {
+    "message": "Could not connect to the native host. Run Install-Web-VFG.cmd from the release package."
+  },
+  "hostFrameProcessingFailed": {
+    "message": "The native host could not process a video frame. Reload the video and try again."
+  },
+  "hostInitializationFailed": {
+    "message": "The native host could not initialize NVIDIA interpolation or HEVC encoding. Check the graphics driver and NVIDIA runtime."
+  },
+  "hostInitializing": {
+    "message": "Initializing native VFG and HEVC…"
+  },
+  "hostInvalidConfiguration": {
+    "message": "The native host does not support the current interpolation settings. Update the extension and native host to the same version and try again."
+  },
+  "hostInvalidFrame": {
+    "message": "The native host could not read a source frame. Reload the video and try again."
+  },
+  "hostInvalidRequest": {
+    "message": "The native host rejected the request. Reload the player page and try again."
+  },
+  "hostRequestFailed": {
+    "message": "The native host could not complete the request. Reopen the extension and try again."
+  },
+  "hostRequestTimeout": {
+    "message": "The native host did not respond. Reopen the extension."
+  },
+  "hostRuntimeMissing": {
+    "message": "The native installation is missing frame interpolation components. Extract the full release ZIP and run Install-Web-VFG.cmd."
+  },
+  "hostStartupTimeout": {
+    "message": "Native frame host startup timed out. The original video keeps playing."
+  },
+  "hostUnknownError": {
+    "message": "The native host encountered an error. Reopen the extension and try again."
+  },
+  "hostWorkerTimeout": {
+    "message": "The native NVIDIA frame worker timed out. Try enhancing the video again."
+  },
+  "languageTag": {
+    "message": "en"
+  },
+  "loopbackDenied": {
+    "message": "Allow loopback network access for $arg1$ in Chrome site settings.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackDocumentChanged": {
+    "message": "The player document changed. Checking again…"
+  },
+  "loopbackEmbeddedOrigin": {
+    "message": "The player is from $arg1$.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackInsecure": {
+    "message": "Chrome treats the player at $arg1$ as an insecure context. Try opening it over HTTPS.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackOpenEmbedded": {
+    "message": "Try opening the embedded player in its own tab."
+  },
+  "loopbackPolicyBlocked": {
+    "message": "The page’s permissions policy blocks loopback network access for $arg1$.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackPrepareFailed": {
+    "message": "The native host could not prepare the loopback check. Reload the extension and try again."
+  },
+  "loopbackProbeExpired": {
+    "message": "The native host’s loopback check expired. Try again."
+  },
+  "loopbackProbeNotDelivered": {
+    "message": "The player document changed before the loopback permission request arrived. Try again."
+  },
+  "loopbackPrompt": {
+    "message": "Click “$arg1$” and follow Chrome’s prompt to allow $arg2$ to access this device.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "loopbackPromptTimeout": {
+    "message": "Chrome’s loopback permission request timed out. Check the prompt by the address bar or open site settings."
+  },
+  "loopbackStillPrompt": {
+    "message": "Could not reach the native host. Chrome’s loopback permission is still set to Ask. Check the prompt by the address bar or open site settings."
+  },
+  "loopbackUnavailable": {
+    "message": "This player cannot access the loopback network. The original video keeps playing."
+  },
+  "loopbackUnsupported": {
+    "message": "This version of Chrome cannot check loopback network permissions."
+  },
+  "loopbackUpdateBoth": {
+    "message": "Update the native host and extension to the same version, then try granting loopback access again."
+  },
+  "loopbackWrongResponse": {
+    "message": "The loopback check received an unexpected response. Check the native host version and try again."
+  },
+  "missingSockets": {
+    "message": "The native host did not provide both WebSocket endpoints. Update the native host."
+  },
+  "mseBacklog": {
+    "message": "The MSE playback queue filled up."
+  },
+  "mseCspBlocked": {
+    "message": "The page’s media-src CSP blocks the blob URL used for HEVC playback."
+  },
+  "mseDecodeFailed": {
+    "message": "Chrome could not decode the HEVC video."
+  },
+  "msePlaybackFailed": {
+    "message": "HEVC playback failed. The original video keeps playing."
+  },
+  "msePlaybackFailedWithReason": {
+    "message": "HEVC playback failed. $arg1$ The original video keeps playing.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "mseRejectedFragment": {
+    "message": "MSE rejected an HEVC segment."
+  },
+  "mseUnsupported": {
+    "message": "Chrome does not support lossless HEVC Main playback through MSE."
+  },
+  "operationUnsupported": {
+    "message": "This operation is unsupported."
+  },
+  "outputSocketLabel": {
+    "message": "HEVC output"
+  },
+  "pageUnavailable": {
+    "message": "This page is unavailable."
+  },
+  "pageVideoUnavailable": {
+    "message": "Video detection is unavailable on this page."
+  },
+  "patchedProbeFailed": {
+    "message": "Frames are still unreadable after adding CORS headers."
+  },
+  "playerChangedDetecting": {
+    "message": "The player changed. Checking again…"
+  },
+  "playerChangedRetry": {
+    "message": "The current video changed. Try detecting it again."
+  },
+  "playerChangedStartRetry": {
+    "message": "The player changed. Try again."
+  },
+  "playerDocumentUnavailable": {
+    "message": "Could not check the current player. Reload the page and make sure Chrome has allowed Web VFG to access this site."
+  },
+  "playerStartFailed": {
+    "message": "Could not start enhancement. Reload the page and try again."
+  },
+  "popupActionFailed": {
+    "message": "The operation failed. Reopen the extension and try again."
+  },
+  "popupAnotherTab": {
+    "message": "Another tab is being enhanced. Enhancement will switch when this video is detected."
+  },
+  "popupAuthorizeEmbedded": {
+    "message": "Allow embedded video detection"
+  },
+  "popupAutoDisabled": {
+    "message": "Automatic enhancement is off"
+  },
+  "popupAutoEnabled": {
+    "message": "Automatic enhancement is on"
+  },
+  "popupAutoEnhance": {
+    "message": "Find and enhance video"
+  },
+  "popupCdnPermissionDenied": {
+    "message": "Access to the video CDN was denied. The original video keeps playing."
+  },
+  "popupEmbeddedDetected": {
+    "message": "A visible cross-origin frame was found. Allow access to check it for a video player."
+  },
+  "popupEmbeddedPermissionDenied": {
+    "message": "Access to the embedded player’s site was denied. The original video keeps playing."
+  },
+  "popupEnhanceVideo": {
+    "message": "Enhance this video"
+  },
+  "popupFindingVideo": {
+    "message": "Looking for HTML video…"
+  },
+  "popupFrameRateLimit": {
+    "message": "Max source frame rate"
+  },
+  "popupLoadingSettings": {
+    "message": "Loading settings…"
+  },
+  "popupNoReadableVideo": {
+    "message": "No readable video was found on this page."
+  },
+  "popupNoTab": {
+    "message": "No Chrome tab is available."
+  },
+  "popupOpenSiteSettings": {
+    "message": "Open Chrome site settings"
+  },
+  "popupPageRestricted": {
+    "message": "Chrome does not allow video capture on this page."
+  },
+  "popupPipeline": {
+    "message": "Async capture · RTX interpolation · Lossless HEVC playback"
+  },
+  "popupPlayerChanged": {
+    "message": "The player changed. You can switch to the current video."
+  },
+  "popupResolutionLimit": {
+    "message": "Max source resolution"
+  },
+  "popupRestoreVideo": {
+    "message": "Turn off and restore video"
+  },
+  "popupRetryVideo": {
+    "message": "Retry enhancement"
+  },
+  "popupShowStats": {
+    "message": "Show performance stats on video"
+  },
+  "popupSourceLimits": {
+    "message": "Source limits"
+  },
+  "popupSwitchVideo": {
+    "message": "Switch and enhance"
+  },
+  "popupWaitingLoopback": {
+    "message": "Waiting for Chrome to allow loopback network access. The original video keeps playing."
+  },
+  "popupWorkerUnavailable": {
+    "message": "The extension’s background service did not respond."
+  },
+  "presentationOriginal": {
+    "message": "Full screen or picture-in-picture is showing the original video. Exit that mode to resume enhancement."
+  },
+  "presentationWaiting": {
+    "message": "Waiting for the first enhanced frame or for the player to resume…"
+  },
+  "probeChromeError": {
+    "message": "Chrome reported $arg1$.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeCorsLoadFailed": {
+    "message": "Chrome received a response with an allowed origin but could not load it as video (MediaError 4)."
+  },
+  "probeDecodeFailed": {
+    "message": "Chrome could not decode the video (MediaError 3)."
+  },
+  "probeEncrypted": {
+    "message": "The read test encountered protected video."
+  },
+  "probeEncryptedHls": {
+    "message": "The encrypted HLS read test failed. Check the key request’s HTTP status and CORS headers."
+  },
+  "probeFrameUnreadable": {
+    "message": "The video loaded, but decoded frames could not be read."
+  },
+  "probeHlsLoadFailed": {
+    "message": "Chrome received the HLS entry response but could not finish loading the playlist or segments (MediaError 4)."
+  },
+  "probeHttpError": {
+    "message": "The media server returned HTTP $arg1$.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeInvalidRange": {
+    "message": "The media server returned incomplete range information in its HTTP 206 response."
+  },
+  "probeKeyError": {
+    "message": "Chrome could not read the HLS key ($arg1$). The key request depends on site access and CORS headers.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeKeyHttpError": {
+    "message": "The HLS key server returned HTTP $arg1$.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeKeyMissingOrigin": {
+    "message": "Chrome could not read the HLS key because its response lacked Access-Control-Allow-Origin."
+  },
+  "probeMediaLoadFailed": {
+    "message": "Chrome could not load this media (MediaError 4)."
+  },
+  "probeNoFrames": {
+    "message": "The read test returned no usable frames."
+  },
+  "probeNoResponse": {
+    "message": "No valid media response was observed for this URL."
+  },
+  "probeNonMedia": {
+    "message": "Chrome received a $arg1$ response. The read test found no video.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeOtherCredentials": {
+    "message": "The media already provided a CORS credentials header. The extension kept the original response."
+  },
+  "probeOtherOrigin": {
+    "message": "The media returned a different CORS origin. The extension kept the original header."
+  },
+  "probeRedirect": {
+    "message": "The media returned an HTTP $arg1$ redirect. The rule only matches the original URL.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeSeekUnreadable": {
+    "message": "The video loaded, but frames could not be read at the current playback position."
+  },
+  "probeTimedOut": {
+    "message": "Timed out waiting for readable media data."
+  },
+  "resolutionSetup": {
+    "message": "Initializing VFG at $arg1$×$arg2$…",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "resolutionSetupTimeout": {
+    "message": "VFG resolution setup timed out. The original video was restored."
+  },
+  "ruleHlsBudget": {
+    "message": "$arg1$ require $arg2$ rules. Only $arg3$ Chrome session rules remain.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "ruleHlsKeys": {
+    "message": "HLS keys"
+  },
+  "ruleHlsRegexBudget": {
+    "message": "The HLS URLs require $arg1$ regex rules. Only $arg2$ Chrome session regex rules remain.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "ruleHlsSegments": {
+    "message": "HLS segments and child playlists"
+  },
+  "ruleMediaUrlUnsupported": {
+    "message": "Chrome cannot match one of the media URLs exactly."
+  },
+  "sentencePair": {
+    "message": "$first$ $second$",
+    "placeholders": {
+      "first": {
+        "content": "$1"
+      },
+      "second": {
+        "content": "$2"
+      }
+    }
+  },
+  "socketCannotConnect": {
+    "message": "could not connect"
+  },
+  "socketClosed": {
+    "message": "closed with code $arg1$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "socketConnectionError": {
+    "message": "encountered a connection error"
+  },
+  "socketFailure": {
+    "message": "$arg1$ WebSocket $arg2$ (127.0.0.1:$arg3$).",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "socketHandshakeClosed": {
+    "message": "closed during the handshake with code $arg1$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "socketHandshakeFailed": {
+    "message": "handshake failed"
+  },
+  "socketHandshakeTimeout": {
+    "message": "handshake timed out"
+  },
+  "socketInitialFailure": {
+    "message": "$arg1$ WebSocket $arg2$ (127.0.0.1:$arg3$). The original video keeps playing.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "socketProbeDenied": {
+    "message": "Chrome currently denies loopback network access for this player."
+  },
+  "socketProbeFailed": {
+    "message": "The HTTP loopback probe could not reach the same port either."
+  },
+  "socketProbePrompt": {
+    "message": "This player’s loopback network permission is set to Ask in Chrome."
+  },
+  "socketProbeReachable": {
+    "message": "The HTTP loopback probe reached the same port."
+  },
+  "socketProbeTimedOut": {
+    "message": "The HTTP loopback probe on the same port timed out."
+  },
+  "socketProbeUnexpected": {
+    "message": "The native host could not verify the HTTP loopback probe response on the same port."
+  },
+  "sourceAlreadyEnhancing": {
+    "message": "This player is already being enhanced."
+  },
+  "sourceAlreadyHdr": {
+    "message": "The source is already HDR. The original video keeps playing."
+  },
+  "sourceCadencePending": {
+    "message": "Detecting the source frame rate. Play at 1× speed."
+  },
+  "sourceCorsChecking": {
+    "message": "Checking whether cross-origin media can be read and playback can resume…"
+  },
+  "sourceCrossOriginBlocked": {
+    "message": "Chrome blocked access to this cross-origin video. The original video keeps playing."
+  },
+  "sourceDimensionsPending": {
+    "message": "Play the video so Chrome can detect its dimensions."
+  },
+  "sourceFrameRateExceeded": {
+    "message": "The source exceeds $arg1$ FPS. The original video keeps playing.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "sourceFramesPending": {
+    "message": "Play the video to make decoded frames available."
+  },
+  "sourceLimitsInvalid": {
+    "message": "Select valid source limits."
+  },
+  "sourceLoadFailed": {
+    "message": "The player could not load the original video."
+  },
+  "sourceNoVisibleVideo": {
+    "message": "This page has no accessible, visible HTML video."
+  },
+  "sourceProtected": {
+    "message": "This video is protected and its frames cannot be read."
+  },
+  "sourceProtectedStop": {
+    "message": "Frames cannot be read from protected video."
+  },
+  "sourceReadFailed": {
+    "message": "Could not read a decoded frame. The original video keeps playing."
+  },
+  "sourceReplacementMissing": {
+    "message": "No readable replacement player was found. Enhancement stopped."
+  },
+  "sourceResolutionExceeded": {
+    "message": "This video exceeds $arg1$×$arg2$. The original video keeps playing.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "sourceRestored": {
+    "message": "Original video restored."
+  },
+  "sourceVideoFound": {
+    "message": "Found a $arg1$×$arg2$ video.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "sourceWaitingPlayback": {
+    "message": "Waiting for video playback at 1× speed."
+  },
+  "statsCollecting": {
+    "message": "Collecting stats for the current playback segment…"
+  },
+  "statsDisplayLatency": {
+    "message": "Source callback → expected display $arg1$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "statsDownloadAppend": {
+    "message": "Host send start → page $arg1$ · Page → MSE append complete $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsDrops": {
+    "message": "Last $arg1$ s · Missed source callbacks $arg2$ · Queue drops $arg3$ · Chrome output drops $arg4$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      },
+      "arg4": {
+        "content": "$4"
+      }
+    }
+  },
+  "statsEncodeQueue": {
+    "message": "Color conversion + encoding per frame group $arg1$ · Host output queue $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsEnhanced": {
+    "message": "Enhanced video"
+  },
+  "statsHostVfg": {
+    "message": "Host input queue $arg1$ · GPU upload + VFG $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsOriginal": {
+    "message": "Original video"
+  },
+  "statsOutput": {
+    "message": "Enhanced frame callbacks $arg1$ FPS",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "statsOutputWithInput": {
+    "message": "Enhanced frame callbacks $arg1$ FPS · Upload $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsP95": {
+    "message": "P95 over 5 s (ms, cross-process estimates)"
+  },
+  "statsPipeline": {
+    "message": "$arg1$×$arg2$ · ISOLATED dual WebSocket · HEVC/MSE · $arg3$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "statsReadbackUpload": {
+    "message": "Readback for sent frames $arg1$ · Upload to host receipt $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsRegularNv12": {
+    "message": "NV12 standard buffer"
+  },
+  "statsSharedNv12": {
+    "message": "NV12 shared buffer"
+  },
+  "statsSource": {
+    "message": "Est. source $arg1$ FPS · Sent $arg2$ FPS · Host accepted $arg3$ FPS",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "statsWaiting": {
+    "message": "Waiting for source playback to collect enhancement stats…"
+  },
+  "uploadSocketLabel": {
+    "message": "Source upload"
+  },
+  "videoContinues": {
+    "message": "The original video keeps playing."
+  },
+  "videoRetained": {
+    "message": "The original video keeps playing."
+  }
+}

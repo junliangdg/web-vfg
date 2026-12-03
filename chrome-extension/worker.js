@@ -1,3 +1,6 @@
+importScripts('i18n.js');
+const { t, sentences, LocalizedError, userMessage, hostError } = globalThis.webVfgI18n;
+
 const hostName = 'com.webvfg.frames';
 const popupUrl = chrome.runtime.getURL('popup.html');
 const resolutionWidths = new Map([[720, 1280], [1080, 1920], [1440, 2560], [2160, 3840]]);
@@ -23,7 +26,7 @@ const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigi
 const pending = new Map();
 const socketAttempts = new Map();
 const mediaRules = new Map();
-class MediaCorsError extends Error {}
+class MediaCorsError extends LocalizedError {}
 let nextMediaRuleId = 0;
 // A restarted worker cannot authenticate release messages for rules installed by its prior instance.
 const mediaRulesReady = chrome.declarativeNetRequest.getSessionRules().then(rules =>
@@ -127,16 +130,17 @@ function connect() {
     if (!request) return;
     pending.delete(message.requestId);
     clearTimeout(request.timer);
-    if (message.error) request.reject(Error(message.error));
+    if (message.errorCode || message.error) request.reject(hostError(message));
     else request.resolve(message);
   });
   port.onDisconnect.addListener(() => {
     const detail = chrome.runtime.lastError?.message;
     if (nativePort !== port) return;
+    if (detail) console.warn('Web VFG native messaging disconnected:', detail);
     nativePort = undefined;
     for (const request of pending.values()) {
       clearTimeout(request.timer);
-      request.reject(Error(`无法连接本机后台，请双击安装包里的 Install-Web-VFG.cmd 完成安装。${detail ? ' ' + detail : ''}`));
+      request.reject(new LocalizedError(t('hostConnectFailed')));
     }
     pending.clear();
   });
@@ -149,7 +153,7 @@ function nativeRequest(message) {
     const id = ++requestId;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(Error('本机后台未响应，请重新打开扩展。'));
+      reject(new LocalizedError(t('hostRequestTimeout')));
     }, 8000);
     pending.set(id, { resolve, reject, timer });
     try {
@@ -190,7 +194,7 @@ async function findEmbeddedSite(tabId, tree, frames, withheld) {
 async function inspectTab(tabId, limits, { playingOnly, retryFailed = false, findEmbedded = false }, tree) {
   tree ??= await chrome.webNavigation.getAllFrames({ tabId });
   const top = tree?.find(frame => frame.frameId === 0);
-  if (!top || !/^https?:/.test(top.url)) throw Error('页面不可用。');
+  if (!top || !/^https?:/.test(top.url)) throw new LocalizedError(t('pageUnavailable'));
   const origin = new URL(top.url).origin;
   const withheld = [];
   const permissions = new Map();
@@ -207,7 +211,7 @@ async function inspectTab(tabId, limits, { playingOnly, retryFailed = false, fin
       }
     }
     const target = { documentId };
-    const injected = await chrome.scripting.executeScript({ files: ['media-cors.js', 'frame-player.js'], world: 'ISOLATED',
+    const injected = await chrome.scripting.executeScript({ files: ['i18n.js', 'media-cors.js', 'frame-player.js'], world: 'ISOLATED',
       target: { tabId, documentIds: [documentId] } }).catch(() => null);
     if (!injected?.length) return null;
     const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', playingOnly, limits, retryFailed }, target).catch(() => null);
@@ -228,7 +232,7 @@ async function inspectTab(tabId, limits, { playingOnly, retryFailed = false, fin
   if (findEmbedded && !selected.canStop && withheld.length) {
     return { ...selected, embeddedSite: await findEmbeddedSite(tabId, tree, frames, withheld) };
   }
-  if (!selected.documentId) return { status: '无法检查当前播放器。请刷新页面并确认 Chrome 已允许 Web VFG 访问本站。' };
+  if (!selected.documentId) return { status: t('playerDocumentUnavailable') };
   return selected;
 }
 
@@ -237,21 +241,21 @@ async function checkLoopback(tabId, topOrigin, { documentId, origin }, probe) {
   if (state === 'granted' || (state === 'prompt' && probe?.documentId === documentId && probe.native === nativePort)) return;
   let reason, settingsSite;
   if (state === 'prompt' || state === 'denied') {
-    reason = state === 'prompt' ? `点击「增强当前视频」，按 Chrome 提示允许 ${topOrigin} 访问此设备。` :
-      `请在 Chrome 站点设置中允许 ${topOrigin} 的回环网络访问。`;
-    if (origin !== topOrigin) reason = `播放器来自 ${origin}。${reason}`;
+    reason = state === 'prompt' ? t('loopbackPrompt', t('popupEnhanceVideo'), topOrigin) :
+      t('loopbackDenied', topOrigin);
+    if (origin !== topOrigin) reason = sentences(t('loopbackEmbeddedOrigin', origin), reason);
     settingsSite = topOrigin;
   } else if (state === 'policy-blocked') {
-    reason = `网页权限策略禁止 ${origin} 访问回环网络。`;
-    if (origin !== topOrigin) reason += '可尝试在独立标签页打开嵌入播放器。';
+    reason = t('loopbackPolicyBlocked', origin);
+    if (origin !== topOrigin) reason = sentences(reason, t('loopbackOpenEmbedded'));
   } else if (state === 'insecure') {
-    reason = `Chrome 将 ${origin} 的播放器视为不安全上下文。请尝试通过 HTTPS 打开。`;
+    reason = t('loopbackInsecure', origin);
   } else if (state === 'unsupported') {
-    reason = '当前 Chrome 无法查询回环网络权限。';
+    reason = t('loopbackUnsupported');
   } else {
-    reason = '播放器文档已变化，正在重新检测。';
+    reason = t('loopbackDocumentChanged');
   }
-  return { state, status: `${reason}当前继续播放原视频。`, settingsSite };
+  return { state, status: sentences(reason, t('videoContinues')), settingsSite };
 }
 
 async function removeMediaRule(tabId, restore = false) {
@@ -266,28 +270,28 @@ async function removeMediaRule(tabId, restore = false) {
 }
 
 function mediaProbeFailure({ response, hls, hlsFailure, keys, keyRuleFailure }, stage, mediaError) {
-  if (response.redirectStatus) return `媒体返回 HTTP ${response.redirectStatus} 重定向，规则只匹配原地址。`;
-  if (response.httpError) return `媒体服务器返回 HTTP ${response.httpError}。`;
-  if (response.otherOrigin) return '媒体已返回不同的 CORS 来源，扩展保留了原响应头。';
-  if (response.otherCredentials) return '媒体已有凭据 CORS 响应头，扩展未改写该响应。';
-  if (response.invalidRange) return '媒体服务器返回了不完整的 HTTP 206 分段信息。';
-  if (response.keyHttpError) return `HLS 密钥服务器返回 HTTP ${response.keyHttpError}。`;
-  if (response.keyMissingOrigin?.size) return `HLS 密钥响应缺少 Access-Control-Allow-Origin，Chrome 无法读取密钥。${keyRuleFailure ?? ''}`;
-  if (response.keyError) return `Chrome 未能读取 HLS 密钥（${response.keyError}）。密钥请求依赖站点的访问权限与 CORS 响应。`;
-  if (response.error) return `Chrome 报告 ${response.error}。`;
-  if (stage === 'encrypted') return '试读遇到受保护的视频。';
-  if (stage === 'frame') return '视频已加载，但未能读取解码帧。';
+  if (response.redirectStatus) return t('probeRedirect', response.redirectStatus);
+  if (response.httpError) return t('probeHttpError', response.httpError);
+  if (response.otherOrigin) return t('probeOtherOrigin');
+  if (response.otherCredentials) return t('probeOtherCredentials');
+  if (response.invalidRange) return t('probeInvalidRange');
+  if (response.keyHttpError) return t('probeKeyHttpError', response.keyHttpError);
+  if (response.keyMissingOrigin?.size) return sentences(t('probeKeyMissingOrigin'), keyRuleFailure);
+  if (response.keyError) return t('probeKeyError', response.keyError);
+  if (response.error) return t('probeChromeError', response.error);
+  if (stage === 'encrypted') return t('probeEncrypted');
+  if (stage === 'frame') return t('probeFrameUnreadable');
   if (hlsFailure) return hlsFailure;
-  if (keys?.size && (mediaError === 4 || stage === 'timeout')) return '加密 HLS 试读失败，请检查密钥请求的 HTTP 状态与 CORS 响应。';
-  if (stage === 'seek') return '视频已加载，但未能读取当前播放位置。';
-  if (stage === 'timeout') return '等待可读媒体数据超时。';
-  if (mediaError === 3) return 'Chrome 无法解码视频（MediaError 3）。';
-  if (response.documentType) return `Chrome 收到了 ${response.documentType} 响应，试读未取得视频。`;
-  if (hls && mediaError === 4 && response.corsResponseStarted) return 'Chrome 收到了 HLS 入口响应，但未能完成清单或分片的加载（MediaError 4）。';
-  if (!response.sawResponse) return '未观察到这个地址的有效媒体响应。';
-  if (response.corsResponseStarted && mediaError === 4) return 'Chrome 已收到带允许来源的响应，但无法将其加载为视频（MediaError 4）。';
-  if (mediaError === 4) return 'Chrome 未能加载此媒体（MediaError 4）。';
-  return '试读未取得可用画面。';
+  if (keys?.size && (mediaError === 4 || stage === 'timeout')) return t('probeEncryptedHls');
+  if (stage === 'seek') return t('probeSeekUnreadable');
+  if (stage === 'timeout') return t('probeTimedOut');
+  if (mediaError === 3) return t('probeDecodeFailed');
+  if (response.documentType) return t('probeNonMedia', response.documentType);
+  if (hls && mediaError === 4 && response.corsResponseStarted) return t('probeHlsLoadFailed');
+  if (!response.sawResponse) return t('probeNoResponse');
+  if (response.corsResponseStarted && mediaError === 4) return t('probeCorsLoadFailed');
+  if (mediaError === 4) return t('probeMediaLoadFailed');
+  return t('probeNoFrames');
 }
 
 async function mediaRuleCondition(tabId, player, address, resourceType) {
@@ -296,7 +300,7 @@ async function mediaRuleCondition(tabId, player, address, resourceType) {
   if (dnrUrlOperators.test(address)) {
     const regexFilter = '^' + address.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
     const { isSupported } = await chrome.declarativeNetRequest.isRegexSupported({ regex: regexFilter, isCaseSensitive: true });
-    if (!isSupported) throw new MediaCorsError('Chrome 无法精确匹配其中一个媒体地址。');
+    if (!isSupported) throw new MediaCorsError(t('ruleMediaUrlUnsupported'));
     filter = { regexFilter };
   }
   // The request filter uses the hostname. The response allows only the exact player origin.
@@ -325,13 +329,13 @@ async function makeHlsMediaRules(tabId, player, addresses, forHlsKey = false) {
   const installed = await dnr.getSessionRules();
   const remaining = dnr.MAX_NUMBER_OF_SESSION_RULES - installed.length;
   if (addresses.size > remaining) {
-    const resources = forHlsKey ? 'HLS 密钥' : 'HLS 分片和子清单';
-    throw new MediaCorsError(`${resources}需要 ${addresses.size} 条规则，Chrome 会话规则仅剩 ${remaining} 条。`);
+    const resources = forHlsKey ? t('ruleHlsKeys') : t('ruleHlsSegments');
+    throw new MediaCorsError(t('ruleHlsBudget', resources, addresses.size, remaining));
   }
   const regexCount = [...addresses].filter(address => dnrUrlOperators.test(address)).length;
   const remainingRegex = dnr.MAX_NUMBER_OF_REGEX_RULES - installed.filter(entry => entry.condition.regexFilter).length;
   if (regexCount > remainingRegex) {
-    throw new MediaCorsError(`HLS 地址需要 ${regexCount} 条正则规则，Chrome 会话正则规则仅剩 ${remainingRegex} 条。`);
+    throw new MediaCorsError(t('ruleHlsRegexBudget', regexCount, remainingRegex));
   }
   return Promise.all([...addresses].map(address => makeMediaRule(tabId, player, address, forHlsKey)));
 }
@@ -422,19 +426,19 @@ async function readHlsPlaylist(address, label, deadline, requestInPlayer) {
     try {
       result = await requestInPlayer(address, deadline);
     } catch {
-      throw new MediaCorsError(`${label}的后台请求返回 HTTP 403，未能在播放器页面完成重试。`);
+      throw new MediaCorsError(t('hlsRetryNotSent', label));
     }
-    if (result.failure === 'network') throw new MediaCorsError(`${label}的后台请求返回 HTTP 403，播放器页面也无法读取。`);
-    if (result.status === 403) throw new MediaCorsError(`${label}在播放器页面重试后仍返回 HTTP 403。`);
+    if (result.failure === 'network') throw new MediaCorsError(t('hlsRetryNetworkFailed', label));
+    if (result.status === 403) throw new MediaCorsError(t('hlsRetryDenied', label));
   }
   if (typeof result.text === 'string') return result.text;
-  if (result.status) throw new MediaCorsError(`${label}返回 HTTP ${result.status}。`);
+  if (result.status) throw new MediaCorsError(t('hlsHttpError', label, result.status));
   const reasons = {
-    timeout: '读取超时。', network: '请求失败，未收到 HTTP 响应。', redirect: '请求发生重定向，无法确认重定向后的清单地址。',
-    empty: '响应没有正文。', range: '仅返回了部分内容（HTTP 206）。', html: '返回 HTML 页面。',
-    size: '正文超过 512 KiB。', body: '正文读取失败或编码无效。',
+    timeout: t('hlsTimeout'), network: t('hlsNetworkError'), redirect: t('hlsRedirect'),
+    empty: t('hlsEmptyBody'), range: t('hlsPartialBody'), html: t('hlsHtmlBody'),
+    size: t('hlsOversizeBody'), body: t('hlsInvalidBody'),
   };
-  throw new MediaCorsError(`${label}${reasons[result.failure] ?? '读取失败。'}`);
+  throw new MediaCorsError(t('hlsReadError', label, reasons[result.failure] ?? t('hlsReadFailed')));
 }
 
 function hlsAttributes(value) {
@@ -454,25 +458,25 @@ async function hlsResources(address, requestInPlayer) {
   function addUrl(urls, raw, base) {
     const resolved = URL.parse(raw, base);
     if (resolved?.protocol !== 'https:' || resolved.username || resolved.password || resolved.hash || raw.includes('{$')) {
-      throw new MediaCorsError('HLS 清单中有无法精确匹配的地址。');
+      throw new MediaCorsError(t('hlsUrlUnsupported'));
     }
     if (urls !== keys && resolved.origin !== cdnOrigin) {
-      throw new MediaCorsError('HLS 子清单、初始化分片或媒体分片来自另一个来源。');
+      throw new MediaCorsError(t('hlsOtherOrigin'));
     }
     urls.add(resolved.href);
     if (urls !== keys && resolved.href !== address) {
       media.add(resolved.href);
       if (media.size > maxMediaRules) {
-        throw new MediaCorsError(`HLS 分片和子清单超过 Chrome 会话的 ${maxMediaRules} 条附加规则上限。`);
+        throw new MediaCorsError(t('hlsRulesExceeded', maxMediaRules));
       }
     }
   }
   // Set iteration also visits variant and audio playlists discovered in the current playlist.
   for (const playlist of playlists) {
-    const label = playlist === address ? 'HLS 入口清单' : 'HLS 子清单';
-    if (keys.has(playlist)) throw new MediaCorsError('HLS 清单与密钥声明使用了同一个地址。');
+    const label = playlist === address ? t('hlsMasterPlaylist') : t('hlsChildPlaylist');
+    if (keys.has(playlist)) throw new MediaCorsError(t('hlsPlaylistKeyConflict'));
     const lines = (await readHlsPlaylist(playlist, label, deadline, requestInPlayer)).split(/\r?\n/).map(line => line.trim());
-    if (lines[0] !== '#EXTM3U') throw new MediaCorsError(`${label}响应缺少 #EXTM3U。`);
+    if (lines[0] !== '#EXTM3U') throw new MediaCorsError(t('hlsHeaderMissing', label));
     let nextUrl;
     let hasVariants = false;
     let hasSegments = false;
@@ -480,7 +484,7 @@ async function hlsResources(address, requestInPlayer) {
     for (const line of lines.slice(1)) {
       if (!line) continue;
       if (line[0] !== '#') {
-        if (!nextUrl) throw new MediaCorsError(`${label}包含未关联到媒体条目的地址。`);
+        if (!nextUrl) throw new MediaCorsError(t('hlsUnexpectedUrl', label));
         addUrl(nextUrl, line, playlist);
         nextUrl = undefined;
         continue;
@@ -488,7 +492,7 @@ async function hlsResources(address, requestInPlayer) {
       const colon = line.indexOf(':');
       const tag = colon === -1 ? line : line.slice(0, colon);
       const value = colon === -1 ? '' : line.slice(colon + 1);
-      if (tag === '#EXT-X-DEFINE') throw new MediaCorsError('HLS 清单使用了变量地址。');
+      if (tag === '#EXT-X-DEFINE') throw new MediaCorsError(t('hlsVariableUrl'));
       if (tag === '#EXT-X-KEY' || tag === '#EXT-X-SESSION-KEY') {
         const attrs = hlsAttributes(value);
         const method = attrs.get('METHOD');
@@ -496,13 +500,13 @@ async function hlsResources(address, requestInPlayer) {
         const uri = attrs.get('URI');
         if (tag === '#EXT-X-KEY' && method === 'NONE' && attrs.size === 1) continue;
         if (method !== 'AES-128' || (format && format !== '"identity"') || !uri?.startsWith('"') || uri.length <= 2) {
-          throw new MediaCorsError('HLS 清单声明了不支持的加密方式。');
+          throw new MediaCorsError(t('hlsEncryptionUnsupported'));
         }
         addUrl(keys, uri.slice(1, -1), playlist);
       }
       if (tag === '#EXT-X-ENDLIST') ended = true;
       if (tag === '#EXT-X-STREAM-INF' || tag === '#EXTINF') {
-        if (nextUrl) throw new MediaCorsError(`${label}中的媒体条目缺少地址。`);
+        if (nextUrl) throw new MediaCorsError(t('hlsEntryUrlMissing', label));
         hasVariants ||= tag === '#EXT-X-STREAM-INF';
         hasSegments ||= tag === '#EXTINF';
         nextUrl = tag === '#EXT-X-STREAM-INF' ? playlists : segments;
@@ -511,15 +515,15 @@ async function hlsResources(address, requestInPlayer) {
         const attrs = hlsAttributes(value);
         const uri = attrs.get('URI');
         if (tag === '#EXT-X-MEDIA' && (!uri || !['AUDIO', 'VIDEO'].includes(attrs.get('TYPE')))) continue;
-        if (!uri?.startsWith('"') || uri.length <= 2) throw new MediaCorsError(`${label}中的初始化分片或音视频轨道缺少有效地址。`);
+        if (!uri?.startsWith('"') || uri.length <= 2) throw new MediaCorsError(t('hlsInvalidTrack', label));
         addUrl(tag === '#EXT-X-MAP' ? segments : playlists, uri.slice(1, -1), playlist);
       }
     }
-    if (nextUrl || (hasVariants ? hasSegments : !hasSegments)) throw new MediaCorsError(`${label}的媒体条目不完整。`);
-    if (hasSegments && !ended) throw new MediaCorsError('HLS 清单仍在更新，无法为点播分片生成临时规则。');
+    if (nextUrl || (hasVariants ? hasSegments : !hasSegments)) throw new MediaCorsError(t('hlsEntriesIncomplete', label));
+    if (hasSegments && !ended) throw new MediaCorsError(t('hlsLiveUnsupported'));
   }
-  if (!segments.size) throw new MediaCorsError('HLS 清单中没有可确认的媒体分片。');
-  if (keys.has(address) || [...keys].some(key => media.has(key))) throw new MediaCorsError('HLS 媒体与密钥声明使用了同一个地址。');
+  if (!segments.size) throw new MediaCorsError(t('hlsNoSegments'));
+  if (keys.has(address) || [...keys].some(key => media.has(key))) throw new MediaCorsError(t('hlsMediaKeyConflict'));
   return { media, keys };
 }
 
@@ -544,7 +548,7 @@ async function mediaProbeResult(message, sender) {
       return { retryWithPlaylist: true };
     } catch (error) {
       rule.hlsFailure = error instanceof MediaCorsError ? error.message : installStarted ?
-        'Chrome 未能安装 HLS 精确分片规则。' : '扩展未能处理 HLS 清单。';
+        t('hlsRuleInstallFailed') : t('hlsParseFailed');
     }
   }
   if (canRetry && message.mode === 'anonymous' && !response.keyHttpError && response.keyPatchCandidates?.size && !rule.keyRetried) {
@@ -557,10 +561,10 @@ async function mediaProbeResult(message, sender) {
         rule.response = {};
         return { retryWithPlaylist: true };
       } catch (error) {
-        rule.keyRuleFailure = error instanceof MediaCorsError ? error.message : 'Chrome 未能安装当前视频的精确密钥规则。';
+        rule.keyRuleFailure = error instanceof MediaCorsError ? error.message : t('hlsKeyRuleInstallFailed');
       }
     } else {
-      rule.keyRuleFailure = '密钥位于独立来源，请由密钥服务器允许播放器来源。';
+      rule.keyRuleFailure = t('hlsKeyOtherOrigin');
     }
   }
   if (canRetry && message.mode === 'anonymous' && response.credentialsAllowed) {
@@ -575,11 +579,11 @@ async function patchMediaCors(tabId, selected, limits, expectedSite) {
   const address = new URL(selected.patchAddress);
   const player = new URL(selected.origin);
   if (address.protocol !== 'https:' || address.username || address.password || address.hash || address.origin === player.origin ||
-      (expectedSite && sitePermission(address) !== expectedSite)) throw Error('当前地址无法限定为单个跨域视频。');
+      (expectedSite && sitePermission(address) !== expectedSite)) throw new LocalizedError(t('corsUrlNotScoped'));
   if (!await chrome.permissions.contains({ origins: [sitePermission(player), sitePermission(address)] })) return false;
   const entry = await makeMediaRule(tabId, player, address.href).catch(error => {
-    if (error instanceof MediaCorsError) throw Error(`${error.message}当前继续播放原视频。`);
-    throw Error('Chrome 未能建立媒体精确规则。当前继续播放原视频。');
+    if (error instanceof MediaCorsError) throw new LocalizedError(sentences(error.message, t('videoContinues')));
+    throw new LocalizedError(t('corsRuleFailed'));
   });
   await mediaRulesReady;
   await removeMediaRule(tabId, true);
@@ -590,11 +594,11 @@ async function patchMediaCors(tabId, selected, limits, expectedSite) {
       address: address.href, origin: player.origin, observing: true, response: {}, hls: /\.m3u8?$/i.test(address.pathname) });
     const started = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-patch-cors', address: address.href, ruleToken: token, limits },
       { documentId: selected.documentId });
-    if (!started) throw Error('当前视频已变化，请重新检测。');
+    if (!started) throw new LocalizedError(t('playerChangedRetry'));
     return true;
   } catch {
     await removeMediaRule(tabId, true).catch(() => {});
-    throw Error('未能为当前视频启用 CORS 补头。当前继续播放原视频。');
+    throw new LocalizedError(t('corsPatchFailed'));
   }
 }
 
@@ -605,12 +609,12 @@ async function verifyFailedEndpoint(tabId, target, origin, endpoint, port) {
   const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-verify-loopback', port,
     ticket: probe.ticket, proof: probe.proof }, target);
   return {
-    reachable: '同一端口的 HTTP 回环探测成功。',
-    failed: '同一端口的 HTTP 回环探测也未成功。',
-    'timed-out': '同一端口的 HTTP 回环探测超时。',
-    'unexpected-response': '同一端口的 HTTP 回环探测响应未通过后台校验。',
-    denied: 'Chrome 当前拒绝该播放器访问回环网络。',
-    prompt: 'Chrome 当前将该播放器的回环网络权限设为「询问」。',
+    reachable: t('socketProbeReachable'),
+    failed: t('socketProbeFailed'),
+    'timed-out': t('socketProbeTimedOut'),
+    'unexpected-response': t('socketProbeUnexpected'),
+    denied: t('socketProbeDenied'),
+    prompt: t('socketProbePrompt'),
   }[result];
 }
 
@@ -632,38 +636,33 @@ async function start(tabId, { documentId, origin }, replaceSessionId, stats, lim
   try {
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
       sessionId: response.sessionId, direct, playingOnly: true, stats: stats === true, limits, retryFailed }, target);
-    if (result?.error && (result.handshake === 'upload' || result.handshake === 'output')) {
+    const stage = result?.handshake?.stage;
+    if (result?.error && (stage === 'upload' || stage === 'output')) {
       const diagnostics = await nativeRequest({ action: 'handshake-status', sessionId: response.sessionId }).catch(() => null);
-      const handshake = diagnostics?.[result.handshake];
-      let details = {
-        'not-received': '本机后台未识别出与当前会话匹配的 WebSocket 握手。',
-        'header-too-large': '本机后台收到的握手报头过长。',
-        'unreadable-request': '本机后台收到本次握手请求，未能读完或解析 HTTP 报头。',
-        'origin-mismatch': '本机后台拒绝了握手，网页来源与当前播放器不符。',
-        'invalid-ticket': '本机后台拒绝了握手，连接票据无效。',
-        expired: '本机后台拒绝了握手，连接票据已过期。',
-        'invalid-upgrade': '本机后台收到的请求缺少有效的 WebSocket 升级头。',
-        'out-of-order': '本机后台拒绝了握手，两条连接的建立顺序不符。',
-        validated: '本机后台已通过握手校验，连接在完成前中断。',
+      const handshake = diagnostics?.[stage];
+      const hostDetail = {
+        'not-received': t('handshakeNotReceived'),
+        'header-too-large': t('handshakeHeaderTooLarge'),
+        'unreadable-request': t('handshakeUnreadable'),
+        'origin-mismatch': t('handshakeOriginMismatch'),
+        'invalid-ticket': t('handshakeInvalidTicket'),
+        expired: t('handshakeExpired'),
+        'invalid-upgrade': t('handshakeInvalidUpgrade'),
+        'out-of-order': t('handshakeOutOfOrder'),
+        validated: t('handshakeValidated'),
       }[handshake];
-      if (handshake === 'not-received') {
-        const port = result.handshake === 'upload' ? direct.port : direct.outputPort;
-        details += await verifyFailedEndpoint(tabId, target, origin, result.handshake, port).catch(() => '') || '';
-      }
-      const browserError = attempts[result.handshake].error;
-      if (browserError) {
-        details = (details ?? '') + (browserError === 'net::ERR_BLOCKED_BY_CLIENT'
-          ? `Chrome 客户端拦截了此连接（${browserError}）。请检查请求拦截扩展或 DevTools 的网络请求屏蔽规则，放行 Web VFG 的本机 WebSocket 后重试。`
-          : `Chrome 报告 ${browserError}。`);
-      }
-      if (details) {
-        const status = result.error.replace('，已保留原视频。', `。${details}已保留原视频。`);
+      const probeDetail = handshake === 'not-received' ?
+        await verifyFailedEndpoint(tabId, target, origin, stage, attempts[stage].port).catch(() => undefined) : undefined;
+      const browserError = attempts[stage].error;
+      const browserDetail = browserError && t(browserError === 'net::ERR_BLOCKED_BY_CLIENT' ? 'browserSocketBlocked' : 'probeChromeError', browserError);
+      if (hostDetail || probeDetail || browserDetail) {
+        const status = sentences(result.handshake.summary, hostDetail, probeDetail, browserDetail, t('videoRetained'));
         await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-handshake-status', sessionId: response.sessionId, status }, target)
           .catch(() => {});
-        throw Error(status);
+        throw new LocalizedError(status);
       }
     }
-    if (!result || result.error) throw Error(result?.error || '播放器已改变，请重试。');
+    if (!result || result.error) throw new LocalizedError(result?.error || t('playerChangedStartRetry'));
     return { status: result.status };
   } catch (error) {
     await nativeRequest({ action: 'stop', sessionId: response.sessionId }).catch(() => {});
@@ -681,7 +680,7 @@ function enqueue(callback) {
 
 function newTracker(origins) {
   return { tabs: new Map(), sites: new Set(origins), loopbackRequests: new Set(), loopbackIntent: new Map(), loopbackFailures: new Map(),
-    loopbackProbes: new Map(), autoMediaAttempts: new Map(), status: '正在等待可读取的视频。' };
+    loopbackProbes: new Map(), autoMediaAttempts: new Map(), status: t('followWaiting') };
 }
 
 async function followedSite(tracker, tab) {
@@ -712,7 +711,7 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
     const canAsk = intent?.documentId === top.documentId;
     if (!canAsk) tracker.loopbackIntent.delete(tab.id);
     if (canAsk && intent.embeddedSite && !await chrome.permissions.contains({ origins: [intent.embeddedSite] })) {
-      tracker.status = '等待授权检测嵌入播放器。当前继续播放原视频。';
+      tracker.status = t('followEmbeddedPermission');
       return;
     }
     const preferences = await preferencesReady;
@@ -726,14 +725,14 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
       if (usable) return;
     }
     const candidate = await inspectTab(tab.id, limits, { playingOnly: true, retryFailed: canAsk }, tree);
-    tracker.status = candidate.status || '正在等待可读取的视频。';
+    tracker.status = candidate.status || t('followWaiting');
     const attemptedPatch = tracker.autoMediaAttempts.get(tab.id);
     const autoPatch = candidate.autoPatch && attemptedPatch?.video !== candidate.patchVideo &&
       mediaRules.get(tab.id)?.video !== candidate.patchVideo;
     if (!candidate.canStart && !candidate.corsRetry && !autoPatch) {
       if (candidate.autoPatch && attemptedPatch?.status && candidate.patchVideo === attemptedPatch.video) tracker.status = attemptedPatch.status;
       if (candidate.documentId && candidate.score > 0 && !candidate.waiting) tracker.loopbackIntent.delete(tab.id);
-      else if (canAsk) tracker.status += '视频就绪后继续，等待期间播放原视频。';
+      else if (canAsk) tracker.status = sentences(tracker.status, t('followWhenReady'));
       return;
     }
     if (!preferredTab && !(await chrome.tabs.query({ active: true, lastFocusedWindow: true })).some(front => front.id === tab.id)) return;
@@ -755,26 +754,26 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
     if (candidate.corsRetry) {
       const result = await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-cors', limits, retryFailed: canAsk },
         { documentId: candidate.documentId });
-      tracker.status = result?.started ? '正在检测当前地址的 CORS 兼容性。' : result?.status || '播放器已变化，正在重新检测。';
+      tracker.status = result?.started ? t('corsCheckingAddress') : result?.status || t('playerChangedDetecting');
       return;
     }
     if (autoPatch) {
       try {
         const started = await patchMediaCors(tab.id, candidate, limits);
-        tracker.status = started ? '正在自动为当前视频补充 CORS 响应头并试读。' :
-          '需要授权访问当前视频的 CDN，当前继续播放原视频。';
+        tracker.status = started ? t('corsAutoPatch') :
+          t('corsNeedsCdnPermission');
         tracker.autoMediaAttempts.set(tab.id, { video: candidate.patchVideo,
           status: started ? undefined : tracker.status, waitingPermission: !started });
       } catch (error) {
-        tracker.status = error.message;
+        tracker.status = userMessage(error, 'corsPatchFailed');
         tracker.autoMediaAttempts.set(tab.id, { video: candidate.patchVideo, status: tracker.status });
       }
       return;
     }
     const result = await start(tab.id, candidate, active.sessionId, preferences.showStats, limits, canAsk);
-    tracker.status = result.busy ? '本机后台正在处理另一个会话，当前继续播放原视频。' : result.status;
+    tracker.status = result.busy ? t('hostBusy') : result.status;
   } catch (error) {
-    tracker.status = error.message;
+    tracker.status = userMessage(error, 'playerStartFailed');
   } finally {
     if (watch && following === tracker) tracker.timer = setTimeout(() => void enqueue(() => followVideo(tracker)), 1600);
   }
@@ -782,10 +781,10 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
 
 function askForLoopback(tracker, tabId, topDocumentId, { documentId, origin }, { port, permissionProbe }) {
   function record(status) {
-    tracker.loopbackFailures.set(tabId, { topDocumentId, documentId, status: `${status}当前继续播放原视频。` });
+    tracker.loopbackFailures.set(tabId, { topDocumentId, documentId, status: sentences(status, t('videoContinues')) });
   }
   if (!permissionProbe || !Number.isInteger(port) || port < 1 || port > 65535) {
-    record('请将本机后台和扩展一起更新到同一版本，再重试回环授权。');
+    record(t('loopbackUpdateBoth'));
     return;
   }
   const native = nativePort;
@@ -796,12 +795,12 @@ function askForLoopback(tracker, tabId, topDocumentId, { documentId, origin }, {
     try {
       probe = await nativeRequest({ action: 'permission', origin });
     } catch {
-      record('本机后台未能准备回环检测，请重新加载扩展后再试。');
+      record(t('loopbackPrepareFailed'));
       return;
     }
     if (!tracker.tabs.has(tabId) || following !== tracker) return;
     if (native !== nativePort || !probe.ticket || !probe.proof) {
-      record('本机后台的回环检测已失效，请重试。');
+      record(t('loopbackProbeExpired'));
       return;
     }
     let result;
@@ -809,7 +808,7 @@ function askForLoopback(tracker, tabId, topDocumentId, { documentId, origin }, {
       result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-request-loopback', port, ticket: probe.ticket, proof: probe.proof },
         { documentId });
     } catch {
-      if (tracker.tabs.has(tabId) && following === tracker) record('播放器文档已变化，回环授权请求未送达，请重试。');
+      if (tracker.tabs.has(tabId) && following === tracker) record(t('loopbackProbeNotDelivered'));
       return;
     }
     if (!tracker.tabs.has(tabId) || following !== tracker) return;
@@ -819,10 +818,10 @@ function askForLoopback(tracker, tabId, topDocumentId, { documentId, origin }, {
       tracker.loopbackIntent.set(tabId, { documentId: topDocumentId });
     } else if (result !== 'denied') {
       const failures = {
-        'timed-out': 'Chrome 回环授权请求已超时。请查看地址栏的权限提示，或打开站点设置。',
-        'unexpected-response': '回环检测收到的响应与本机后台不符。请确认本机后台版本后重试。',
+        'timed-out': t('loopbackPromptTimeout'),
+        'unexpected-response': t('loopbackWrongResponse'),
       };
-      record(failures[result] || '未能连通本机后台，Chrome 回环权限仍为「询问」。请查看地址栏的权限提示，或打开站点设置。');
+      record(failures[result] || t('loopbackStillPrompt'));
     }
   })().finally(() => {
     tracker.loopbackRequests.delete(tabId);
@@ -843,14 +842,14 @@ async function handle(message) {
   if (message.type === 'inspect') return inspectTab(message.tabId, frameLimits(preferences.sourceLimits), { ...message, findEmbedded: true });
   if (message.type === 'status') {
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
-    const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: error.message }));
+    const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: userMessage(error, 'hostConnectFailed') }));
     return { ...active, enabled: preferences.enabled, sourceLimits: preferences.sourceLimits,
       following: !!(await followedSite(following, tab)), followStatus: following?.status,
       loopbackPending: following?.loopbackRequests.has(message.tabId) };
   }
   if (message.type === 'source-limits') {
     const { resolution = preferences.sourceLimits.resolution, frameRate = preferences.sourceLimits.frameRate } = message;
-    if (!resolutionWidths.has(resolution) || !frameRates.has(frameRate)) throw Error('请选择有效的开启阈值。');
+    if (!resolutionWidths.has(resolution) || !frameRates.has(frameRate)) throw new LocalizedError(t('sourceLimitsInvalid'));
     const sourceLimits = { resolution, frameRate };
     await chrome.storage.local.set({ sourceLimits });
     preferences.sourceLimits = sourceLimits;
@@ -864,7 +863,7 @@ async function handle(message) {
   }
   if (message.type === 'follow') {
     const tab = await chrome.tabs.get(message.tabId);
-    if (!/^https?:/.test(tab.url || '')) throw Error('此页面无法检测网页视频。');
+    if (!/^https?:/.test(tab.url || '')) throw new LocalizedError(t('pageVideoUnavailable'));
     const origin = new URL(tab.url).origin;
     const enabledOrigins = [...new Set([...preferences.enabledOrigins, origin])];
     await chrome.storage.local.set({ enabled: true, enabledOrigins });
@@ -878,22 +877,22 @@ async function handle(message) {
   }
   if (message.type === 'patch-cors') {
     const tab = await chrome.tabs.get(message.tabId);
-    if (!await followedSite(following, tab)) throw Error('请先尝试增强当前视频。');
+    if (!await followedSite(following, tab)) throw new LocalizedError(t('followEnhanceFirst', t('popupEnhanceVideo')));
     const currentRule = mediaRules.get(tab.id);
     if (currentRule && currentRule.documentId === message.documentId && currentRule.video === message.video) return {};
     const limits = frameLimits(preferences.sourceLimits);
     const selected = await inspectTab(tab.id, limits, { playingOnly: true });
     if (!selected.patchAddress || selected.documentId !== message.documentId || selected.patchVideo !== message.video) {
-      throw Error('当前视频已变化，请重新检测。');
+      throw new LocalizedError(t('playerChangedRetry'));
     }
     if (await checkLoopback(tab.id, new URL(tab.url).origin, selected, following.loopbackProbes.get(tab.id))) {
-      throw Error('当前播放器无法访问回环网络。当前继续播放原视频。');
+      throw new LocalizedError(t('loopbackUnavailable'));
     }
     if (!await patchMediaCors(tab.id, selected, limits, message.mediaSite)) {
-      throw Error('Chrome 未授予播放器和视频 CDN 的访问权限。当前继续播放原视频。');
+      throw new LocalizedError(t('corsPermissionsMissing'));
     }
     following.autoMediaAttempts.set(tab.id, { video: selected.patchVideo });
-    following.status = '已为当前视频补充 CORS 响应头，正在试读。';
+    following.status = t('corsPatchTesting');
     await followVideo(following, tab);
     return {};
   }
@@ -925,7 +924,7 @@ async function handle(message) {
       for (const tabId of mediaRules.keys()) await removeMediaRule(tabId, true);
     }
   }
-  throw Error('不支持的操作。');
+  throw new LocalizedError(t('operationUnsupported'));
 }
 
 chrome.tabs.onRemoved.addListener(tabId => {
@@ -985,6 +984,6 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   if (sender.url !== popupUrl) return;
   const operation = message.type === 'status' || message.type === 'inspect' ? handle(message) : enqueue(() => handle(message));
-  operation.then(reply, error => reply({ error: error.message }));
+  operation.then(reply, error => reply({ error: userMessage(error, 'popupActionFailed') }));
   return true;
 });

@@ -1,5 +1,6 @@
 (() => {
   if (globalThis.webVfgFramePlayerInstalled) return;
+  const { t, sentences, LocalizedError, userMessage, hostError } = globalThis.webVfgI18n;
   globalThis.webVfgFramePlayerInstalled = true;
   const cadenceSampleCount = 10;
   const sourceCadences = new WeakMap();
@@ -40,12 +41,12 @@
 
   function sourceEligibility(video, { longSide, shortSide, frameRate }) {
     const { videoWidth: width, videoHeight: height } = video;
-    if (!width || !height) return { waiting: true, reason: '请先播放视频，等待解码尺寸就绪。' };
+    if (!width || !height) return { waiting: true, reason: t('sourceDimensionsPending') };
     if (Math.max(width, height) > longSide || Math.min(width, height) > shortSide) {
-      return { reason: `当前视频超过 ${longSide}×${shortSide}，播放原画面。` };
+      return { reason: t('sourceResolutionExceeded', longSide, shortSide) };
     }
     const samples = sourceCadence(video);
-    if (samples.length < cadenceSampleCount) return { waiting: true, reason: '正在检测源视频帧率，请以 1× 播放。' };
+    if (samples.length < cadenceSampleCount) return { waiting: true, reason: t('sourceCadencePending') };
     const first = samples[0], last = samples.at(-1);
     const elapsed = last.mediaTime - first.mediaTime;
     const frames = last.presentedFrames - first.presentedFrames;
@@ -53,7 +54,7 @@
     const elapsedUs = Math.round(elapsed * 1e6);
     const minimumElapsedUs = Math.floor(frames * 1e6 / frameRate);
     return elapsedUs < minimumElapsedUs ?
-      { reason: `当前源视频超过 ${frameRate} FPS，播放原画面。` } : {};
+      { reason: t('sourceFrameRateExceeded', frameRate) } : {};
   }
 
   const parentOf = element => element.parentElement || element.getRootNode().host;
@@ -132,9 +133,9 @@
       const { video } = entry;
       let blocked, waiting;
       if ((playingOnly && (video.paused || video.ended || video.playbackRate !== 1)) || video.error) {
-        blocked = cors?.previousFailure?.(video) || (video.error ? '播放器无法加载原视频。' : '正在等待视频以 1× 播放。');
+        blocked = cors?.previousFailure?.(video) || (video.error ? t('sourceLoadFailed') : t('sourceWaitingPlayback'));
         waiting = true;
-      } else if (video.mediaKeys) blocked = '当前视频受保护，无法读取画面。';
+      } else if (video.mediaKeys) blocked = t('sourceProtected');
       else ({ reason: blocked, waiting } = sourceEligibility(video, limits));
       if (!blocked) {
         const issue = readabilityIssue(video, retryFailed);
@@ -153,23 +154,24 @@
       if (!blocked) return entry;
       unavailable ??= { score: entry.score, reason: blocked, waiting };
     }
-    return unavailable ?? { reason: '此页面没有可访问的可见 HTML 视频。' };
+    return unavailable ?? { reason: t('sourceNoVisibleVideo') };
   }
 
   const nativeHdr = frame => ['pq', 'hlg'].includes(frame.colorSpace.transfer);
 
   function frameReadError(error) {
-    if (error.name === 'SecurityError') return 'Chrome 不允许读取此视频的跨域画面，已保留原视频。';
-    return `无法读取解码帧：${error.message}`;
+    if (error instanceof LocalizedError) return error.message;
+    if (error.name === 'SecurityError') return t('sourceCrossOriginBlocked');
+    return userMessage(error, 'sourceReadFailed');
   }
 
   function readabilityIssue(video, retryFailed) {
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { waiting: true, reason: '请先播放视频，等待解码画面就绪。' };
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { waiting: true, reason: t('sourceFramesPending') };
     try {
       const frame = new VideoFrame(video, { timestamp: 0 });
       const alreadyHdr = nativeHdr(frame);
       frame.close();
-      if (alreadyHdr) return { reason: '源视频已是 HDR，已保留原视频。' };
+      if (alreadyHdr) return { reason: t('sourceAlreadyHdr') };
     } catch (error) {
       const compatibility = error.name === 'SecurityError' ? cors?.inspect(video, retryFailed) : undefined;
       return { ...compatibility, reason: compatibility?.reason || frameReadError(error) };
@@ -229,11 +231,11 @@
 
   function frameStream({ direct }) {
     if (!direct?.ticket || !direct.outputTicket || !Number.isInteger(direct.port) || !Number.isInteger(direct.outputPort)) {
-      throw Error('本机后台缺少双 WebSocket 连接信息，请更新后台。');
+      throw new LocalizedError(t('missingSockets'));
     }
     let uplink, downlink, connectionTimer, rejectConnection, profileId, serverProfiling = false;
-    const upload = { path: '/frames', port: direct.port, label: '源帧上传', stage: 'upload' };
-    const output = { path: '/output', port: direct.outputPort, label: 'HEVC 回传', stage: 'output' };
+    const upload = { path: '/frames', port: direct.port, label: t('uploadSocketLabel'), stage: 'upload' };
+    const output = { path: '/output', port: direct.outputPort, label: t('outputSocketLabel'), stage: 'output' };
     const stream = {
       transport: 'direct',
       readyState: WebSocket.CONNECTING,
@@ -269,7 +271,7 @@
       close() {
         stream.readyState = WebSocket.CLOSED;
         clearTimeout(connectionTimer);
-        rejectConnection?.(Error('已停止连接本机帧后台。'));
+        rejectConnection?.(new LocalizedError(t('connectionStopped')));
         rejectConnection = undefined;
         for (const socket of [uplink, downlink]) {
           if (!socket) continue;
@@ -280,9 +282,9 @@
     };
     function connectionFailed(endpoint, cause) {
       const { label, port, stage } = endpoint;
-      const error = Error(`${label} WebSocket ${cause}（127.0.0.1:${port}），已保留原视频。`);
+      const error = new LocalizedError(t('socketInitialFailure', label, cause, port));
       const reject = rejectConnection;
-      if (reject) error.handshake = stage;
+      if (reject) error.handshake = { stage, summary: t('socketFailure', label, cause, port) };
       rejectConnection = undefined;
       stream.close();
       reject?.(error);
@@ -291,21 +293,21 @@
     function connectSocket(endpoint, ticket, onopen) {
       const { port, path } = endpoint;
       clearTimeout(connectionTimer);
-      connectionTimer = setTimeout(() => connectionFailed(endpoint, '握手超时'), 5000);
+      connectionTimer = setTimeout(() => connectionFailed(endpoint, t('socketHandshakeTimeout')), 5000);
       try {
         const socket = new WebSocket(`ws://127.0.0.1:${port}${path}?ticket=${encodeURIComponent(ticket)}`);
         socket.binaryType = 'arraybuffer';
         socket.onopen = onopen;
-        socket.onerror = () => connectionFailed(endpoint, rejectConnection ? '握手失败' : '连接出错');
+        socket.onerror = () => connectionFailed(endpoint, rejectConnection ? t('socketHandshakeFailed') : t('socketConnectionError'));
         socket.onclose = ({ code }) => connectionFailed(endpoint,
-          `${rejectConnection ? '握手期间连接关闭' : '连接已关闭'}，关闭码 ${code}`);
+          t(rejectConnection ? 'socketHandshakeClosed' : 'socketClosed', code));
         socket.onmessage = ({ data }) => {
           const socketAt = profileId === undefined || typeof data === 'string' ? undefined : absoluteTime();
           stream.onmessage?.({ data, socketAt });
         };
         return socket;
       } catch {
-        connectionFailed(endpoint, '无法发起连接');
+        connectionFailed(endpoint, t('socketCannotConnect'));
       }
     }
     function profileServer(enabled) {
@@ -350,7 +352,7 @@
   }
 
   function mseOutput(element, settings, onFrame, onError, playbackMode, diagnostics, onCreditReleased) {
-    if (!globalThis.MediaSource?.isTypeSupported(settings.mime)) throw Error('Chrome 不支持无损 HEVC Main MSE 回显。');
+    if (!globalThis.MediaSource?.isTypeSupported(settings.mime)) throw new LocalizedError(t('mseUnsupported'));
     const source = new MediaSource();
     const url = URL.createObjectURL(source);
     const events = new AbortController();
@@ -503,7 +505,7 @@
       try {
         buffer = source.addSourceBuffer(settings.mime);
         buffer.addEventListener('updateend', updateBuffer, options);
-        buffer.addEventListener('error', () => onError(Error('MSE 拒绝 HEVC 片段。')), options);
+        buffer.addEventListener('error', () => onError(new LocalizedError(t('mseRejectedFragment'))), options);
         pump();
       } catch (error) {
         onError(error);
@@ -512,7 +514,7 @@
     document.addEventListener('securitypolicyviolation', event => {
       if (source.readyState === 'closed' && event.disposition === 'enforce' && event.effectiveDirective === 'media-src' &&
           (event.blockedURI === url || (event.blockedURI === 'blob' && (!element.error || element.error.code === 4)))) {
-        onError(Error('网页 CSP 的 media-src 禁止 HEVC 回显使用的 blob 地址'));
+        onError(new LocalizedError(t('mseCspBlocked')));
       }
     }, options);
     element.addEventListener('waiting', () => {
@@ -526,7 +528,10 @@
         element.playbackRate = 1;
       }
     }, options);
-    element.addEventListener('error', () => onError(Error(element.error?.message || 'Chrome HEVC 解码失败。')), options);
+    element.addEventListener('error', () => {
+      if (element.error) console.warn('Web VFG HEVC decoder error:', element.error.code, element.error.message);
+      onError(new LocalizedError(t('mseDecodeFailed')));
+    }, options);
     element.src = url;
     ticket = element.requestVideoFrameCallback(presented);
     return {
@@ -539,7 +544,7 @@
           targetLeadMs: lowLead * 1000, startupLeadMs };
       },
       append(bytes, entries, duration) {
-        if (segments.length >= 30) return onError(Error('MSE 回显积压。'));
+        if (segments.length >= 30) return onError(new LocalizedError(t('mseBacklog')));
         anchor ??= entries[0].tick / 90000;
         frameDuration = duration;
         for (const entry of entries) timestamps.set(entry.tick, entry);
@@ -694,7 +699,7 @@
     function restartStatsWindow() {
       if (!statsPanel) return;
       statsWindow = statsSnapshot(performance.now());
-      statsPanel.textContent = '正在收集当前播放段的统计…';
+      statsPanel.textContent = t('statsCollecting');
     }
 
     function setStats(enabled) {
@@ -725,7 +730,7 @@
     function updateStats(now) {
       if (!statsPanel || !profile) return;
       if (!enabled()) {
-        const message = '增强帧统计等待原视频正常播放…';
+        const message = t('statsWaiting');
         if (statsPanel.textContent !== message) statsPanel.textContent = message;
         return;
       }
@@ -746,24 +751,24 @@
       const ids = new Set(transport.map(row => row.packetId));
       const host = profile.serverSends.filter(([packetId]) => ids.has(packetId));
       const latest = capture.at(-1);
-      const input = latest?.format === 'NV12' ? `NV12 ${latest.sharedReadback ? '共享缓冲' : '普通缓冲'}` : latest?.format;
+      const input = latest?.format === 'NV12' ? t(latest.sharedReadback ? 'statsSharedNv12' : 'statsRegularNv12') : latest?.format;
       const sourceInterval = frameInterval();
       const sourceFps = sourceInterval ? (1000 / sourceInterval).toFixed(1) : '—';
       const positive = value => value >= 0 ? value : undefined;
       const outputDrops = change('outputDrops');
-      const picture = outputVisible ? '增强画面' : '原画面';
+      const picture = outputVisible ? t('statsEnhanced') : t('statsOriginal');
       const ms = (rows, sample) => p95(rows.map(sample));
       statsPanel.textContent = [
-        `${sourceWidth}×${sourceHeight} · ISOLATED 双 WebSocket · HEVC/MSE · ${picture}`,
-        `源帧率估算 ${sourceFps} FPS · 发送 ${fps('sent')} · Host 接纳 ${fps('accepted')} FPS`,
-        `增强帧回调 ${fps('drawn')} FPS${input ? ` · 上行 ${input}` : ''}`,
-        `近 ${elapsed.toFixed(1)} 秒 · 源回调漏采 ${change('missed')} · 队列丢弃 ${change('queueDrops')} · Chrome 回显丢帧 ${outputDrops >= 0 ? outputDrops : '—'}`,
-        '近 5 秒 P95（ms，跨进程为估算）',
-        `已发送帧读回 ${ms(capture, row => row.copyMs)} · 上行到 Host 收齐 ${ms(transport, row => positive(row.hostReceivedAt - row.uploadSocketAt))}`,
-        `Host 输入排队 ${ms(host, row => row[3])} · GPU 上传＋VFG ${ms(transport, row => row.vfgMs)}`,
-        `转色＋编码 / 帧组 ${ms(transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0))} · Host 下行排队 ${ms(transport, row => positive(row.backendQueueMs))}`,
-        `Host 开始下发→网页 ${ms(transport, row => positive(row.receiveSocketAt - row.hostSendAt))} · 网页→MSE 写入完成 ${ms(render, row => positive(row.receiveToAppendMs))}`,
-        `源回调→预计呈现 ${ms(render, row => positive(row.captureToDisplayMs))}`,
+        t('statsPipeline', sourceWidth, sourceHeight, picture),
+        t('statsSource', sourceFps, fps('sent'), fps('accepted')),
+        input ? t('statsOutputWithInput', fps('drawn'), input) : t('statsOutput', fps('drawn')),
+        t('statsDrops', elapsed.toFixed(1), change('missed'), change('queueDrops'), outputDrops >= 0 ? outputDrops : '—'),
+        t('statsP95'),
+        t('statsReadbackUpload', ms(capture, row => row.copyMs), ms(transport, row => positive(row.hostReceivedAt - row.uploadSocketAt))),
+        t('statsHostVfg', ms(host, row => row[3]), ms(transport, row => row.vfgMs)),
+        t('statsEncodeQueue', ms(transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0)), ms(transport, row => positive(row.backendQueueMs))),
+        t('statsDownloadAppend', ms(transport, row => positive(row.receiveSocketAt - row.hostSendAt)), ms(render, row => positive(row.receiveToAppendMs))),
+        t('statsDisplayLatency', ms(render, row => positive(row.captureToDisplayMs))),
       ].join('\n');
       statsWindow = current;
     }
@@ -776,7 +781,7 @@
       }
     };
 
-    function stop(message = '已恢复原始画面。') {
+    function stop(message = t('sourceRestored')) {
       if (!active) return;
       active = false;
       status = message;
@@ -841,12 +846,12 @@
       output = undefined;
       oldOutput?.dispose();
       clearTimeout(setupTimer);
-      setupTimer = setTimeout(() => failEnhancement('VFG 分辨率初始化超时，已恢复原视频。'), 18000);
-      status = `正在初始化 ${sourceWidth}×${sourceHeight} VFG…`;
+      setupTimer = setTimeout(() => failEnhancement(t('resolutionSetupTimeout')), 18000);
+      status = t('resolutionSetup', sourceWidth, sourceHeight);
       try {
         stream.send(JSON.stringify({ type: 'configure', width, height, generation }));
       } catch {
-        failEnhancement('向本机帧后台发送 VFG 配置失败，已保留原视频。');
+        failEnhancement(t('configureSendFailed'));
       }
     }
 
@@ -930,8 +935,8 @@
     }
 
     function renderStatus() {
-      if (presentation === 'original') return '当前全屏或画中画方式正在使用原画面，退出后继续增强。';
-      if (output && !outputVisible && !video.paused) return '正在等待首个增强画面或播放器恢复…';
+      if (presentation === 'original') return t('presentationOriginal');
+      if (output && !outputVisible && !video.paused) return t('presentationWaiting');
       return status;
     }
 
@@ -1077,7 +1082,7 @@
       }
       if (video.mediaKeys) {
         retained?.close();
-        return stop('受保护视频不支持读取画面。');
+        return stop(t('sourceProtectedStop'));
       }
       const pts = metadata.mediaTime * 1000;
       if (!retained) counters.captured++;
@@ -1130,7 +1135,7 @@
         const begin = measure ? performance.now() : 0;
         decoded = frame = retained ?? new VideoFrame(video, { timestamp: Math.round(pts * 1000) });
         const wrapped = measure ? performance.now() : 0;
-        if (nativeHdr(frame)) throw Error('源视频已是 HDR，已保留原视频。');
+        if (nativeHdr(frame)) throw new LocalizedError(t('sourceAlreadyHdr'));
         let rect = frame.visibleRect;
         if (rect.width !== inputWidth || rect.height !== inputHeight) {
           if (!padding) padding = new OffscreenCanvas(inputWidth, inputHeight);
@@ -1284,7 +1289,7 @@
           statsPanel?.style.setProperty('visibility', 'hidden', 'important');
           detachVideo();
         }
-        if (now - missingSince > 10000) return stop('未找到重建后的可读播放器，已停止增强。');
+        if (now - missingSince > 10000) return stop(t('sourceReplacementMissing'));
         if (discover) {
           const replacement = inspectVideos(limits, true).video;
           if (replacement) replaceVideo(replacement);
@@ -1309,7 +1314,7 @@
           if ('accepted' in configuration) {
             const input = pendingAdmissions.shift();
             if (!input || !Number.isFinite(configuration.accepted) || Math.abs(input.pts - configuration.accepted * 1000) > .001) {
-              throw Error('本机帧后台的上行确认顺序异常。');
+              throw new LocalizedError(t('admissionOrderInvalid'));
             }
             if (input.epoch === epoch) counters.accepted++;
             drainCapture();
@@ -1322,10 +1327,10 @@
             }
             return;
           }
-          if (configuration.error) throw new Error(configuration.error);
+          if (configuration.errorCode || configuration.error) throw hostError(configuration);
           if (configuration.generation !== generation || configuration.inputWidth !== width || configuration.inputHeight !== height) return;
           if (configuration.pixelFormat !== 'hevc-lossless' || configuration.asyncUplink !== true) {
-            throw Error('本机帧协议不匹配，请更新后台。');
+            throw new LocalizedError(t('frameProtocolMismatch'));
           }
           settings = configuration;
           outputVideo.width = sourceWidth;
@@ -1347,7 +1352,8 @@
               decodeMs: metadata.processingDuration * 1000, receiveToAppendMs: entry.appendedAt - entry.receivedAt,
               appendToDisplayMs: display - entry.appendedAt, bufferLeadMs: entry.bufferLeadMs, receiveToDisplayMs: display - entry.receivedAt,
               captureToDisplayMs: display - entry.capturedAt, presentedFrames: metadata.presentedFrames });
-          }, error => failEnhancement(`HEVC 回显失败（${error.message}）当前继续播放原视频。`), () => {
+          }, error => failEnhancement(error instanceof LocalizedError ? t('msePlaybackFailedWithReason', error.message) :
+            userMessage(error, 'msePlaybackFailed')), () => {
             if (width * height >= 3840 * 2160) return 'direct4k';
             const interval = frameInterval();
             if (interval <= 20) return 'lowLatency';
@@ -1357,13 +1363,13 @@
           }, drainCapture);
           updateProfiling();
           restartStatsWindow();
-          status = '实时 VFG 无损 HEVC 回显已就绪。';
+          status = t('framePlaybackReady');
           configuring = false;
           clearTimeout(setupTimer);
           outputVideo.dataset.ready = 'true';
           report();
         } catch (error) {
-          failEnhancement(error.message);
+          failEnhancement(sentences(userMessage(error, 'frameReplyFailed'), t('videoRetained')));
         }
         return;
       }
@@ -1371,10 +1377,10 @@
       if (!input) return;
       const expected = input.previous ? 2 : 1;
       const prefixSize = 32;
-      if (data.byteLength <= prefixSize + 24) return stop('本机 HEVC 片段格式异常。');
+      if (data.byteLength <= prefixSize + 24) return stop(t('hevcFragmentInvalid'));
       const header = new DataView(data);
       const count = header.getUint32(prefixSize, true);
-      if (count !== expected) return stop('本机帧回复数量异常。');
+      if (count !== expected) return stop(t('frameCountUnexpected'));
       pending.shift();
       if (input.epoch !== epoch || configuring || !output) return drainCapture();
       const receivedAt = performance.now();
@@ -1424,7 +1430,7 @@
       const failure = failEnhancement(error.message);
       if (error.handshake) lastHandshakeFailure = { sessionId: connection.sessionId, failure };
     };
-    setupTimer = setTimeout(() => failEnhancement('本机帧后台启动超时，已保留原视频。'), 18000);
+    setupTimer = setTimeout(() => failEnhancement(t('hostStartupTimeout')), 18000);
     const events = { signal: listeners.signal };
     const invalidateGeometry = () => { checkGeometry = true; };
     const resizeObserver = new ResizeObserver(invalidateGeometry);
@@ -1434,7 +1440,7 @@
       for (const event of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'emptied', 'waiting', 'ratechange', 'enterpictureinpicture', 'leavepictureinpicture']) {
         video.addEventListener(event, reset, scoped);
       }
-      video.addEventListener('encrypted', () => stop('受保护视频不支持读取画面。'), scoped);
+      video.addEventListener('encrypted', () => stop(t('sourceProtectedStop')), scoped);
       resizeObserver.observe(video);
       frameTicket = video.requestVideoFrameCallback(capture);
     }
@@ -1483,11 +1489,11 @@
     if (message.type === 'webvfg-frame-embeds') return reply(visibleEmbeds());
     if (message.type === 'webvfg-frame-inspect') {
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
-      if (cors?.pending()) return reply({ canStart: false, canStop: false, status: '正在检测跨域媒体能否读取，并检查续播进度…' });
+      if (cors?.pending()) return reply({ canStart: false, canStop: false, status: t('sourceCorsChecking') });
       const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting } = inspectVideos(message.limits, message.playingOnly, message.retryFailed);
       return reply({ canStart: !!video && !reason, canStop: false,
         score, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting,
-        status: reason || `找到 ${video.videoWidth}×${video.videoHeight} 视频。` });
+        status: reason || t('sourceVideoFound', video.videoWidth, video.videoHeight) });
     }
     if (message.type === 'webvfg-frame-loopback') {
       void loopbackState().then(reply);
@@ -1539,14 +1545,15 @@
         lastHandshakeFailure = undefined;
         session = start(video, message);
         enhancementFailures.delete(video);
-        status = '正在初始化本机 VFG 和 HEVC…';
-        void session.connect().then(() => reply({ status }), error => reply({ error: error.message, handshake: error.handshake }));
+        status = t('hostInitializing');
+        void session.connect().then(() => reply({ status }), error =>
+          reply({ error: userMessage(error, 'playerStartFailed'), handshake: error.handshake }));
         return true;
       } catch (error) {
-        return reply({ error: error.message });
+        return reply({ error: userMessage(error, 'playerStartFailed') });
       }
     }
-    if (message.type === 'webvfg-frame-start') return reply({ error: '该播放器已经在增强。' });
+    if (message.type === 'webvfg-frame-start') return reply({ error: t('sourceAlreadyEnhancing') });
     if (message.type === 'webvfg-frame-stop') reply({ status });
   });
 })();

@@ -1,0 +1,1039 @@
+{
+  "admissionOrderInvalid": {
+    "message": "本机帧后台的上行确认顺序异常。"
+  },
+  "browserSocketBlocked": {
+    "message": "Chrome 客户端拦截了此连接（$arg1$）。请检查请求拦截扩展或 DevTools 的网络请求屏蔽规则，放行 Web VFG 的本机 WebSocket 后重试。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "configureSendFailed": {
+    "message": "向本机帧后台发送 VFG 配置失败，已保留原视频。"
+  },
+  "connectionStopped": {
+    "message": "已停止连接本机帧后台。"
+  },
+  "corsAutoPatch": {
+    "message": "正在自动为当前视频补充 CORS 响应头并试读。"
+  },
+  "corsAutoplayBlocked": {
+    "message": "Chrome 阻止了原播放器的自动续播。"
+  },
+  "corsCheckFailed": {
+    "message": "无法检查当前地址的 CORS 兼容性。原播放器继续播放。"
+  },
+  "corsCheckingAddress": {
+    "message": "正在检测当前地址的 CORS 兼容性。"
+  },
+  "corsLaterFramesBlocked": {
+    "message": "播放中 Chrome 拒绝读取后续画面。"
+  },
+  "corsMediaChanged": {
+    "message": "播放器更换了媒体。"
+  },
+  "corsMediaLoadFailed": {
+    "message": "媒体加载失败。"
+  },
+  "corsModeAlreadySet": {
+    "message": "播放器已设置 CORS 模式，Chrome 仍拒绝读取画面。已保留原视频。"
+  },
+  "corsModeChanged": {
+    "message": "媒体加载方式已改变。"
+  },
+  "corsNeedsCdnPermission": {
+    "message": "需要授权访问当前视频的 CDN，当前继续播放原视频。"
+  },
+  "corsPatchFailed": {
+    "message": "未能为当前视频启用 CORS 补头。当前继续播放原视频。"
+  },
+  "corsPatchTesting": {
+    "message": "已为当前视频补充 CORS 响应头，正在试读。"
+  },
+  "corsPermissionsMissing": {
+    "message": "Chrome 未授予播放器和视频 CDN 的访问权限。当前继续播放原视频。"
+  },
+  "corsPlayManually": {
+    "message": "请在原播放器点播放。"
+  },
+  "corsPlaybackFailed": {
+    "message": "按 CORS 加载时播放失败。"
+  },
+  "corsPlaybackRestored": {
+    "message": "已恢复原播放方式。"
+  },
+  "corsProbesFailed": {
+    "message": "匿名和带凭据的 CORS 测试均未取得可读画面。原播放器继续播放。"
+  },
+  "corsReloadFailed": {
+    "message": "原播放器用 CORS 重载或恢复进度失败。"
+  },
+  "corsReloadUnreadable": {
+    "message": "原播放器重载后，Chrome 仍拒绝读取画面。"
+  },
+  "corsRestoreFailed": {
+    "message": "原播放器也未能恢复，请重新播放。"
+  },
+  "corsResumeFailed": {
+    "message": "无法恢复媒体进度。"
+  },
+  "corsRuleFailed": {
+    "message": "Chrome 未能建立媒体精确规则。当前继续播放原视频。"
+  },
+  "corsSourceCannotReload": {
+    "message": "Chrome 拒绝读取此播放器的流，无法用原地址重载。当前播放原视频。"
+  },
+  "corsSourceMissing": {
+    "message": "Chrome 拒绝读取画面，未找到可确认的当前视频地址。已保留原视频。"
+  },
+  "corsUrlNotScoped": {
+    "message": "当前地址无法限定为单个跨域视频。"
+  },
+  "extensionDescription": {
+    "message": "Windows 上基于 NVIDIA RTX 的 Chrome 网页视频实时插帧扩展，保留原播放器音频和控件。"
+  },
+  "extensionName": {
+    "message": "Web VFG · 网页视频插帧"
+  },
+  "followEmbeddedPermission": {
+    "message": "等待授权检测嵌入播放器。当前继续播放原视频。"
+  },
+  "followEnhanceFirst": {
+    "message": "请先点击「$arg1$」。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "followWaiting": {
+    "message": "正在等待可读取的视频。"
+  },
+  "followWhenReady": {
+    "message": "视频就绪后继续，等待期间播放原视频。"
+  },
+  "frameCountUnexpected": {
+    "message": "本机帧回复数量异常。"
+  },
+  "framePlaybackReady": {
+    "message": "实时 VFG 无损 HEVC 回显已就绪。"
+  },
+  "frameProtocolMismatch": {
+    "message": "本机帧协议不匹配，请更新后台。"
+  },
+  "frameReplyFailed": {
+    "message": "无法处理本机后台的回复。"
+  },
+  "handshakeExpired": {
+    "message": "本机后台拒绝了握手，连接票据已过期。"
+  },
+  "handshakeHeaderTooLarge": {
+    "message": "本机后台收到的握手报头过长。"
+  },
+  "handshakeInvalidTicket": {
+    "message": "本机后台拒绝了握手，连接票据无效。"
+  },
+  "handshakeInvalidUpgrade": {
+    "message": "本机后台收到的请求缺少有效的 WebSocket 升级头。"
+  },
+  "handshakeNotReceived": {
+    "message": "本机后台未识别出与当前会话匹配的 WebSocket 握手。"
+  },
+  "handshakeOriginMismatch": {
+    "message": "本机后台拒绝了握手，网页来源与当前播放器不符。"
+  },
+  "handshakeOutOfOrder": {
+    "message": "本机后台拒绝了握手，两条连接的建立顺序不符。"
+  },
+  "handshakeUnreadable": {
+    "message": "本机后台收到本次握手请求，未能读完或解析 HTTP 报头。"
+  },
+  "handshakeValidated": {
+    "message": "本机后台已通过握手校验，连接在完成前中断。"
+  },
+  "hevcFragmentInvalid": {
+    "message": "本机 HEVC 片段格式异常。"
+  },
+  "hlsChildPlaylist": {
+    "message": "HLS 子清单"
+  },
+  "hlsEmptyBody": {
+    "message": "响应没有正文。"
+  },
+  "hlsEncryptionUnsupported": {
+    "message": "HLS 清单声明了不支持的加密方式。"
+  },
+  "hlsEntriesIncomplete": {
+    "message": "$arg1$的媒体条目不完整。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsEntryUrlMissing": {
+    "message": "$arg1$中的媒体条目缺少地址。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsHeaderMissing": {
+    "message": "$arg1$响应缺少 #EXTM3U。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsHtmlBody": {
+    "message": "返回 HTML 页面。"
+  },
+  "hlsHttpError": {
+    "message": "$arg1$返回 HTTP $arg2$。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "hlsInvalidBody": {
+    "message": "正文读取失败或编码无效。"
+  },
+  "hlsInvalidTrack": {
+    "message": "$arg1$中的初始化分片或音视频轨道缺少有效地址。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsKeyOtherOrigin": {
+    "message": "密钥位于独立来源，请由密钥服务器允许播放器来源。"
+  },
+  "hlsKeyRuleInstallFailed": {
+    "message": "Chrome 未能安装当前视频的精确密钥规则。"
+  },
+  "hlsLiveUnsupported": {
+    "message": "HLS 清单仍在更新，无法为点播分片生成临时规则。"
+  },
+  "hlsMasterPlaylist": {
+    "message": "HLS 入口清单"
+  },
+  "hlsMediaKeyConflict": {
+    "message": "HLS 媒体与密钥声明使用了同一个地址。"
+  },
+  "hlsNetworkError": {
+    "message": "请求失败，未收到 HTTP 响应。"
+  },
+  "hlsNoSegments": {
+    "message": "HLS 清单中没有可确认的媒体分片。"
+  },
+  "hlsOtherOrigin": {
+    "message": "HLS 子清单、初始化分片或媒体分片来自另一个来源。"
+  },
+  "hlsOversizeBody": {
+    "message": "正文超过 512 KiB。"
+  },
+  "hlsParseFailed": {
+    "message": "扩展未能处理 HLS 清单。"
+  },
+  "hlsPartialBody": {
+    "message": "仅返回了部分内容（HTTP 206）。"
+  },
+  "hlsPlaylistKeyConflict": {
+    "message": "HLS 清单与密钥声明使用了同一个地址。"
+  },
+  "hlsReadError": {
+    "message": "$arg1$$arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "hlsReadFailed": {
+    "message": "读取失败。"
+  },
+  "hlsRedirect": {
+    "message": "请求发生重定向，无法确认重定向后的清单地址。"
+  },
+  "hlsRetryDenied": {
+    "message": "$arg1$在播放器页面重试后仍返回 HTTP 403。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRetryNetworkFailed": {
+    "message": "$arg1$的后台请求返回 HTTP 403，播放器页面也无法读取。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRetryNotSent": {
+    "message": "$arg1$的后台请求返回 HTTP 403，未能在播放器页面完成重试。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRuleInstallFailed": {
+    "message": "Chrome 未能安装 HLS 精确分片规则。"
+  },
+  "hlsRulesExceeded": {
+    "message": "HLS 分片和子清单超过 Chrome 会话的 $arg1$ 条附加规则上限。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsTimeout": {
+    "message": "读取超时。"
+  },
+  "hlsUnexpectedUrl": {
+    "message": "$arg1$包含未关联到媒体条目的地址。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsUrlUnsupported": {
+    "message": "HLS 清单中有无法精确匹配的地址。"
+  },
+  "hlsVariableUrl": {
+    "message": "HLS 清单使用了变量地址。"
+  },
+  "hostBusy": {
+    "message": "本机后台正在处理另一个会话，当前继续播放原视频。"
+  },
+  "hostConnectFailed": {
+    "message": "无法连接本机后台，请双击安装包里的 Install-Web-VFG.cmd 完成安装。"
+  },
+  "hostFrameProcessingFailed": {
+    "message": "本机后台处理视频帧失败。请重新加载视频后重试。"
+  },
+  "hostInitializationFailed": {
+    "message": "本机后台无法初始化 NVIDIA 插帧或 HEVC 编码。请检查显卡驱动和 NVIDIA 运行库。"
+  },
+  "hostInitializing": {
+    "message": "正在初始化本机 VFG 和 HEVC…"
+  },
+  "hostInvalidConfiguration": {
+    "message": "本机后台不支持当前插帧配置。请将扩展和本机后台更新为同一版本后重试。"
+  },
+  "hostInvalidFrame": {
+    "message": "本机后台无法读取源帧。请重新加载视频后重试。"
+  },
+  "hostInvalidRequest": {
+    "message": "本机后台拒绝了请求。请刷新播放器所在页面后重试。"
+  },
+  "hostRequestFailed": {
+    "message": "本机后台未能完成请求。请重新打开扩展后重试。"
+  },
+  "hostRequestTimeout": {
+    "message": "本机后台未响应，请重新打开扩展。"
+  },
+  "hostRuntimeMissing": {
+    "message": "本机安装缺少插帧组件。请完整解压发行 ZIP，然后运行 Install-Web-VFG.cmd。"
+  },
+  "hostStartupTimeout": {
+    "message": "本机帧后台启动超时，已保留原视频。"
+  },
+  "hostUnknownError": {
+    "message": "本机后台发生错误。请重新打开扩展后重试。"
+  },
+  "hostWorkerTimeout": {
+    "message": "本机 NVIDIA 插帧超时。请重试增强。"
+  },
+  "languageTag": {
+    "message": "zh-CN"
+  },
+  "loopbackDenied": {
+    "message": "请在 Chrome 站点设置中允许 $arg1$ 的回环网络访问。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackDocumentChanged": {
+    "message": "播放器文档已变化，正在重新检测。"
+  },
+  "loopbackEmbeddedOrigin": {
+    "message": "播放器来自 $arg1$。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackInsecure": {
+    "message": "Chrome 将 $arg1$ 的播放器视为不安全上下文。请尝试通过 HTTPS 打开。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackOpenEmbedded": {
+    "message": "可尝试在独立标签页打开嵌入播放器。"
+  },
+  "loopbackPolicyBlocked": {
+    "message": "网页权限策略禁止 $arg1$ 访问回环网络。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "loopbackPrepareFailed": {
+    "message": "本机后台未能准备回环检测，请重新加载扩展后再试。"
+  },
+  "loopbackProbeExpired": {
+    "message": "本机后台的回环检测已失效，请重试。"
+  },
+  "loopbackProbeNotDelivered": {
+    "message": "播放器文档已变化，回环授权请求未送达，请重试。"
+  },
+  "loopbackPrompt": {
+    "message": "点击「$arg1$」，按 Chrome 提示允许 $arg2$ 访问此设备。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "loopbackPromptTimeout": {
+    "message": "Chrome 回环授权请求已超时。请查看地址栏的权限提示，或打开站点设置。"
+  },
+  "loopbackStillPrompt": {
+    "message": "未能连通本机后台，Chrome 回环权限仍为「询问」。请查看地址栏的权限提示，或打开站点设置。"
+  },
+  "loopbackUnavailable": {
+    "message": "当前播放器无法访问回环网络。当前继续播放原视频。"
+  },
+  "loopbackUnsupported": {
+    "message": "当前 Chrome 无法查询回环网络权限。"
+  },
+  "loopbackUpdateBoth": {
+    "message": "请将本机后台和扩展一起更新到同一版本，再重试回环授权。"
+  },
+  "loopbackWrongResponse": {
+    "message": "回环检测收到的响应与本机后台不符。请确认本机后台版本后重试。"
+  },
+  "missingSockets": {
+    "message": "本机后台缺少双 WebSocket 连接信息，请更新后台。"
+  },
+  "mseBacklog": {
+    "message": "MSE 回显积压。"
+  },
+  "mseCspBlocked": {
+    "message": "网页 CSP 的 media-src 禁止 HEVC 回显使用的 blob 地址"
+  },
+  "mseDecodeFailed": {
+    "message": "Chrome HEVC 解码失败。"
+  },
+  "msePlaybackFailed": {
+    "message": "HEVC 回显失败，当前继续播放原视频。"
+  },
+  "msePlaybackFailedWithReason": {
+    "message": "HEVC 回显失败（$arg1$）当前继续播放原视频。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "mseRejectedFragment": {
+    "message": "MSE 拒绝 HEVC 片段。"
+  },
+  "mseUnsupported": {
+    "message": "Chrome 不支持无损 HEVC Main MSE 回显。"
+  },
+  "operationUnsupported": {
+    "message": "不支持的操作。"
+  },
+  "outputSocketLabel": {
+    "message": "HEVC 回传"
+  },
+  "pageUnavailable": {
+    "message": "页面不可用。"
+  },
+  "pageVideoUnavailable": {
+    "message": "此页面无法检测网页视频。"
+  },
+  "patchedProbeFailed": {
+    "message": "补充 CORS 响应头后仍无法读取画面。"
+  },
+  "playerChangedDetecting": {
+    "message": "播放器已变化，正在重新检测。"
+  },
+  "playerChangedRetry": {
+    "message": "当前视频已变化，请重新检测。"
+  },
+  "playerChangedStartRetry": {
+    "message": "播放器已改变，请重试。"
+  },
+  "playerDocumentUnavailable": {
+    "message": "无法检查当前播放器。请刷新页面并确认 Chrome 已允许 Web VFG 访问本站。"
+  },
+  "playerStartFailed": {
+    "message": "无法启动增强，请刷新页面后重试。"
+  },
+  "popupActionFailed": {
+    "message": "操作失败，请重新打开扩展后重试。"
+  },
+  "popupAnotherTab": {
+    "message": "另一个标签页正在增强。检测到当前视频后会自动接管。"
+  },
+  "popupAuthorizeEmbedded": {
+    "message": "授权检测嵌入视频"
+  },
+  "popupAutoDisabled": {
+    "message": "自动增强已关闭"
+  },
+  "popupAutoEnabled": {
+    "message": "自动增强已开启"
+  },
+  "popupAutoEnhance": {
+    "message": "自动检测并增强"
+  },
+  "popupCdnPermissionDenied": {
+    "message": "未授权访问当前视频的 CDN，原视频继续播放。"
+  },
+  "popupEmbeddedDetected": {
+    "message": "检测到可见的跨域嵌入框架。请先授权检测播放器。"
+  },
+  "popupEmbeddedPermissionDenied": {
+    "message": "未授权嵌入播放器站点，当前继续播放原视频。"
+  },
+  "popupEnhanceVideo": {
+    "message": "增强当前视频"
+  },
+  "popupFindingVideo": {
+    "message": "正在查找 HTML 视频…"
+  },
+  "popupFrameRateLimit": {
+    "message": "源帧率上限"
+  },
+  "popupLoadingSettings": {
+    "message": "正在读取设置…"
+  },
+  "popupNoReadableVideo": {
+    "message": "未找到可读取的网页视频。"
+  },
+  "popupNoTab": {
+    "message": "没有可用的 Chrome 标签页。"
+  },
+  "popupOpenSiteSettings": {
+    "message": "打开 Chrome 站点设置"
+  },
+  "popupPageRestricted": {
+    "message": "Chrome 不允许在此页面读取视频。"
+  },
+  "popupPipeline": {
+    "message": "异步取帧 · RTX 插帧 · 无损 HEVC 回显"
+  },
+  "popupPlayerChanged": {
+    "message": "检测到播放器变更，可切换到当前视频。"
+  },
+  "popupResolutionLimit": {
+    "message": "源分辨率上限"
+  },
+  "popupRestoreVideo": {
+    "message": "关闭并恢复原视频"
+  },
+  "popupRetryVideo": {
+    "message": "重试增强"
+  },
+  "popupShowStats": {
+    "message": "在视频上显示性能统计"
+  },
+  "popupSourceLimits": {
+    "message": "开启阈值"
+  },
+  "popupSwitchVideo": {
+    "message": "切换并增强"
+  },
+  "popupWaitingLoopback": {
+    "message": "正在等待 Chrome 回环网络授权。当前继续播放原视频。"
+  },
+  "popupWorkerUnavailable": {
+    "message": "扩展后台未响应。"
+  },
+  "presentationOriginal": {
+    "message": "当前全屏或画中画方式正在使用原画面，退出后继续增强。"
+  },
+  "presentationWaiting": {
+    "message": "正在等待首个增强画面或播放器恢复…"
+  },
+  "probeChromeError": {
+    "message": "Chrome 报告 $arg1$。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeCorsLoadFailed": {
+    "message": "Chrome 已收到带允许来源的响应，但无法将其加载为视频（MediaError 4）。"
+  },
+  "probeDecodeFailed": {
+    "message": "Chrome 无法解码视频（MediaError 3）。"
+  },
+  "probeEncrypted": {
+    "message": "试读遇到受保护的视频。"
+  },
+  "probeEncryptedHls": {
+    "message": "加密 HLS 试读失败，请检查密钥请求的 HTTP 状态与 CORS 响应。"
+  },
+  "probeFrameUnreadable": {
+    "message": "视频已加载，但未能读取解码帧。"
+  },
+  "probeHlsLoadFailed": {
+    "message": "Chrome 收到了 HLS 入口响应，但未能完成清单或分片的加载（MediaError 4）。"
+  },
+  "probeHttpError": {
+    "message": "媒体服务器返回 HTTP $arg1$。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeInvalidRange": {
+    "message": "媒体服务器返回了不完整的 HTTP 206 分段信息。"
+  },
+  "probeKeyError": {
+    "message": "Chrome 未能读取 HLS 密钥（$arg1$）。密钥请求依赖站点的访问权限与 CORS 响应。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeKeyHttpError": {
+    "message": "HLS 密钥服务器返回 HTTP $arg1$。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeKeyMissingOrigin": {
+    "message": "HLS 密钥响应缺少 Access-Control-Allow-Origin，Chrome 无法读取密钥。"
+  },
+  "probeMediaLoadFailed": {
+    "message": "Chrome 未能加载此媒体（MediaError 4）。"
+  },
+  "probeNoFrames": {
+    "message": "试读未取得可用画面。"
+  },
+  "probeNoResponse": {
+    "message": "未观察到这个地址的有效媒体响应。"
+  },
+  "probeNonMedia": {
+    "message": "Chrome 收到了 $arg1$ 响应，试读未取得视频。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeOtherCredentials": {
+    "message": "媒体已有凭据 CORS 响应头，扩展未改写该响应。"
+  },
+  "probeOtherOrigin": {
+    "message": "媒体已返回不同的 CORS 来源，扩展保留了原响应头。"
+  },
+  "probeRedirect": {
+    "message": "媒体返回 HTTP $arg1$ 重定向，规则只匹配原地址。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "probeSeekUnreadable": {
+    "message": "视频已加载，但未能读取当前播放位置。"
+  },
+  "probeTimedOut": {
+    "message": "等待可读媒体数据超时。"
+  },
+  "resolutionSetup": {
+    "message": "正在初始化 $arg1$×$arg2$ VFG…",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "resolutionSetupTimeout": {
+    "message": "VFG 分辨率初始化超时，已恢复原视频。"
+  },
+  "ruleHlsBudget": {
+    "message": "$arg1$需要 $arg2$ 条规则，Chrome 会话规则仅剩 $arg3$ 条。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "ruleHlsKeys": {
+    "message": "HLS 密钥"
+  },
+  "ruleHlsRegexBudget": {
+    "message": "HLS 地址需要 $arg1$ 条正则规则，Chrome 会话正则规则仅剩 $arg2$ 条。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "ruleHlsSegments": {
+    "message": "HLS 分片和子清单"
+  },
+  "ruleMediaUrlUnsupported": {
+    "message": "Chrome 无法精确匹配其中一个媒体地址。"
+  },
+  "sentencePair": {
+    "message": "$first$$second$",
+    "placeholders": {
+      "first": {
+        "content": "$1"
+      },
+      "second": {
+        "content": "$2"
+      }
+    }
+  },
+  "socketCannotConnect": {
+    "message": "无法发起连接"
+  },
+  "socketClosed": {
+    "message": "连接已关闭，关闭码 $arg1$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "socketConnectionError": {
+    "message": "连接出错"
+  },
+  "socketFailure": {
+    "message": "$arg1$ WebSocket $arg2$（127.0.0.1:$arg3$）。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "socketHandshakeClosed": {
+    "message": "握手期间连接关闭，关闭码 $arg1$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "socketHandshakeFailed": {
+    "message": "握手失败"
+  },
+  "socketHandshakeTimeout": {
+    "message": "握手超时"
+  },
+  "socketInitialFailure": {
+    "message": "$arg1$ WebSocket $arg2$（127.0.0.1:$arg3$），已保留原视频。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "socketProbeDenied": {
+    "message": "Chrome 当前拒绝该播放器访问回环网络。"
+  },
+  "socketProbeFailed": {
+    "message": "同一端口的 HTTP 回环探测也未成功。"
+  },
+  "socketProbePrompt": {
+    "message": "Chrome 当前将该播放器的回环网络权限设为「询问」。"
+  },
+  "socketProbeReachable": {
+    "message": "同一端口的 HTTP 回环探测成功。"
+  },
+  "socketProbeTimedOut": {
+    "message": "同一端口的 HTTP 回环探测超时。"
+  },
+  "socketProbeUnexpected": {
+    "message": "同一端口的 HTTP 回环探测响应未通过后台校验。"
+  },
+  "sourceAlreadyEnhancing": {
+    "message": "该播放器已经在增强。"
+  },
+  "sourceAlreadyHdr": {
+    "message": "源视频已是 HDR，已保留原视频。"
+  },
+  "sourceCadencePending": {
+    "message": "正在检测源视频帧率，请以 1× 播放。"
+  },
+  "sourceCorsChecking": {
+    "message": "正在检测跨域媒体能否读取，并检查续播进度…"
+  },
+  "sourceCrossOriginBlocked": {
+    "message": "Chrome 不允许读取此视频的跨域画面，已保留原视频。"
+  },
+  "sourceDimensionsPending": {
+    "message": "请先播放视频，等待解码尺寸就绪。"
+  },
+  "sourceFrameRateExceeded": {
+    "message": "当前源视频超过 $arg1$ FPS，播放原画面。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "sourceFramesPending": {
+    "message": "请先播放视频，等待解码画面就绪。"
+  },
+  "sourceLimitsInvalid": {
+    "message": "请选择有效的开启阈值。"
+  },
+  "sourceLoadFailed": {
+    "message": "播放器无法加载原视频。"
+  },
+  "sourceNoVisibleVideo": {
+    "message": "此页面没有可访问的可见 HTML 视频。"
+  },
+  "sourceProtected": {
+    "message": "当前视频受保护，无法读取画面。"
+  },
+  "sourceProtectedStop": {
+    "message": "受保护视频不支持读取画面。"
+  },
+  "sourceReadFailed": {
+    "message": "无法读取解码帧，已保留原视频。"
+  },
+  "sourceReplacementMissing": {
+    "message": "未找到重建后的可读播放器，已停止增强。"
+  },
+  "sourceResolutionExceeded": {
+    "message": "当前视频超过 $arg1$×$arg2$，播放原画面。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "sourceRestored": {
+    "message": "已恢复原始画面。"
+  },
+  "sourceVideoFound": {
+    "message": "找到 $arg1$×$arg2$ 视频。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "sourceWaitingPlayback": {
+    "message": "正在等待视频以 1× 播放。"
+  },
+  "statsCollecting": {
+    "message": "正在收集当前播放段的统计…"
+  },
+  "statsDisplayLatency": {
+    "message": "源回调→预计呈现 $arg1$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "statsDownloadAppend": {
+    "message": "Host 开始下发→网页 $arg1$ · 网页→MSE 写入完成 $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsDrops": {
+    "message": "近 $arg1$ 秒 · 源回调漏采 $arg2$ · 队列丢弃 $arg3$ · Chrome 回显丢帧 $arg4$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      },
+      "arg4": {
+        "content": "$4"
+      }
+    }
+  },
+  "statsEncodeQueue": {
+    "message": "转色＋编码 / 帧组 $arg1$ · Host 下行排队 $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsEnhanced": {
+    "message": "增强画面"
+  },
+  "statsHostVfg": {
+    "message": "Host 输入排队 $arg1$ · GPU 上传＋VFG $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsOriginal": {
+    "message": "原画面"
+  },
+  "statsOutput": {
+    "message": "增强帧回调 $arg1$ FPS",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "statsOutputWithInput": {
+    "message": "增强帧回调 $arg1$ FPS · 上行 $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsP95": {
+    "message": "近 5 秒 P95（ms，跨进程为估算）"
+  },
+  "statsPipeline": {
+    "message": "$arg1$×$arg2$ · ISOLATED 双 WebSocket · HEVC/MSE · $arg3$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "statsReadbackUpload": {
+    "message": "已发送帧读回 $arg1$ · 上行到 Host 收齐 $arg2$",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      }
+    }
+  },
+  "statsRegularNv12": {
+    "message": "NV12 普通缓冲"
+  },
+  "statsSharedNv12": {
+    "message": "NV12 共享缓冲"
+  },
+  "statsSource": {
+    "message": "源帧率估算 $arg1$ FPS · 发送 $arg2$ FPS · Host 接纳 $arg3$ FPS",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      },
+      "arg2": {
+        "content": "$2"
+      },
+      "arg3": {
+        "content": "$3"
+      }
+    }
+  },
+  "statsWaiting": {
+    "message": "增强帧统计等待原视频正常播放…"
+  },
+  "uploadSocketLabel": {
+    "message": "源帧上传"
+  },
+  "videoContinues": {
+    "message": "当前继续播放原视频。"
+  },
+  "videoRetained": {
+    "message": "已保留原视频。"
+  }
+}

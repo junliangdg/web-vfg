@@ -1,7 +1,7 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <meta charset="utf-8">
-<title>Web VFG · 网页视频插帧</title>
+<title data-i18n="extensionName">Web VFG</title>
 <style>
   body { width: 310px; padding: 10px; font: 14px system-ui; }
   label, input { display: block; width: 100%; box-sizing: border-box; }
@@ -13,11 +13,11 @@
   button { margin-right: 5px; }
 </style>
 <div id="options">
-  <p>异步取帧 · RTX 插帧 · 无损 HEVC 回显</p>
-  <p id="enabled-state">正在读取设置…</p>
+  <p data-i18n="popupPipeline"></p>
+  <p id="enabled-state" data-i18n="popupLoadingSettings"></p>
   <fieldset id="source-limits" disabled>
-    <legend>开启阈值</legend>
-    <label>源分辨率上限
+    <legend data-i18n="popupSourceLimits"></legend>
+    <label><span data-i18n="popupResolutionLimit"></span>
       <select name="resolution">
         <option value="720">720P</option>
         <option value="1080">1080P</option>
@@ -25,7 +25,7 @@
         <option value="2160">2160P</option>
       </select>
     </label>
-    <label>源帧率上限
+    <label><span data-i18n="popupFrameRateLimit"></span>
       <select name="frameRate">
         <option value="24">24 FPS</option>
         <option value="30">30 FPS</option>
@@ -34,10 +34,11 @@
       </select>
     </label>
   </fieldset>
-  <label><input type="checkbox" id="stats">在视频上显示性能统计</label>
+  <label><input type="checkbox" id="stats"><span data-i18n="popupShowStats"></span></label>
 </div>
-<button id="start" disabled>增强当前视频</button><button id="restore" disabled>关闭并恢复原视频</button>
-<p id="status" role="status">正在查找 HTML 视频…</p>
-<button id="loopback-settings" type="button" hidden>打开 Chrome 站点设置</button>
+<button id="start" data-i18n="popupEnhanceVideo" disabled></button><button id="restore" data-i18n="popupRestoreVideo" disabled></button>
+<p id="status" data-i18n="popupFindingVideo" role="status"></p>
+<button id="loopback-settings" type="button" data-i18n="popupOpenSiteSettings" hidden></button>
+<script src="i18n.js"></script>
 <script src="popup.js"></script>
 </html>

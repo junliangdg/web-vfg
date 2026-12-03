@@ -1,11 +1,12 @@
 (() => {
   if (globalThis.webVfgMediaCors) return;
+  const { t, sentences } = globalThis.webVfgI18n;
   const owned = new WeakMap();
   const attempted = new WeakMap();
   const patchVideos = new WeakMap();
   const encryptedProbe = Symbol();
-  const corsProbesFailed = '匿名和带凭据的 CORS 测试均未取得可读画面。原播放器继续播放。';
-  const patchedProbeFailed = '补充 CORS 响应头后仍无法读取画面。';
+  const corsProbesFailed = t('corsProbesFailed');
+  const patchedProbeFailed = t('patchedProbeFailed');
   let repair;
   let patched;
 
@@ -72,10 +73,10 @@
       }
       function changed(event) {
         if (signal.aborted) return finish(signal.reason);
-        if (!stillCurrent()) return finish(Error('播放器更换了媒体。'));
+        if (!stillCurrent()) return finish(Error(t('corsMediaChanged')));
         if (event?.type === 'encrypted') return finish(encryptedProbe);
         if (video.error || mediaError(event, video, address)) {
-          return finish(Error('媒体加载失败。'));
+          return finish(Error(t('corsMediaLoadFailed')));
         }
         if (condition()) finish();
       }
@@ -93,12 +94,12 @@
     const wait = condition => waitForMedia(video, address, condition, signal, current);
     video.load();
     await wait(() => video.readyState >= HTMLMediaElement.HAVE_METADATA);
-    if (video.currentSrc !== address.href) throw Error('播放器更换了媒体。');
+    if (video.currentSrc !== address.href) throw Error(t('corsMediaChanged'));
     video.playbackRate = rate;
     if (Math.abs(video.currentTime - time) > 0.1) {
       video.currentTime = time;
       await wait(() => !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
-      if (Math.abs(video.currentTime - time) > 0.5) throw Error('无法恢复媒体进度。');
+      if (Math.abs(video.currentTime - time) > 0.5) throw Error(t('corsResumeFailed'));
     }
     if (playing) {
       const resume = video.play();
@@ -152,10 +153,10 @@
       entry.listeners.abort();
       pinSource(video, entry);
       await reload(state, AbortSignal.any([entry.rollback.signal, AbortSignal.timeout(8000)]));
-      return '已恢复原播放方式。';
+      return t('corsPlaybackRestored');
     } catch (error) {
       if (owned.get(video) !== entry) return '';
-      return error.name === 'NotAllowedError' ? '请在原播放器点播放。' : '原播放器也未能恢复，请重新播放。';
+      return error.name === 'NotAllowedError' ? t('corsPlayManually') : t('corsRestoreFailed');
     } finally {
       release(video, entry);
     }
@@ -182,11 +183,11 @@
 
   function retryInfo(video, allowRetry) {
     if (video.srcObject || video.currentSrc?.startsWith('blob:')) {
-      return { reason: 'Chrome 拒绝读取此播放器的流，无法用原地址重载。当前播放原视频。' };
+      return { reason: t('corsSourceCannotReload') };
     }
     const { address, multiple } = mediaAddress(video, video.currentSrc);
-    if (!address || !video.currentSrc) return { reason: 'Chrome 拒绝读取画面，未找到可确认的当前视频地址。已保留原视频。' };
-    if (video.crossOrigin !== null) return { reason: '播放器已设置 CORS 模式，Chrome 仍拒绝读取画面。已保留原视频。' };
+    if (!address || !video.currentSrc) return { reason: t('corsSourceMissing') };
+    if (video.crossOrigin !== null) return { reason: t('corsModeAlreadySet') };
     const previous = previousFailure(video);
     if (previous && !allowRetry) {
       const canPatch = (previous === corsProbesFailed || previous.startsWith(patchedProbeFailed)) && address.protocol === 'https:' && !address.hash &&
@@ -259,7 +260,7 @@
         state = stateOf(video, address);
         entry = apply(video, address, multiple, mode, ruleToken);
         await reload(state, AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]));
-        if (controller.signal.aborted || video.crossOrigin !== mode) throw Error('媒体加载方式已改变。');
+        if (controller.signal.aborted || video.crossOrigin !== mode) throw Error(t('corsModeChanged'));
         new VideoFrame(video, { timestamp: 0 }).close();
         attempted.get(video)?.delete(address.href);
         unpinSource(video, entry);
@@ -267,16 +268,16 @@
         return;
       }
       if (!controller.signal.aborted && current()) {
-        rememberAttempt(video, address, ruleToken ? `${patchedProbeFailed}${detail || ''}原播放器继续播放。` : corsProbesFailed);
+        rememberAttempt(video, address, ruleToken ? sentences(patchedProbeFailed, detail, t('videoContinues')) : corsProbesFailed);
       }
     } catch (error) {
       if (!entry) {
-        if (!controller.signal.aborted && current()) rememberAttempt(video, address, '无法检查当前地址的 CORS 兼容性。原播放器继续播放。');
+        if (!controller.signal.aborted && current()) rememberAttempt(video, address, t('corsCheckFailed'));
       } else if (!controller.signal.aborted && owned.get(video) === entry) {
-        const reason = error.name === 'SecurityError' ? '原播放器重载后，Chrome 仍拒绝读取画面。' :
-          error.name === 'NotAllowedError' ? 'Chrome 阻止了原播放器的自动续播。' : '原播放器用 CORS 重载或恢复进度失败。';
+        const reason = error.name === 'SecurityError' ? t('corsReloadUnreadable') :
+          error.name === 'NotAllowedError' ? t('corsAutoplayBlocked') : t('corsReloadFailed');
         const outcome = await restore(state, entry);
-        if (outcome) rememberAttempt(video, address, reason + outcome);
+        if (outcome) rememberAttempt(video, address, sentences(reason, outcome));
         return;
       }
       if (entry) await restore(state, entry);
@@ -294,13 +295,13 @@
     let playing = !video.paused || video.autoplay;
     let opening = video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA;
     function disarm() { clearTimeout(timer); timer = undefined; }
-    function fallback(reason = '按 CORS 加载时播放失败。') {
+    function fallback(reason = t('corsPlaybackFailed')) {
       if (video.currentSrc && video.currentSrc !== address.href) {
         release(video, entry);
         return;
       }
       void restore({ ...stateOf(video, address), playing }, entry).then(outcome => {
-        if (outcome) rememberAttempt(video, address, reason + outcome);
+        if (outcome) rememberAttempt(video, address, sentences(reason, outcome));
       });
     }
     function arm() {
@@ -323,7 +324,7 @@
       if (mediaError(event, video, address)) fallback();
     }, options);
     video.addEventListener('encrypted', () => fallback(), options);
-    entry.unreadable = () => fallback('播放中 Chrome 拒绝读取后续画面。');
+    entry.unreadable = () => fallback(t('corsLaterFramesBlocked'));
     if (entry.ruleToken) {
       const checkSource = setInterval(() => {
         if (!video.isConnected || !mediaAddress(video, address.href).address ||

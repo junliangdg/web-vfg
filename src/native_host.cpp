@@ -42,6 +42,16 @@ constexpr std::size_t handshakeHeaderLimit = 64 * 1024;
 constexpr std::string_view uploadPrefix = "/frames?ticket=";
 constexpr std::string_view outputPrefix = "/output?ticket=";
 
+class HostError : public std::runtime_error {
+public:
+    HostError(std::string_view code, const char* diagnostic) : std::runtime_error(diagnostic), code(code) {}
+    const std::string_view code;
+};
+
+json::object errorReply(std::string_view code, std::string_view diagnostic) {
+    return {{"errorCode", code}, {"error", diagnostic}};
+}
+
 double milliseconds(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
 }
@@ -197,11 +207,11 @@ public:
         const auto buffer = input.buffer.data();
         const auto data = static_cast<const std::uint8_t*>(buffer.data());
         if (input.text) {
-            if (buffer.size() > 256) throw std::runtime_error("Invalid frame configuration.");
+            if (buffer.size() > 256) throw HostError("invalid_configuration", "Frame configuration is too large.");
             return configure({reinterpret_cast<const char*>(data), buffer.size()});
         }
         if (!muxer_ || buffer.size() < inputHeaderSize)
-            throw std::runtime_error("Expected a configured video frame.");
+            throw HostError("invalid_frame", "Expected a configured video frame.");
         const std::span packet{data, buffer.size()};
         const auto flags = load<std::uint32_t>(packet, 0);
         const auto pts = load<double>(packet, 4);
@@ -210,7 +220,7 @@ public:
         const auto pixels = packet.subspan(inputHeaderSize);
         if ((flags & ~11U) || (nv12 && i420) || !std::isfinite(pts) || std::abs(pts) > 1e9 ||
             pixels.size() != pixelCount_ * (nv12 || i420 ? 3 : 8) / 2)
-            throw std::runtime_error("Invalid video frame format or size.");
+            throw HostError("invalid_frame", "Invalid video frame format or size.");
 
         const auto start = Clock::now();
         worker_.copyPixels(pixels);
@@ -262,10 +272,15 @@ public:
 
 private:
     Output configure(std::string_view message) {
-        const auto config = parseObject(message);
+        boost::system::error_code parseError;
+        const auto data = json::parse(message, parseError, {}, {.max_depth = 8});
+        if (parseError || !data.is_object())
+            throw HostError("invalid_configuration", "Expected a JSON frame configuration object.");
+        const auto& config = data.as_object();
         if (string(config, "type") == "profile") {
             const auto enabled = config.if_contains("enabled");
-            if (!enabled || !enabled->is_bool()) throw std::runtime_error("Invalid profiling configuration.");
+            if (!enabled || !enabled->is_bool())
+                throw HostError("invalid_configuration", "Invalid profiling configuration.");
             profiling_ = enabled->as_bool();
             return {};
         }
@@ -275,7 +290,7 @@ private:
         if (string(config, "type") != "configure" || width < 2 || height < 2 ||
             std::max(width, height) > maxLongEdge || std::min(width, height) > maxShortEdge ||
             width % 2 || height % 2 || generation < 1 || generation > INT32_MAX)
-            throw std::runtime_error("Unsupported VFG frame dimensions.");
+            throw HostError("invalid_configuration", "Invalid VFG frame configuration or unsupported dimensions.");
         auto sequence = worker_.start(root_, static_cast<unsigned>(width), static_cast<unsigned>(height));
         muxer_.emplace(static_cast<unsigned>(width), static_cast<unsigned>(height), sequence);
         pixelCount_ = static_cast<std::size_t>(width * height);
@@ -490,10 +505,11 @@ private:
         deadline_.expires_after(input->text ? 18s : 3s);
         const auto self = shared_from_this();
         deadline_.async_wait([self](beast::error_code error) {
-            if (!error) self->fail("The NVIDIA frame worker timed out.");
+            if (!error) self->fail("worker_timeout", "The NVIDIA frame worker timed out.");
         });
         asio::post(workers_, [self, input] {
             Output output;
+            std::string_view errorCode;
             std::string error;
             try {
                 output = self->processor_.process(*input, [self](double pts) {
@@ -502,16 +518,20 @@ private:
                         if (!self->closedFlag_ && !self->failing_) self->acknowledge(pts);
                     });
                 });
+            } catch (const HostError& failure) {
+                errorCode = failure.code;
+                error = failure.what();
             } catch (const std::exception& failure) {
+                errorCode = input->text ? "initialization_failed" : "frame_processing_failed";
                 error = failure.what();
             }
             input->buffer.consume(input->buffer.size());
             asio::post(self->network_,
-                [self, input, output = std::move(output), error = std::move(error)]() mutable {
+                [self, input, output = std::move(output), errorCode, error = std::move(error)]() mutable {
                     if (self->closedFlag_ || self->failing_) return;
                     self->deadline_.cancel();
                     self->processing_ = false;
-                    if (!error.empty()) return self->fail(error);
+                    if (!errorCode.empty()) return self->fail(errorCode, error);
                     self->spare_.push_back(input);
                     if (!output.text.empty() || !output.bytes.empty()) self->send(std::move(output));
                     self->schedule();
@@ -605,7 +625,7 @@ private:
         schedule();
     }
 
-    void fail(std::string_view error) {
+    void fail(std::string_view code, std::string_view diagnostic) {
         if (closedFlag_ || failing_) return;
         failing_ = true;
         processor_.cancel();
@@ -614,7 +634,7 @@ private:
         deadline_.async_wait([self = shared_from_this()](beast::error_code waitError) {
             if (!waitError) self->close();
         });
-        sendJson({{"error", error}});
+        sendJson(errorReply(code, diagnostic));
     }
 
     FrameSocket socket_;
@@ -682,8 +702,10 @@ public:
             json::object reply;
             try {
                 reply = control(message);
+            } catch (const HostError& error) {
+                reply = errorReply(error.code, error.what());
             } catch (const std::exception& error) {
-                reply = {{"error", error.what()}};
+                reply = errorReply("native_request_failed", error.what());
             }
             const auto requestId = message.if_contains("requestId");
             reply["requestId"] = requestId ? *requestId : json::value(nullptr);
@@ -760,18 +782,18 @@ private:
         }
         if (action == "permission") {
             const auto origin = string(message, "origin");
-            if (!pageOrigin(origin)) throw std::runtime_error("Invalid video document.");
+            if (!pageOrigin(origin)) throw HostError("invalid_request", "Invalid video document.");
             const bool receiveOnly = string(message, "endpoint") == "output";
             if (permissionProbes_.size() == 16) permissionProbes_.erase(permissionProbes_.begin());
             const auto& probe = permissionProbes_.emplace_back(std::string(origin), randomHex(), randomHex(), Clock::now() + 70s,
                 receiveOnly);
             return {{"ticket", probe.ticket}, {"proof", probe.proof}, {"probePort", receiveOnly ? outputPort_ : port_}};
         }
-        if (action != "start") throw std::runtime_error("Invalid native command.");
+        if (action != "start") throw HostError("invalid_request", "Invalid native command.");
         const auto origin = string(message, "origin");
         const auto owner = string(message, "owner");
         if (!pageOrigin(origin) || owner.empty() || owner.size() > 128)
-            throw std::runtime_error("Invalid video document.");
+            throw HostError("invalid_request", "Invalid video document.");
         if (session_) {
             if (!session_->connection && session_->owner == owner && session_->origin == origin)
                 return connectionDetails();
@@ -955,8 +977,9 @@ int wmain(int argc, wchar_t** argv) {
             !std::filesystem::is_regular_file(root / L"build/sdk-cache/nvvfx/libs/nvVFXVideoFrameGeneration.dll")) {
             if (const auto message = readNative()) {
                 const auto id = message->if_contains("requestId");
-                writeNative({{"requestId", id ? *id : json::value(nullptr)},
-                             {"error", "缺少 vfg-frames 或 NVIDIA VFG 运行库，请检查本机安装。"}});
+                auto reply = errorReply("runtime_missing", "vfg-frames.exe or the NVIDIA VFG runtime is missing.");
+                reply["requestId"] = id ? *id : json::value(nullptr);
+                writeNative(reply);
             }
             return 1;
         }

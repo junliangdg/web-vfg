@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "148",
-  "name": "Web VFG · 网页视频插帧",
+  "name": "__MSG_extensionName__",
+  "default_locale": "en",
   "version": "@PROJECT_VERSION@",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4zdPEtSDs7kP5IlCa48YMnpY+xMf3XOp2c9pNyrjlprLiit3y69gU2OepVb0mnBiKrCLrMNLBXg2Kq6ec0RbUHv140sip6hpWD5mQMQ1u0xaJKCLEsd1h0n1ju5K9A5QBvRxpKDuvm9dnDL9MTCsKudnv4duSQLGIp2d8wAO29H5lk4IgedDHCdBuJ7QVuErNSpogh0L3iOTHTtFxB6zxzweKnf4kvwzSKqEpQllA+knjjBsD8HC7HuSfO/G8wZ9bmMzcpIX85grkxZEO/N+UJl4BnoY8/IjSYXgPWCPzVF3x+pLcGdN/SeTQJki+iWklJUOZrRwtjrk72Pp5e/CqQIDAQAB",
-  "description": "Windows 上基于 NVIDIA RTX 的 Chrome 网页视频实时插帧扩展，保留原播放器音频和控件。",
+  "description": "__MSG_extensionDescription__",
   "permissions": ["activeTab", "scripting", "nativeMessaging", "storage", "webNavigation", "webRequest", "declarativeNetRequestWithHostAccess"],
   "host_permissions": ["ws://127.0.0.1/*"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],

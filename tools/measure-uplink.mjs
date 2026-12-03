@@ -370,7 +370,7 @@ ${marker}`);
     })()`), `${name} options`);
     await until(() => evaluate(menu, `document.querySelector(${selector} + ':not(:disabled)')?.value === ${JSON.stringify(value)}`), `saved ${name} threshold`);
   }
-  await until(() => evaluate(menu, "document.querySelector('#start')?.textContent==='增强当前视频' && !document.querySelector('#start').disabled"), 'enhance current video');
+  await until(() => evaluate(menu, "document.querySelector('#start')?.textContent === chrome.i18n.getMessage('popupEnhanceVideo') && !document.querySelector('#start').disabled"), 'enhance current video');
   const selection = await evaluate(menu, `Object.fromEntries([...document.querySelectorAll('input')].map(node=>[node.id,node.checked]))`);
   assert.deepEqual(selection, { stats: false });
   await click(menu, '#start');

@@ -1,3 +1,7 @@
+const { t, LocalizedError, userMessage } = globalThis.webVfgI18n;
+document.documentElement.lang = t('languageTag');
+for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
+
 const startButton = document.querySelector('#start');
 const restoreButton = document.querySelector('#restore');
 const statusText = document.querySelector('#status');
@@ -17,7 +21,7 @@ let actionError;
 
 async function request(message) {
   const result = await chrome.runtime.sendMessage(message);
-  if (!result || result.error) throw Error(result?.error || '扩展后台未响应。');
+  if (!result || result.error) throw new LocalizedError(result?.error || t('popupWorkerUnavailable'));
   return result;
 }
 
@@ -28,14 +32,14 @@ function render() {
   const askLoopback = selection?.loopback?.state === 'prompt';
   const canRetry = selection?.corsFailed || selection?.startFailed;
   const canEnhance = selection?.canStart || selection?.corsRetry || canRetry;
-  enabledState.textContent = enabled ? '自动增强已开启' : '自动增强已关闭';
+  enabledState.textContent = enabled ? t('popupAutoEnabled') : t('popupAutoDisabled');
   limitsFieldset.disabled = busy || !sourceLimits;
   if (sourceLimits && !busy) {
     for (const select of limitSelects) select.value = sourceLimits[select.name];
   }
-  startButton.textContent = selection?.embeddedSite ? '授权检测嵌入视频' :
-    askLoopback ? '增强当前视频' : switching && canEnhance ? '切换并增强' :
-      canRetry ? '重试增强' : canEnhance ? '增强当前视频' : '自动检测并增强';
+  startButton.textContent = selection?.embeddedSite ? t('popupAuthorizeEmbedded') :
+    askLoopback ? t('popupEnhanceVideo') : switching && canEnhance ? t('popupSwitchVideo') :
+      canRetry ? t('popupRetryVideo') : canEnhance ? t('popupEnhanceVideo') : t('popupAutoEnhance');
   startButton.disabled = busy || !active || !/^https?:/.test(tab.url || '') || currentDocument ||
     (active.following && !selection?.embeddedSite && !askLoopback && !canEnhance) ||
     active.loopbackPending || active.state === 'stopping';
@@ -43,12 +47,12 @@ function render() {
   loopbackSettings.hidden = !selection?.loopback?.settingsSite;
   loopbackSettings.disabled = busy;
   statusText.textContent = actionError || (active?.loopbackPending ?
-    '正在等待 Chrome 回环网络授权。当前继续播放原视频。' : selection?.loopback?.status) ||
-    (selection?.embeddedSite && '检测到可见的跨域嵌入框架。请先授权检测播放器。') ||
+    t('popupWaitingLoopback') : selection?.loopback?.status) ||
+    (selection?.embeddedSite && t('popupEmbeddedDetected')) ||
     (active?.following && !currentDocument ? active.followStatus : switching ?
-    currentTab ? '检测到播放器变更，可切换到当前视频。' :
-      '另一个标签页正在增强。检测到当前视频后会自动接管。' :
-    selection?.status || '未找到可读取的网页视频。');
+    currentTab ? t('popupPlayerChanged') :
+      t('popupAnotherTab') :
+    selection?.status || t('popupNoReadableVideo'));
 }
 
 async function refresh() {
@@ -67,7 +71,7 @@ async function refresh() {
   render();
   if (backend.status === 'rejected' || active?.unavailable || page.status === 'rejected') {
     statusText.textContent = actionError || active?.unavailable ||
-      (backend.status === 'rejected' ? backend.reason.message : 'Chrome 不允许在此页面读取视频。');
+      (backend.status === 'rejected' ? userMessage(backend.reason, 'popupWorkerUnavailable') : t('popupPageRestricted'));
   }
 }
 
@@ -79,7 +83,7 @@ async function run(action) {
   try {
     await action();
   } catch (error) {
-    actionError = error.message;
+    actionError = userMessage(error, 'popupActionFailed');
   } finally {
     busy = false;
     await refresh();
@@ -92,7 +96,7 @@ startButton.addEventListener('click', () => run(async () => {
     const { protocol, hostname } = new URL(origin);
     const origins = [...new Set([`${protocol}//${hostname}/*`, mediaPatchSite])];
     if (!await chrome.permissions.request({ origins }).catch(() => false)) {
-      throw Error('未授权访问当前视频的 CDN，原视频继续播放。');
+      throw new LocalizedError(t('popupCdnPermissionDenied'));
     }
     await request({ type: 'patch-cors', tabId: tab.id, documentId, video: patchVideo, mediaSite: mediaPatchSite });
     return;
@@ -107,7 +111,7 @@ startButton.addEventListener('click', () => run(async () => {
     void follow.catch(() => {});
     const origins = [...new Set([`${protocol}//${hostname}/*`, embedded].filter(Boolean))];
     const allowed = await chrome.permissions.request({ origins }).catch(() => false);
-    if (embedded && !allowed) throw Error('未授权嵌入播放器站点，当前继续播放原视频。');
+    if (embedded && !allowed) throw new LocalizedError(t('popupEmbeddedPermissionDenied'));
   }
   if ((await follow).loopbackPending) window.close();
 }));
@@ -123,7 +127,7 @@ loopbackSettings.addEventListener('click', () => {
 
 stats.addEventListener('change', () => {
   if (tab) void request({ type: 'stats', enabled: stats.checked }).catch(error => {
-    statusText.textContent = error.message;
+    statusText.textContent = userMessage(error, 'popupActionFailed');
   });
 });
 
@@ -133,7 +137,7 @@ limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
 
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) throw Error('没有可用的 Chrome 标签页。');
+  if (!tab) throw new LocalizedError(t('popupNoTab'));
   const preferences = await request({ type: 'preferences' });
   enabled = preferences.enabled;
   sourceLimits = preferences.sourceLimits;
@@ -145,4 +149,4 @@ limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
   render();
   await refresh();
   setInterval(refresh, 1600);
-})().catch(error => { statusText.textContent = error.message; });
+})().catch(error => { statusText.textContent = userMessage(error, 'popupActionFailed'); });

@@ -33,7 +33,9 @@ try {
     $runtime = Join-Path $stage 'runtime'
     $extension = Join-Path $stage 'chrome-extension'
     Run 'cmake' '--install' $Build '--config' 'Release' '--prefix' $stage
-    $version = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $extension 'manifest.json') | ConvertFrom-Json).version
+    $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $extension 'manifest.json') | ConvertFrom-Json
+    if ($manifest.default_locale -cne 'en') { throw 'The extension must use English as its default locale.' }
+    $version = $manifest.version
     foreach ($name in 'webvfg-native-host.exe', 'vfg-frames.exe') {
         $nativeVersion = (Get-Item -LiteralPath (Join-Path $stage "build/native-player/Release/$name")).VersionInfo
         if ($nativeVersion.FileVersion -cne $version -or $nativeVersion.ProductVersion -cne $version) {
@@ -50,6 +52,15 @@ try {
     $package = Join-Path $Output $name
     $archive = Join-Path $stage $name
     Compress-Archive -LiteralPath $installer, (Join-Path $stage 'README.md'), $extension, $runtime, (Join-Path $stage 'build') -DestinationPath $archive
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        foreach ($locale in 'en', 'zh_CN') {
+            $entry = $zip.GetEntry("chrome-extension/_locales/$locale/messages.json")
+            if (!$entry -or !$entry.Length) { throw "Missing packaged Chrome locale: $locale" }
+        }
+    } finally {
+        $zip.Dispose()
+    }
     $sha256 = (Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant()
     Move-Item -LiteralPath $archive -Destination $package -Force
     Set-Content -LiteralPath (Join-Path $Output "$name.sha256") -Value "$sha256  $name" -Encoding ascii

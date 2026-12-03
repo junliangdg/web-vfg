@@ -49,6 +49,12 @@ HLS 入口已取得 CORS 响应、Chrome 仍无法完成试读时，扩展解析
 
 试读失败、关闭增强、播放器换源、导航、关闭标签页或撤销权限时移除相应会话规则。Service Worker 重启时移除上一实例留下的会话规则。诊断优先报告实际观察到的 HTTP 状态、重定向、Range 异常或 Chrome 网络错误。`MediaError 4` 表示 Chrome 未能加载该媒体，可结合第一条失败的清单、分片或密钥请求区分原因。[规则清理与诊断](../chrome-extension/worker.js)
 
+## 界面语言与本机诊断
+
+- 扩展支持简体中文和英文，使用 Chrome 的界面语言，缺少对应语言资源时使用英文。扩展名称、描述、弹窗、视频统计、权限提示、失败和恢复提示都使用 Chrome i18n 资源。
+- C++ Host 和 GPU Worker 使用英文诊断。Native Messaging 与 WebSocket 的错误回复提供稳定的 `errorCode` 和英文 `error` 诊断字段。Native Messaging 使用 `runtime_missing`（运行组件缺失）、`invalid_request`（请求无效）和 `native_request_failed`（请求执行失败）。WebSocket 使用 `invalid_configuration`（配置无效）、`invalid_frame`（源帧无效）、`initialization_failed`（初始化失败）、`frame_processing_failed`（处理失败）和 `worker_timeout`（处理超时）。扩展根据错误码显示各语言的操作提示。旧 Host 仅返回 `error` 或收到未知错误码时，扩展显示本地化的通用提示，诊断保留底层信息。
+- Windows 发行 ZIP 保留 `chrome-extension/_locales/en/messages.json` 和 `chrome-extension/_locales/zh_CN/messages.json`，并在构建和发布验证中检查语言资源。
+
 ## 验收与回归
 
 | 场景 | 预期与验证方式 |
@@ -61,6 +67,14 @@ HLS 入口已取得 CORS 响应、Chrome 仍无法完成试读时，扩展解析
 | 像素与绿屏 | 用源码构建的像素校验比较上行与后台收到的 NV12 字节，以及编码前与解码后的 NV12。离线包用彩条样片确认插帧实际生效后继续播 10 秒，并检查第 10 秒的颜色。 |
 | 性能 | 用相同样片、设置和显示刷新率对比源帧接纳率、队列丢帧、各阶段 P95 与 PresentMon 实显。页面帧回调和 Windows 实显分别报告。 |
 | 离线安装 | CI 检查 ZIP 包含两个 C++ 可执行文件和所需 VFG 运行库，并排除 Python 运行时及其依赖。手工升级时重新运行安装入口，并确认 Chrome 注册指向新版 Host。 |
+| 双语界面 | 简体中文和英文环境下分别验证扩展元数据、弹窗、网页状态和关键错误提示。第三种语言使用英文。检查两套资源键和占位符一致，握手及错误分支通过字段判断。 |
+| Host 诊断与语言打包 | 注入已知、未知以及旧版仅有 `error` 的失败响应，验证本地化提示与原画面恢复。检查发行 ZIP 的默认语言与两套资源路径。 |
+
+### 双语功能验证记录
+
+- Chrome 158 加载从 Windows 发行 ZIP 解压的扩展，验证 `zh-CN` 和 `en-US` 的扩展名称、弹窗和带参数的状态文案，并确认 `fr` 和 `zh-TW` 回退英文。两套资源各有 243 条消息，键和占位符一致，ZIP 校验与 SHA-256 均通过。
+- `check-mvp-policy.mjs` 和 `check-frame-pipeline.mjs` 验证两种语言下的握手诊断、已知和未知错误码、旧 Host 的失败响应及停止增强后的恢复。包内 Host 在 Native Messaging 和双 WebSocket 上实测返回英文诊断，覆盖运行组件缺失、无效请求、无效配置、无效源帧和初始化失败。
+- 测试机使用 Intel 核显。RTX 插帧成功后的实播画面和统计叠层尚未实测。
 
 ## 维护约定
 

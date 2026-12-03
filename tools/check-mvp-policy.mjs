@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { extensionContext } from './extension-i18n-fixture.mjs';
 
 const extensionFile = name => readFile(new URL('../chrome-extension/' + name, import.meta.url), 'utf8');
 const event = () => ({ addListener() {} });
@@ -8,7 +9,7 @@ const domain = 'https://video.example';
 
 const frameScript = await extensionFile('frame-player.js');
 const defaultLimits = { longSide: 2560, shortSide: 1440, frameRate: 45 };
-function videoPage(width, height, takingFramesFails = false, cors) {
+function videoPage(width, height, takingFramesFails = false, cors, locale) {
   let onMessage;
   const videos = [];
   const document = { querySelectorAll: () => videos };
@@ -40,9 +41,9 @@ function videoPage(width, height, takingFramesFails = false, cors) {
   }
   const video = new Video(width, height, takingFramesFails);
   videos.push(video);
-  vm.runInNewContext(frameScript, { chrome: { runtime: { onMessage: { addListener: listener => { onMessage = listener; } } } },
+  vm.runInContext(frameScript, extensionContext({ chrome: { runtime: { onMessage: { addListener: listener => { onMessage = listener; } } } },
     location: { origin: domain }, document, window, VideoFrame, HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
-    HTMLVideoElement: Video, webVfgMediaCors: cors });
+    HTMLVideoElement: Video, webVfgMediaCors: cors }, locale));
   return {
     addVideo(width, height) { videos.push(new Video(width, height, false)); },
     inspect(limits = defaultLimits) {
@@ -61,6 +62,13 @@ function videoPage(width, height, takingFramesFails = false, cors) {
       video.events.get('resize')();
     },
   };
+}
+
+for (const locale of ['en-US', 'fr-FR']) {
+  const page = videoPage(1920, 1080, false, undefined, locale);
+  assert.match((await page.inspect()).status, /Detecting the source frame rate/);
+  page.frames(30);
+  assert.equal((await page.inspect()).status, 'Found a 1920×1080 video.');
 }
 
 const fullHd = videoPage(1920, 1080);
@@ -125,7 +133,7 @@ const needsCors = await corsCompatible.inspect();
 assert.equal(needsCors.canStart, false);
 assert.equal(needsCors.corsRetry, true);
 
-const corsContext = vm.createContext({
+const corsContext = extensionContext({
   location: { origin: domain }, URL, document: { querySelectorAll: () => [] },
   MutationObserver: class { observe() {} },
   chrome: { storage: { onChanged: event(), local: { get: async () => ({}) } } },
@@ -159,7 +167,7 @@ const tab = { id: 1, url: domain + '/watch' };
 const popup = 'chrome-extension://example/popup.html';
 const probeHost = { state: 'idle', port: 14200, permissionProbe: true, ticket: 'permission-ticket', proof: 'permission-proof' };
 function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbeds = [], nativeStatus = { state: 'idle' },
-  loopback = 'granted', probe = async () => 'failed', browserError) {
+  loopback = 'granted', probe = async () => 'failed', browserError, locale) {
   let onMessage, onNativeMessage, onSocketError, inspections = 0, wake;
   const frames = [{ frameId: 0, documentId: 'document', url: tab.url }, ...embeddedFrames];
   const messages = [], nativeActions = [];
@@ -193,7 +201,9 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
           onSocketError({ tabId: tab.id, url: endpoint, error: 'net::ERR_ABORTED' });
           onSocketError({ tabId: tab.id + 1, url: endpoint, error: 'net::ERR_CONNECTION_REFUSED' });
           onSocketError({ tabId: tab.id, url: `${endpoint}stale`, error: 'net::ERR_CONNECTION_REFUSED' });
-          return { handshake: 'upload', error: '源帧上传 WebSocket 握手失败，已保留原视频。' };
+          return { handshake: { stage: 'upload', summary: chrome.i18n.getMessage('socketFailure',
+            [chrome.i18n.getMessage('uploadSocketLabel'), chrome.i18n.getMessage('socketHandshakeFailed'), message.direct.port]) },
+          error: chrome.i18n.getMessage('videoRetained') };
         }
         return inspectedVideos[documentId];
       } },
@@ -208,7 +218,7 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
     permissions: { contains: async ({ origins }) => origins.every(origin => allowed === true || allowed?.has?.(origin)),
       onAdded: event(), onRemoved: event() },
   };
-  vm.runInNewContext(workerScript, { chrome, URL, clearTimeout() {}, setTimeout() {} });
+  vm.runInContext(workerScript, extensionContext({ chrome, URL, clearTimeout() {}, setTimeout() {} }, locale));
   return {
     messages,
     nativeActions,
@@ -379,16 +389,35 @@ const insecurePermission = (await insecure.send('inspect')()).loopback;
 assert.match(insecurePermission.status, /不安全上下文.*HTTPS/);
 assert.equal(insecurePermission.settingsSite, undefined);
 
-const browserBlocked = worker(true, [], { document: { canStart: true } }, [], {
-  ...probeHost, probePort: probeHost.port, sessionId: 'test-session', directTicket: 'upload-ticket',
-  outputPort: 14201, outputTicket: 'output-ticket', upload: 'not-received',
-}, 'granted', undefined, 'net::ERR_BLOCKED_BY_CLIENT');
-await browserBlocked.send('follow')();
-const blockedStatus = (await browserBlocked.send('status')()).followStatus;
-assert.match(blockedStatus, /HTTP 回环探测成功.*net::ERR_BLOCKED_BY_CLIENT.*放行 Web VFG 的本机 WebSocket 后重试.*已保留原视频/);
-assert.doesNotMatch(blockedStatus, /ticket|ERR_ABORTED|ERR_CONNECTION_REFUSED/);
-assert.equal(browserBlocked.messages.filter(message => message.type === 'webvfg-frame-handshake-status').at(-1).status, blockedStatus);
-await browserBlocked.send('stop')();
+for (const [locale, expected] of [
+  ['zh-CN', /HTTP 回环探测成功.*net::ERR_BLOCKED_BY_CLIENT.*放行 Web VFG 的本机 WebSocket 后重试.*已保留原视频/],
+  ['en-US', /handshake failed.*HTTP loopback probe reached the same port.*net::ERR_BLOCKED_BY_CLIENT.*original video keeps playing/],
+]) {
+  const browserBlocked = worker(true, [], { document: { canStart: true } }, [], {
+    ...probeHost, probePort: probeHost.port, sessionId: 'test-session', directTicket: 'upload-ticket',
+    outputPort: 14201, outputTicket: 'output-ticket', upload: 'not-received',
+  }, 'granted', undefined, 'net::ERR_BLOCKED_BY_CLIENT', locale);
+  await browserBlocked.send('follow')();
+  const blockedStatus = (await browserBlocked.send('status')()).followStatus;
+  assert.match(blockedStatus, expected);
+  assert.doesNotMatch(blockedStatus, /ticket|ERR_ABORTED|ERR_CONNECTION_REFUSED/);
+  assert.equal(browserBlocked.messages.filter(message => message.type === 'webvfg-frame-handshake-status').at(-1).status, blockedStatus);
+  await browserBlocked.send('stop')();
+}
+
+const hostDiagnostic = 'Private Host diagnostic for the log';
+for (const [locale, missingRuntime, unknownError] of [
+  ['zh-CN', /本机安装缺少插帧组件.*Install-Web-VFG/, /本机后台发生错误/],
+  ['en-US', /native installation is missing.*Install-Web-VFG/, /native host encountered an error/],
+  ['fr-FR', /native installation is missing.*Install-Web-VFG/, /native host encountered an error/],
+]) {
+  for (const [errorCode, expected] of [['runtime_missing', missingRuntime], ['future_code', unknownError], [undefined, unknownError]]) {
+    const page = worker(true, [], {}, [], { errorCode, error: hostDiagnostic }, 'granted', undefined, undefined, locale);
+    const { unavailable } = await page.send('status')();
+    assert.match(unavailable, expected);
+    assert.doesNotMatch(unavailable, /Private Host diagnostic|future_code/);
+  }
+}
 
 const hlsOrigin = 'https://cdn.example';
 const masterPlaylist = `${hlsOrigin}/stream?token=main`;
@@ -404,7 +433,7 @@ const playlists = new Map([
 const manifestRequests = [];
 const playlistResponses = new Map();
 let installedMediaRules = [];
-const hlsContext = vm.createContext({
+const hlsContext = extensionContext({
   URL, AbortSignal, TextDecoder,
   chrome: {
     runtime: { getURL: name => name, onMessage: event(), onStartup: event(), onInstalled: event() },

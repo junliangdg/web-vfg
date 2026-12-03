@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { isSharedArrayBuffer } from 'node:util/types';
 import vm from 'node:vm';
+import { extensionContext } from './extension-i18n-fixture.mjs';
 
 const script = await readFile(new URL('../chrome-extension/frame-player.js', import.meta.url), 'utf8');
 const flush = () => new Promise(setImmediate);
@@ -9,7 +10,7 @@ const direct = { port: 14200, ticket: 'direct-ticket', outputPort: 14201, output
 const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
 
-function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true } = {}) {
+function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true, locale } = {}) {
   const sockets = [], requests = [], copies = [], copyTargets = [];
   const timers = new Map();
   let now = 0, nextTimer = 0;
@@ -77,8 +78,8 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     clearTimeout(id) { timers.delete(id); }, requestAnimationFrame() {},
     chrome: { runtime: { onMessage: { addListener() {} } } },
   };
-  vm.runInNewContext(script.replace('  chrome.runtime.onMessage.addListener',
-    '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples };\n  chrome.runtime.onMessage.addListener'), context);
+  vm.runInContext(script.replace('  chrome.runtime.onMessage.addListener',
+    '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
   return { ...context.pipeline, sockets, requests, copies, copyTargets, video, document,
     advance: ms => { now += ms; },
     timeout() {
@@ -218,7 +219,8 @@ for (const [stage, fail, expected] of [
   const { connected } = startPage(page);
   const rejected = assert.rejects(connected, error => {
     assert.match(error.message, expected);
-    assert.equal(error.handshake, stage);
+    assert.equal(error.handshake.stage, stage);
+    assert.doesNotMatch(error.handshake.summary, /已保留原视频/);
     return true;
   });
   if (stage === 'output') page.sockets[0].open();
@@ -226,6 +228,24 @@ for (const [stage, fail, expected] of [
   await rejected;
   assert.ok(page.sockets.every(socket => socket.readyState === 3));
   assert.match(page.document.documentElement.dataset.webVfgLastStatus, expected);
+}
+
+for (const [locale, errorCode, expected] of [
+  ['zh-CN', 'invalid_frame', /无法读取源帧.*已保留原视频/],
+  ['en-US', 'initialization_failed', /could not initialize NVIDIA interpolation.*original video keeps playing/],
+  ['fr-FR', 'worker_timeout', /frame worker timed out.*original video keeps playing/],
+  ['en-US', 'future_code', /native host encountered an error.*original video keeps playing/],
+  ['zh-CN', undefined, /本机后台发生错误.*已保留原视频/],
+]) {
+  const page = fixture('granted', { locale });
+  const { connected } = startPage(page);
+  const { output } = configurePage(page);
+  await connected;
+  output.receive({ errorCode, error: 'Private Host diagnostic for the log' });
+  const status = page.document.documentElement.dataset.webVfgLastStatus;
+  assert.match(status, expected);
+  assert.doesNotMatch(status, /Private Host diagnostic|future_code/);
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
 }
 
 const page = fixture();
