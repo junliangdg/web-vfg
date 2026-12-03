@@ -3,6 +3,7 @@
   const { t, sentences, LocalizedError, userMessage, hostError } = globalThis.webVfgI18n;
   globalThis.webVfgFramePlayerInstalled = true;
   const cadenceSampleCount = 10;
+  const readbackTimeoutMs = 3000;
   const sourceCadences = new WeakMap();
   const enhancementFailures = new WeakMap();
   let lastHandshakeFailure;
@@ -322,7 +323,7 @@
   const asyncHevcTargetLeadMs = 43;
   const asyncHevcStartupMs = 19;
   const directQhdLeadMs = 100;
-  const direct4kLeadMs = 110;
+  const adaptive4kMaxLead = .15;
   const frameGroupLimit = 8;
   const readbackConcurrency = 2;
 
@@ -365,6 +366,7 @@
     let readyThrough = 0, frameDuration = 1 / 60, waits = 0, catchUps = 0, lowLead = 0;
     let startupLeadMs = 25;
     let lastAppendAt, sourceJitterMs = 0, jitterHoldUntil = 0;
+    let useAdaptiveBuffer = false, supplyDeficit = 0, recoveryUntil = 0;
     let lastAppended, lastPresented;
     let pendingFragments = 0;
     const bufferLead = () => Math.max(0, readyThrough - element.currentTime);
@@ -425,15 +427,28 @@
       try {
         const now = performance.now();
         const mode = playbackMode();
+        useAdaptiveBuffer = mode === 'direct4k';
         const useLowLatency = (asyncHevcTargetLeadMs || asyncHevcStartupMs) && mode === 'lowLatency';
-        const playbackReserveMs = mode === 'directQhd' ? directQhdLeadMs : mode === 'direct4k' ? direct4kLeadMs : 0;
+        const playbackReserveMs = mode === 'directQhd' ? directQhdLeadMs : 0;
         if (appending) {
           if (shortHistory) {
             const mask = hevcSyncSamples(appending.bytes, appending.entries.length);
             for (const [i, entry] of appending.entries.entries()) if (mask & (1 << i)) syncTimes.push(entry.tick / 90000);
           }
           if (appending.entries[0]?.measured) for (const entry of appending.entries) entry.appendedAt = now;
-          if (useLowLatency && appending.entries.length) {
+          if (useAdaptiveBuffer && appending.entries.length && !appending.beforeReset) {
+            const duration = appending.entries.length * appending.duration;
+            const floor = Math.max(.030, 2 * appending.duration - .001);
+            if (lastAppendAt === undefined) lowLead = Math.min(adaptive4kMaxLead, floor);
+            else {
+              // Closely spaced groups repay the deficit from a late append.
+              const elapsed = Math.min(.2, (now - lastAppendAt) / 1000);
+              supplyDeficit = Math.max(0, supplyDeficit * Math.exp(-elapsed / .25) + elapsed - duration);
+              const decay = now < recoveryUntil ? 0 : elapsed * .018;
+              lowLead = Math.min(adaptive4kMaxLead, Math.max(floor + supplyDeficit, lowLead - decay));
+            }
+            lastAppendAt = now;
+          } else if (useLowLatency && appending.entries.length) {
             if (lastAppendAt !== undefined) {
               const gap = now - lastAppendAt - appending.entries.length * appending.duration * 1000;
               sourceJitterMs = Math.max(0, Math.min(20, gap - 8), sourceJitterMs * 0.97);
@@ -455,7 +470,7 @@
             receivedAt: first.receivedAt, appendStart: first.appendStart, playTick: Math.round(element.currentTime * 90000),
             tailTick: Math.round(readyThrough * 90000), leadMs: bufferLead() * 1000, rate: element.playbackRate });
         }
-        const startupMs = playbackReserveMs || (useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25);
+        const startupMs = useAdaptiveBuffer ? 31 : playbackReserveMs || (useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25);
         const startupLead = Math.max(startupMs / 1000, frameDuration * 2 - 0.001);
         if (anchor !== undefined && !starting && tail >= 0 &&
             anchor + 0.00001 >= bufferStart && readyThrough - anchor >= startupLead) {
@@ -465,6 +480,17 @@
           element.play().catch(error => {
             if (error.name !== 'AbortError' && !disposed) onError(error);
           });
+        } else if (useAdaptiveBuffer && !element.paused && !element.seeking) {
+          const lead = bufferLead();
+          const group = frameDuration * 2;
+          if (lead > lowLead + group && now >= recoveryUntil) {
+            if (element.playbackRate !== 1.02) catchUps++;
+            element.playbackRate = 1.02;
+          } else if (now < recoveryUntil && lead < lowLead - group / 2) {
+            element.playbackRate = .98;
+          } else if (element.playbackRate < 1 || lead <= lowLead + group / 2 || now < recoveryUntil) {
+            element.playbackRate = 1;
+          }
         } else if (!element.paused && !element.seeking) {
           const lead = bufferLead();
           lowLead = (playbackReserveMs || (useLowLatency ? asyncHevcTargetLeadMs : 0)) / 1000;
@@ -496,6 +522,7 @@
       if (entry.measured) {
         entry.bufferLeadMs = bufferLead() * 1000;
         entry.playbackRate = element.playbackRate;
+        if (useAdaptiveBuffer) entry.targetLeadMs = lowLead * 1000;
       }
       onFrame(now, metadata, entry);
     }
@@ -524,7 +551,11 @@
         leadMs: bufferLead() * 1000, queuedSegments: segments.length, appending: appending?.entries[0]?.tick,
         seeking: element.seeking, paused: element.paused, rate: element.playbackRate }));
       if (lowLead && !element.paused && !element.seeking) {
-        jitterHoldUntil = performance.now() + 1500;
+        if (useAdaptiveBuffer && bufferLead() < frameDuration * 2) {
+          const now = performance.now();
+          if (now >= recoveryUntil) lowLead = Math.min(adaptive4kMaxLead, lowLead + frameDuration * 2);
+          recoveryUntil = now + 1500;
+        } else if (!useAdaptiveBuffer) jitterHoldUntil = performance.now() + 1500;
         element.playbackRate = 1;
       }
     }, options);
@@ -551,21 +582,32 @@
         while (timestamps.size > 180) timestamps.delete(timestamps.keys().next().value);
         segments.push({ bytes, entries, duration });
         pendingFragments++;
-        pump();
+        if (pendingFragments === 1) pump();
       },
       reset() {
         element.pause();
         element.playbackRate = 1;
+        // The next source group starts with an IDR. Keep the init and any active append.
+        while (segments.at(-1)?.entries.length) {
+          segments.pop();
+          pendingFragments--;
+        }
+        if (appending) appending.beforeReset = true;
         timestamps.clear();
         anchor = undefined;
         starting = false;
         lastAppendAt = undefined;
         lastAppended = lastPresented = undefined;
         sourceJitterMs = jitterHoldUntil = lowLead = 0;
+        supplyDeficit = recoveryUntil = 0;
       },
       dispose() {
         disposed = true;
         events.abort();
+        segments.length = 0;
+        timestamps.clear();
+        appending = undefined;
+        pendingFragments = 0;
         element.cancelVideoFrameCallback(ticket);
         element.pause();
         element.removeAttribute('src');
@@ -599,11 +641,11 @@
       i420Inputs: 0, inputAllocations: 0, callbackMisses: 0, bufferedFrames: 0, drainedFrames: 0, sendBufferedFrames: 0,
       copyBusyDrops: 0, uplinkCreditDrops: 0, replyCreditDrops: 0, socketBackpressureDrops: 0, expiredDrops: 0,
       uplinkReadbackWaits: 0, asyncNv12Readbacks: 0, asyncNv12Fallbacks: 0 };
-    let active = true, copying = 0, copyDelivery = Promise.resolve();
+    let active = true;
     const nv12Slots = Array.from({ length: readbackConcurrency }, () => ({ busy: false, pixels: undefined }));
     let asyncNv12Unavailable = false;
     let waitingInput;
-    const readyInputs = [];
+    const readbacks = [];
     let readbackRetry;
     let output, settings, frameTicket, animationTicket, epoch = 0, previous, lastDrawn;
     let geometry = '', usable = false, checkGeometry = true, lastGeometryCheck = 0, lastDiscovery = 0;
@@ -614,6 +656,12 @@
     let width, height, sourceWidth = video.videoWidth, sourceHeight = video.videoHeight;
     const inputPrefix = 12;
     const inputBuffers = new Map();
+    function inputPacket(bytes) {
+      const packet = inputBuffers.get(bytes)?.pop();
+      if (packet) return packet;
+      counters.inputAllocations++;
+      return new ArrayBuffer(bytes);
+    }
     const recycleInput = data => {
       const bytes = data.byteLength - inputPrefix;
       if (active && (bytes === width * height * 1.5 || bytes === width * height * 4)) {
@@ -832,7 +880,9 @@
       inputBuffers.clear();
       for (const slot of nv12Slots) slot.pixels = undefined;
       clearWaitingInput();
-      clearReadyInput();
+      discardReadbacks();
+      for (const readback of readbacks) clearTimeout(readback.timeout);
+      pending.length = pendingAdmissions.length = 0;
       show(false);
       report();
       output?.dispose();
@@ -852,7 +902,7 @@
     function reset() {
       epoch++;
       clearWaitingInput();
-      clearReadyInput();
+      discardReadbacks();
       statsEpochAt = performance.now();
       counters.resets++;
       previous = lastDrawn = undefined;
@@ -870,6 +920,7 @@
       width = even(sourceWidth);
       height = even(sourceHeight);
       inputBuffers.clear();
+      for (const slot of nv12Slots) slot.pixels = undefined;
       generation++;
       configuring = true;
       reset();
@@ -1013,8 +1064,22 @@
       waitingInput = undefined;
     }
 
-    function clearReadyInput() {
-      for (const ready of readyInputs.splice(0)) recycleInput(ready.packet);
+    function releaseReadback(ready) {
+      readbacks.splice(readbacks.indexOf(ready), 1);
+      if (ready.slot) ready.slot.busy = false;
+      if (ready.packet) recycleInput(ready.packet);
+    }
+
+    function copyFrame(frame, target, options, ready) {
+      const started = ready.measure ? performance.now() : 0;
+      const readback = frame.copyTo(target, options);
+      if (ready.measure) ready.copyCallMs = performance.now() - started;
+      ready.timeout ??= setTimeout(() => stop(t('frameReadbackTimeout')), readbackTimeoutMs);
+      return readback;
+    }
+
+    function discardReadbacks() {
+      for (const ready of [...readbacks]) if (ready.complete) releaseReadback(ready);
     }
 
     function expired(now) {
@@ -1038,33 +1103,41 @@
     }
 
     function drainCapture(readWaiting = true) {
-      if (!active || (!readyInputs.length && !(readWaiting && waitingInput))) return;
+      if (!active || (!readbacks[0]?.complete && !(readWaiting && waitingInput))) return;
       if (!output || !enabled() || stream.readyState !== WebSocket.OPEN || !sourceAllowed()) {
-        clearReadyInput();
+        discardReadbacks();
         clearWaitingInput();
         return;
       }
       if (video.videoWidth !== sourceWidth || video.videoHeight !== sourceHeight) return configure();
-      while (readyInputs.length) {
-        const ready = readyInputs[0];
+      while (readbacks[0]?.complete) {
+        const ready = readbacks[0];
         if (previous && ready.input.pts <= previous.pts) {
-          recycleInput(readyInputs.shift().packet);
+          releaseReadback(ready);
           continue;
         }
         const blocked = sendBlock();
         if ((ready.blocked || blocked) && expired(ready.input.now)) {
-          recycleInput(readyInputs.shift().packet);
+          releaseReadback(ready);
           countCaptureDrop('expiredDrops');
         } else if (blocked) {
           if (!ready.blocked) counters.sendBufferedFrames++;
           ready.blocked = blocked;
+          if (readbacks[1]?.complete) {
+            releaseReadback(ready);
+            countCaptureDrop(blocked);
+            continue;
+          }
           break;
         } else {
-          sendInput(readyInputs.shift());
-          if (!active) return;
+          try {
+            sendInput(ready);
+          } catch (error) {
+            return stop(frameReadError(error));
+          }
         }
       }
-      if (!active || !readWaiting || !waitingInput || copying >= readbackConcurrency || readyInputs.length) return;
+      if (!active || !readWaiting || !waitingInput || readbacks.length >= readbackConcurrency) return;
       if (waitingInput.readbackUntil > performance.now() && deferReadback()) return retryReadback();
       clearTimeout(readbackRetry);
       readbackRetry = undefined;
@@ -1078,8 +1151,18 @@
       if (submitFrame(now, metadata, frame, wrapped)) counters.drainedFrames++;
     }
 
-    function sendInput({ input, packet, formatFlags, copiedAt, measure, timings }) {
+    function sendInput(ready) {
+      const { input, formatFlags, copiedAt, measure, timings, pixels } = ready;
       try {
+        const packet = ready.packet ??= inputPacket(inputPrefix + pixels.byteLength);
+        if (pixels) {
+          const started = measure ? performance.now() : 0;
+          new Uint8Array(packet, inputPrefix).set(pixels);
+          if (measure) {
+            timings.packMs = performance.now() - started;
+            input.copyMs += timings.packMs;
+          }
+        }
         const interval = frameInterval();
         const adjacent = previous && (interval ? input.pts - previous.pts <= interval * 1.75 : input.pts - previous.pts <= 250) &&
           (input.presented === undefined || previous.presented === undefined || input.presented - previous.presented === 1);
@@ -1098,15 +1181,13 @@
         }
         stream.send(packet);
         if (measure && profile === measure) record(measure.capture, { at: input.now, sourceId: input.id, pts: input.pts,
-          presented: input.presented, captureMs: input.copyMs, sendWaitMs: input.postedAt - (performance.timeOrigin + copiedAt),
+          presented: input.presented, captureMs: input.copyMs, sendWaitMs: input.postedAt - (performance.timeOrigin + copiedAt) - (timings.packMs ?? 0),
           portSendMs: absoluteTime() - input.postedAt, copiedAt, ...timings });
         if (formatFlags === 2) counters.nv12Inputs++;
         if (formatFlags === i420InputFlag) counters.i420Inputs++;
         counters.sent++;
-      } catch (error) {
-        stop(frameReadError(error));
       } finally {
-        if (packet.byteLength) recycleInput(packet);
+        releaseReadback(ready);
       }
     }
 
@@ -1125,7 +1206,7 @@
         retained?.close();
         return;
       }
-      const blocked = copying >= readbackConcurrency ? 'copyBusyDrops' : readyInputs[0]?.blocked;
+      const blocked = readbacks.length >= readbackConcurrency ? 'copyBusyDrops' : undefined;
       const waitToRead = !blocked && !retained && deferReadback();
       if (blocked || waitToRead) {
         if (retained) {
@@ -1159,13 +1240,11 @@
         clearWaitingInput();
       }
       const input = { epoch, pts, now, presented: metadata.presentedFrames, display: metadata.expectedDisplayTime };
-      copying++;
-      const previousCopy = copyDelivery;
-      let releaseCopy;
-      copyDelivery = new Promise(resolve => { releaseCopy = resolve; });
+      const ready = { input, measure: profile };
+      readbacks.push(ready);
       const inputWidth = width, inputHeight = height;
-      const measure = profile;
-      let frame, decoded, packet;
+      const { measure } = ready;
+      let frame, decoded;
       (async () => {
         const begin = measure ? performance.now() : 0;
         decoded = frame = retained ?? new VideoFrame(video, { timestamp: Math.round(pts * 1000) });
@@ -1188,32 +1267,24 @@
           color.fullRange === false && rect.width === inputWidth && rect.height === inputHeight && !(rect.x % 2 || rect.y % 2);
         const nv12 = nativeYuv && frame.format === 'NV12';
         const i420 = nativeYuv && frame.format === 'I420';
-        const bytes = inputPrefix + inputWidth * inputHeight * (nv12 || i420 ? 1.5 : 4);
-        packet = inputBuffers.get(bytes)?.pop();
-        if (!packet) {
-          packet = new ArrayBuffer(bytes);
-          counters.inputAllocations++;
-        }
+        const pixelBytes = inputWidth * inputHeight * (nv12 || i420 ? 1.5 : 4);
         const copyOptions = nv12 || i420 ? undefined : rgbaCopy;
         const copyingAt = measure ? performance.now() : 0;
-        let copyCallMs, copiedAsync = false;
-        const pixels = new Uint8Array(packet, inputPrefix);
+        let copiedAsync = false;
         const slot = nv12 && !asyncNv12Unavailable && nv12Slots.find(candidate => !candidate.busy);
         if (slot) {
           slot.busy = true;
           try {
             // A shared destination lets Chrome complete GPU-backed NV12 readback asynchronously.
-            if (!slot.pixels || slot.pixels.byteLength < pixels.byteLength) {
-              const pages = Math.ceil(pixels.byteLength / 65536);
+            if (!slot.pixels || slot.pixels.byteLength < pixelBytes) {
+              const pages = Math.ceil(pixelBytes / 65536);
               slot.pixels = new Uint8Array(new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true }).buffer);
             }
-            const target = slot.pixels.subarray(0, pixels.byteLength);
-            const started = measure ? performance.now() : 0;
-            const readback = frame.copyTo(target);
-            copyCallMs = measure ? performance.now() - started : undefined;
-            await readback;
+            const target = slot.pixels.subarray(0, pixelBytes);
+            await copyFrame(frame, target, undefined, ready);
             if (!active || input.epoch !== epoch) return;
-            pixels.set(target);
+            ready.slot = slot;
+            ready.pixels = target;
             copiedAsync = true;
             counters.asyncNv12Readbacks++;
           } catch {
@@ -1222,35 +1293,31 @@
             slot.pixels = undefined;
             counters.asyncNv12Fallbacks++;
           } finally {
-            slot.busy = false;
+            if (!copiedAsync) slot.busy = false;
           }
         }
         if (!copiedAsync) {
-          const started = measure ? performance.now() : 0;
-          const readback = frame.copyTo(pixels, copyOptions);
-          copyCallMs = measure ? performance.now() - started : undefined;
-          await readback;
+          ready.packet = inputPacket(inputPrefix + pixelBytes);
+          await copyFrame(frame, new Uint8Array(ready.packet, inputPrefix), copyOptions, ready);
         }
         const copiedAt = performance.now();
         input.copyMs = copiedAt - now;
-        await previousCopy;
         if (!active || input.epoch !== epoch) return;
-        readyInputs.push({ input, packet, copiedAt, measure, formatFlags: nv12 ? 2 : i420 ? i420InputFlag : 0,
-          timings: measure ? { wrapMs: retainedWrapMs ?? wrapped - begin, captureWaitMs: retained ? begin - now : 0,
-            copyStartedAt: copyingAt, copyMs: copiedAt - copyingAt, copyCallMs, sharedReadback: copiedAsync,
-            format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA' } : undefined });
-        packet = undefined;
+        ready.copiedAt = copiedAt;
+        ready.formatFlags = nv12 ? 2 : i420 ? i420InputFlag : 0;
+        if (measure) ready.timings = { wrapMs: retainedWrapMs ?? wrapped - begin, captureWaitMs: retained ? begin - now : 0,
+          copyStartedAt: copyingAt, copyMs: copiedAt - copyingAt, copyCallMs: ready.copyCallMs, sharedReadback: copiedAsync,
+          format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA' };
       })().catch(error => {
         if (input.epoch !== epoch) return;
         if (!decoded && error.name === 'SecurityError') cors?.unreadable(video);
         stop(frameReadError(error));
       }).finally(() => {
-        if (packet?.byteLength) recycleInput(packet);
+        clearTimeout(ready.timeout);
         if (frame !== decoded) frame?.close();
         decoded?.close();
-        copying--;
-        // Keep the chain ordered even when a later readback fails before the previous one completes.
-        void previousCopy.then(releaseCopy);
+        ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;
+        if (!ready.complete) releaseReadback(ready);
         drainCapture();
       });
       return true;
@@ -1391,6 +1458,7 @@
             if (profile && entry.measured) record(profile.mse, { at: now, mediaTime: metadata.mediaTime, tick: entry.tick, sourceId: entry.sourceId,
               capturedAt: entry.capturedAt, receivedAt: entry.receivedAt, appendStart: entry.appendStart, appendedAt: entry.appendedAt,
               presentationTime: metadata.presentationTime, expectedDisplayTime: display, playbackRate: entry.playbackRate,
+              targetLeadMs: entry.targetLeadMs,
               decodeMs: metadata.processingDuration * 1000, receiveToAppendMs: entry.appendedAt - entry.receivedAt,
               appendToDisplayMs: display - entry.appendedAt, bufferLeadMs: entry.bufferLeadMs, receiveToDisplayMs: display - entry.receivedAt,
               captureToDisplayMs: display - entry.capturedAt, presentedFrames: metadata.presentedFrames });

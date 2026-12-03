@@ -69,6 +69,13 @@ if(WEBVFG_PACKAGE)
         install(FILES "${extension_dir}/_locales/${locale}/messages.json" DESTINATION "chrome-extension/_locales/${locale}")
     endforeach()
 else()
+    add_executable(webvfg-frame-echo EXCLUDE_FROM_ALL tools/frame-echo-host.cpp)
+    target_compile_features(webvfg-frame-echo PRIVATE cxx_std_20)
+    target_compile_definitions(webvfg-frame-echo PRIVATE BOOST_ALL_NO_LIB NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_compile_options(webvfg-frame-echo PRIVATE /W4 /permissive- /utf-8 /EHsc /bigobj)
+    target_include_directories(webvfg-frame-echo SYSTEM PRIVATE "${BOOST_ROOT}")
+    target_link_libraries(webvfg-frame-echo PRIVATE ws2_32 mswsock)
+
     target_compile_definitions(vfg-frames PRIVATE WEBVFG_HEVC_PIXEL_CHECK)
     if(WEBVFG_PREPARE_VFX_RUNTIME)
         add_custom_target(webvfg-vfx-runtime

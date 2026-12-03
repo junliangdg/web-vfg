@@ -11,6 +11,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 const [file, presentMon, output, fps = '30'] = process.argv.slice(2);
 const sourceFps = Number(fps);
+const strictCsp = process.env.WEBVFG_BENCH_STRICT_CSP === '1';
 assert.ok(file && presentMon && output,
   'Usage: node tools/measure-uplink.mjs <sample.mp4|YouTube watch URL> <PresentMon.exe> <new-report-dir> [source-fps]');
 assert.ok(Number.isInteger(sourceFps) && sourceFps >= 1 && sourceFps <= 60, 'Use an integer source frame rate up to 60 FPS.');
@@ -52,6 +53,8 @@ const size = youtube ? undefined : (await stat(file)).size;
 const server = youtube ? undefined : createServer((request, response) => {
   if (request.url !== '/sample.mp4') {
     response.setHeader('Content-Type', 'text/html');
+    if (strictCsp) response.setHeader('Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; media-src 'self' blob:; worker-src 'none'; frame-src 'none'; connect-src 'none'");
     return response.end('<!doctype html><title>Web VFG benchmark</title><video controls playsinline src="/sample.mp4" style="display:block;width:960px;height:540px;object-fit:contain"></video>');
   }
   const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range || '');
@@ -247,9 +250,10 @@ try {
     }
     if (deferredSend) {
       const setup = '    let waitingInput;';
-      const drain = '        void previousCopy.then(releaseCopy);\n        drainCapture();';
+      const drain = '        ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;\n        if (!ready.complete) releaseReadback(ready);\n        drainCapture();';
       assert.ok(player.includes(setup) && player.includes(drain));
-      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        void previousCopy.then(releaseCopy);
+      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;
+        if (!ready.complete) releaseReadback(ready);
         if (!globalThis.scheduler) drainCapture();
         else if (!captureDrainPosted) {
           captureDrainPosted = true;
@@ -269,7 +273,7 @@ try {
       assert.match(player, marker);
       player = player.replace(marker, `const asyncHevcStartupMs = ${Number(startupOverride)};`);
     }
-    const send = '    function sendInput({ input, packet, formatFlags, copiedAt, measure, timings }) {';
+    const send = '    function sendInput(ready) {';
     const marker = '        stream.send(packet);';
     if (checkPixels) {
       assert.ok(player.includes(send) && player.includes(marker));
@@ -371,8 +375,8 @@ ${marker}`);
     await until(() => evaluate(menu, `document.querySelector(${selector} + ':not(:disabled)')?.value === ${JSON.stringify(value)}`), `saved ${name} threshold`);
   }
   await until(() => evaluate(menu, "document.querySelector('#start')?.textContent === chrome.i18n.getMessage('popupEnhanceVideo') && !document.querySelector('#start').disabled"), 'enhance current video');
-  const selection = await evaluate(menu, `Object.fromEntries([...document.querySelectorAll('input')].map(node=>[node.id,node.checked]))`);
-  assert.deepEqual(selection, { stats: false });
+  const selection = await evaluate(menu, `({ stats: document.querySelector('#stats')?.value })`);
+  assert.deepEqual(selection, { stats: 'off' });
   await click(menu, '#start');
   await command('Page.bringToFront', {}, session);
   const viewport = await evaluate(session, '[innerWidth, innerHeight]');
@@ -452,7 +456,7 @@ ${marker}`);
   const hashes = checkPixels ? await evaluate(session, `(() => {const data=document.querySelector('[data-web-vfg]').dataset;
     return { input:JSON.parse(data.inputHashes), ticks:JSON.parse(data.outputTicks), output:window.outputHashes };})()`) : undefined;
   await writeFile(join(dir, 'run.json'), JSON.stringify({ version, sourceFps, url, sample: youtube ? url : resolve(file), selection, gpuPid, fromQpc, untilQpc,
-    sourceWindow: youtube ? [16, 24] : undefined, expectedTransport, loopbackPermission,
+    sourceWindow: youtube ? [16, 24] : undefined, expectedTransport, loopbackPermission, strictCsp: strictCsp && !youtube,
     anchor: traceMse ? anchor : undefined, chromeUplinkAnchor: traceChrome ? anchor : undefined, deferredSend, unguardedReadback,
     leadOverride: leadOverride === undefined ? null : Number(leadOverride),
     startupOverride: startupOverride === undefined ? null : Number(startupOverride), media, start, finish }));
@@ -471,10 +475,11 @@ ${marker}`);
   assert.equal(finish.visibility, 'visible');
   assert.ok(start.visible && finish.visible && finish.controls && !finish.muted && finish.audio > start.audio);
   assert.equal(finish.report.counters.nv12Inputs - start.report.counters.nv12Inputs, finish.report.counters.sent - start.report.counters.sent);
-  for (const codec of youtube ? ['hevc'] : ['h264', 'hevc']) {
-    assert.ok(Object.values(media).some(player => player.kVideoDecoderName === 'D3D11VideoDecoder' &&
-      JSON.parse(player.kVideoTracks ?? '[]').some(track => track.codec === codec)), `${codec} must use D3D11 hardware decode`);
-  }
+  const hardwareTracks = Object.values(media).filter(player => player.kVideoDecoderName === 'D3D11VideoDecoder')
+    .flatMap(player => JSON.parse(player.kVideoTracks ?? '[]'));
+  assert.ok(hardwareTracks.some(track => track.codec === 'hevc'), 'HEVC must use D3D11 hardware decode');
+  if (!youtube) assert.ok(hardwareTracks.some(track => ['h264', 'av1'].includes(track.codec)),
+    'The H.264 or AV1 sample must use D3D11 hardware decode');
   const restore = await popup();
   await click(restore, '#restore');
   await command('Page.bringToFront', {}, session);

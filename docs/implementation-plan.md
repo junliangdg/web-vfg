@@ -1,10 +1,10 @@
 # Web VFG 实施计划
 
-> 文中的网页 Worker、iframe 和 Port 路线属于历史试验。现行帧链路及故障行为见[技术设计](web-vfg-design.md)。
+> 现行生产配置见[严格 CSP 下的流水线](#严格-csp-下的端到端高吞吐流水线)，完整行为和恢复规则见[技术设计](web-vfg-design.md)。早期单连接、网页 Worker、iframe 和 Port 路线保留为历史记录。
 
 ## 网页取帧与 HEVC 回显 WebSocket 直连
 
-**状态为已实现。** 本节保留早期单连接直连和中继的方案及 1440p30 实播结果。现行双 WebSocket 直连及后续优化见[流水线设计](frame-pipeline-redesign.md)。
+本节记录早期单连接直连和中继的方案及 1440p30 实播结果。现行双 WebSocket 直连及实测见[流水线设计](frame-pipeline-redesign.md)。
 
 ### 实测依据
 
@@ -62,7 +62,7 @@ Windows 11 和 Chrome 158 上的本机回环测试使用合成二进制数据对
 
 ### 上下行拷贝与读写优化复测
 
-Host 改用最多 256 KiB 的目标缓冲分块收取 WebSocket 消息，收齐后才交给 Worker。下行每组 fMP4 仍对应一条 WebSocket 消息，关闭自动分片并使用 2 MiB TCP 发送缓冲。HEVC NAL 直接写入最终 `mdat`，回填 `trun`，不再复制整个样本区。帧队列上限、码流规格和直连 100 ms 播放缓冲不变。
+当时的 Host 以最多 256 KiB 的目标缓冲分块收取 WebSocket 消息，收齐后才交给 GPU Worker。测试以每组 fMP4 一条 WebSocket 消息下发，关闭自动分片，使用 2 MiB TCP 发送缓冲和 100 ms 播放预留。HEVC NAL 直接写入最终 `mdat` 后回填 `trun`，省去复制整个样本区。现行生产 `/output` 使用 Windows 默认发送缓冲，`/frames` 使用 2 MiB。[生产下行缓冲 A/B](frame-pipeline-redesign.md#生产-vfg-和-hevc-下行发送缓冲-ab)
 
 用默认构建目录的 Host 与扩展、同环境和同一 YouTube 2K30 视频对比直连前后各两轮。接纳及传输取媒体时间 16–24 秒，PresentMon 记录约 10 秒。
 
@@ -271,20 +271,20 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 ## 回显末端自适应缓冲（方案 A）
 
-**状态：计划中，未实现，未实测。**
+本节记录早期针对 1440p30 和高帧率源的滑动分位数及跳帧构想。已采用的生产方案针对 4K，以 MSE 追加后的供帧缺口调整目标，目标上限为 150 ms。1440p30 直连仍使用 100 ms 固定预留。[自适应实现及 A/B](frame-pipeline-redesign.md#自适应-mse-播放缓冲)
 
 ### 依据
 
-[`mseOutput()`](../chrome-extension/frame-player.js#L349) 在[启动时](../chrome-extension/frame-player.js#L418)等缓冲达到 `startupLead` 后才 `play()`。稳态下，[`updateBuffer()`](../chrome-extension/frame-player.js#L428) 在领先量超过 `catchUpAt` 时设 `playbackRate` 为 1.02（directQhd、lowLatency）或 1.06（其余模式），回落到 `stopAt` 后恢复 1.0。
+当时的 `mseOutput()` 在启动时等缓冲达到 `startupLead` 后才 `play()`。稳态下，`updateBuffer()` 在领先量超过 `catchUpAt` 时设 `playbackRate` 为 1.02（`directQhd`、`lowLatency`）或 1.06（其余模式），回落到 `stopAt` 后恢复 1.0。
 
-目标领先量按模式写死：
+当时各模式的领先量配置如下。
 
 | 模式 | 选择条件 | 目标 / 启动领先量 | 抖动估计 |
 | --- | --- | --- | --- |
-| `directQhd` | 直连、2560×1440、帧间隔 31–36 ms | [`directQhdLeadMs`](../chrome-extension/frame-player.js#L347) = 100 ms / 100 ms | 不使用 |
-| `lowLatency` | 帧间隔 ≤20 ms | [`asyncHevcTargetLeadMs`](../chrome-extension/frame-player.js#L345) = 43 ms / `asyncHevcStartupMs` = 19 ms | `sourceJitterMs`、`jitterHoldUntil` |
+| `directQhd` | 直连、2560×1440、帧间隔 31–36 ms | `directQhdLeadMs` = 100 ms / 100 ms | 不使用 |
+| `lowLatency` | 帧间隔 ≤20 ms | `asyncHevcTargetLeadMs` = 43 ms / `asyncHevcStartupMs` = 19 ms | `sourceJitterMs`、`jitterHoldUntil` |
 
-模式由 [`playbackMode` 回调](../chrome-extension/frame-player.js#L1172)按帧间隔和传输方式选择。lowLatency 用 [`sourceJitterMs`](../chrome-extension/frame-player.js#L398) 做指数衰减估计（上限 20 ms），并在 [`waiting`](../chrome-extension/frame-player.js#L479) 后设 `jitterHoldUntil` 保持 1.5 s。directQhd 的 `waiting` 也会设置 `jitterHoldUntil`，但其目标和追帧阈值不使用这两个估计。
+模式由 `playbackMode` 回调按帧间隔和传输方式选择。`lowLatency` 用 `sourceJitterMs` 做指数衰减估计（上限 20 ms），并在 `waiting` 后设 `jitterHoldUntil` 保持 1.5 s。`directQhd` 的 `waiting` 也会设置 `jitterHoldUntil`，其目标和追帧阈值来自固定配置。
 
 MSE `<video>` 由 Chrome 合成线程按 vsync 出帧，不依赖页面主线程。这是保留 MSE 回显的原因。
 
@@ -293,15 +293,15 @@ MSE `<video>` 由 Chrome 合成线程按 vsync 出帧，不依赖页面主线程
 - [直连尾延迟复测](#直连尾延迟复测)：最终版取帧→MSE 预期呈现 P95 为 145–155 ms，基线为 130 ms。
 - [上下行拷贝与读写优化复测](#上下行拷贝与读写优化复测)：优化后 Host 发出→页面收到 P95 为 20.4 / 17.2 ms，但取帧→MSE 预期呈现 P95 仍为 155.0 / 135.0 ms。传输节省没有缩短受播放缓冲调度的呈现延迟。
 
-现状问题：
+当时关注的问题包括以下几项。
 
 - 目标按最坏情况写死。抖动小时，仍付出全部缓冲延迟。
-- 缓冲越大，回显画面相对原视频音频越晚。音画偏差由[回显回调](../chrome-extension/frame-player.js#L1161)记为 `audioTime - entry.pts`。
+- 缓冲越大，回显画面相对原视频音频越晚。回显回调将音画偏差记为 `audioTime - entry.pts`。
 - 追帧只能变速；严重缺帧时只能进入 `waiting`。
 
 设计原则：抖动缓冲只放在链路末端。
 
-- 取帧端保持现有 1+1 有界槽位（[`waitingInput`、`readyInput`](../chrome-extension/frame-player.js#L549)）和过载时丢旧保新，不增加取帧端帧缓冲。
+- 当时的方案沿用取帧端 1+1 有界槽位（`waitingInput`、`readyInput`）和过载时丢旧保新。
 - 未读回的 `VideoFrame` 占用 Chrome 解码输出池，积压会使原视频解码停顿。缓冲不提高吞吐。
 - 上游抖动下降后，末端目标应自动变小，无需再改常量。
 
@@ -322,7 +322,7 @@ flowchart LR
 - **目标领先量。** 目标 = 抖动 P99 + 1 帧，按帧数向上取整，限定在 2–6 帧；上下限待 A/B 确定。启动领先量使用同一目标，并保留最小 2 帧。替代写死的 `directQhdLeadMs` 和 `asyncHevcTargetLeadMs`；旧常量仅作为窗口样本不足时的初值。
 - **目标调整。** 目标增大立即生效。减小需要连续一段时间（例如 2 秒）低于阈值，并逐帧回调，避免振荡。出现 `waiting` 时提高目标，并沿用 `jitterHoldUntil` 保持。
 - **追帧。** 领先量略高于目标时，用接近 1.0 的小幅变速（例如 1.02）。超过上限较多（例如目标 + 3 帧）时，把 `currentTime` 直接跳到缓冲末尾减目标领先量的位置并计数，不长时间变速。
-- **新增统计。** 当前目标领先帧数、窗口抖动 P95/P99、跳帧次数、目标调整次数，写入现有 [`quality()`](../chrome-extension/frame-player.js#L489) 与诊断记录。
+- **新增统计。** 当前目标领先帧数、窗口抖动 P95/P99、跳帧次数、目标调整次数，写入 `quality()` 与诊断记录。
 - **不改。** MSE 回显方式、上行队列和槽位、单 WebSocket、Host 协议。
 
 推算（待实测）：
@@ -340,13 +340,22 @@ flowchart LR
 
 ## 严格 CSP 下的端到端高吞吐流水线
 
-**双 WebSocket 直连已实现，后续优化待实测。** 已有合成压测可作为参考。以现行链路在目标 RTX 上的分段与实播数据决定改造顺序。
+### 已保留的生产改动
+
+- 严格 CSP 下在 ISOLATED 内容脚本中取帧、收发和回显，沿 `/frames` 上行、`/output` 下行。浏览器帧路径不创建 Worker，扩展 Service Worker 负责会话管理。两个握手各自验证 Origin 和票据。Host 经本机 GPU 进程执行 VFG 和同步 NVENC P4 无损 HEVC，按组回传 fMP4。
+- 取帧最多两个有序异步读回槽和一张等待读回的源帧，关闭已完成读回的 `VideoFrame`，有发送额度时再组装共享 NV12。MSE 由 `updateend` 归还额度并推进追加。seek 清理排队旧片段，在途旧追加完成时归还自身额度。重配重建 MSE，任一连接断开或读回超时结束增强并恢复原画面。
+- 4K 使用目标上限 150 ms 的自适应 MSE，4K30 约一组可播数据起播，静音回显按供帧情况在 0.98× 至 1.02× 间调节。1440p30 保留 100 ms 固定预留。生产 `/output` 使用 Windows 默认 TCP 发送缓冲，`/frames` 使用 2 MiB。
+- 原样回送 Host、消息切分、原始轨回显预留和网络诊断用于开发验证。三槽读回与 NVENC 双条带保留为独立实验。
+
+同一 `build/4K30FPS.mp4` 的 5–70 秒生产长测接纳 1,917/1,950，PresentMon 实显 57.76 FPS，`waiting` 85 次。独立追踪测得取帧至实显 P95/P99 为 314.90/340.02 ms。固定 110 ms 的历史对照等待 115 次，实显 57.64 FPS，延迟 P95/P99 为 310.00/339.98 ms。采用自适应档以减少欠载等待，该样片仍有实显长尾，未达到稳定 60 FPS。[实测与保留依据](frame-pipeline-redesign.md#近期生产改动复核)
+
+本次文档同步复跑了 `node tools/check-frame-pipeline.mjs` 和 `node tools/check-mvp-policy.mjs`，均通过。生产实播、恢复与逐帧追踪引用既有的同样片测试记录。[生产自适应复测](frame-pipeline-redesign.md#自适应-mse-播放缓冲)
 
 [详细设计](frame-pipeline-redesign.md) · [回归与性能验收方法](frame-pipeline-redesign.md#回归与性能验收方法)
 
 ### 实施顺序和验收
 
-先测只取帧、现行双连接的单向和双向传输、Host 处理及完整回显。实播按源 PTS 对齐，区分冷启动、稳态和重配。固定 MSE 播放预留，分别对照由测量结果选中的改动。 [传输测试](frame-pipeline-redesign.md#websocket-持续吞吐实测)
+后续实验分别测只取帧、现行双连接的单向和双向传输、Host 处理及完整回显。实播按源 PTS 对齐，区分冷启动、稳态和重配。对比上游改动时固定 MSE 缓冲策略和参数。 [传输测试](frame-pipeline-redesign.md#websocket-持续吞吐实测)
 
 | 测得瓶颈 | 单独验证的改动 | 判定依据 |
 | --- | --- | --- |

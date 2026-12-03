@@ -302,6 +302,7 @@ async function runStats(dir) {
     latencyP95Ms: {
       capture: p95(capture.map(row => row.captureMs)), readback: p95(capture.map(row => row.copyMs)),
       readbackCall: metric(capture, row => row.copyCallMs),
+      packPixels: metric(capture, row => row.packMs),
       readbackAfterCall: metric(capture, row => row.copyMs - row.copyCallMs),
       retainedWait: p95(capture.filter(row => row.captureWaitMs > 0).map(row => row.captureWaitMs)),
       sendSlotWait: p95(capture.map(row => row.sendWaitMs)),
@@ -355,6 +356,8 @@ async function runStats(dir) {
     overlap: summarizeOverlap(capture, transport, sends, reads),
     mse: { waits: finish.report.media.waits - start.report.media.waits, dropped: finish.report.media.dropped - start.report.media.dropped,
       catchUps: finish.report.media.catchUps - start.report.media.catchUps, leadP95: metric(mse, row => row.bufferLeadMs),
+      adaptiveTargetMs: sourceWindowMse.some(row => Number.isFinite(row.targetLeadMs)) ?
+        tail(sourceWindowMse.map(row => row.targetLeadMs)) : undefined,
       acceleratedSamples: mse.filter(row => row.playbackRate > 1).length,
       callbacksFps: round((counters.drawn - start.report.counters.drawn) * 1000 / (finish.now - start.now)),
       compositorFps: mse.length > 1 ? round(1000 * (lastMse.presentedFrames - firstMse.presentedFrames) / (lastMse.at - firstMse.at)) : null },

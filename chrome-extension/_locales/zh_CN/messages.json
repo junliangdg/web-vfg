@@ -123,6 +123,9 @@
   "frameProtocolMismatch": {
     "message": "本机帧协议不匹配，请更新后台。"
   },
+  "frameReadbackTimeout": {
+    "message": "读取视频帧超时，已恢复原视频。"
+  },
   "frameReplyFailed": {
     "message": "无法处理本机后台的回复。"
   },

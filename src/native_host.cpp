@@ -392,8 +392,10 @@ private:
         beast::error_code ignored;
         tcpSocket.set_option(tcp::no_delay(true), ignored);
         tcpSocket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ignored);
-        // Let the dedicated HEVC socket buffer a typical lossless 4K frame group in one write.
-        tcpSocket.set_option(asio::socket_base::send_buffer_size((separateOutput ? 8 : 2) * 1024 * 1024), ignored);
+        // The Windows default avoids a large pending send backlog on the HEVC socket.
+        if (!separateOutput) {
+            tcpSocket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ignored);
+        }
         socket.set_option(ws::stream_base::timeout{4s, 30s, true});
         socket.read_message_max(messageLimit);
         socket.auto_fragment(false);

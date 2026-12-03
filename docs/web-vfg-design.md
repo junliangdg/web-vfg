@@ -23,9 +23,11 @@
 
 扩展在已获授权的文档和开放 Shadow DOM 中，按可见面积和播放状态选取视频。连续源帧的媒体时间戳和呈现序号用于判断帧率。Host 同时接受一个增强会话。播放器重建后扩展尝试重绑，分辨率变化后重新配置编码器、fMP4 初始化段和 MSE。
 
-页面最多同时读回两张源帧，并按采集顺序交付。上行最多有四帧等待 Host 接纳，连同等待回包或 MSE 追加的帧组总计最多八组。过期的等待帧和 seek 之前的读回结果会丢弃。Host 收齐、校验并写完共享内存后沿上行连接发送 `accepted`，下行独立回传配置和画面。任一连接断开或 GPU Worker 超时时结束会话并恢复原画面。
+页面有两个读回槽及一个等待读回的源帧位置。读回结束即关闭源帧，结果按采集顺序交付。有发送额度时才复制共享 NV12 像素进发送包。上行最多有四帧等待 Host 接纳，等待回包和 MSE 追加合计最多八组。背压时优先保留较新的未发送帧。过期帧、seek 前的未发送帧和还未开始追加的回包会丢弃，已发帧继续按序结算，下一个源帧从新的帧对和 IDR 开始。Host 收齐、校验并写完共享内存后沿上行连接发送 `accepted`，下行独立回传配置和画面。任一连接断开、浏览器读回 3 秒未结算或 GPU Worker 超时时结束会话并恢复原画面。
 
-Host 分块接收但只提交完整的 WebSocket 消息。回显直接把 HEVC 样本写入最终 fMP4 缓冲区，每组作为一条 WebSocket 消息发送；TCP 缓冲调优不改变消息边界或应用层队列上限。
+单个 MSE `SourceBuffer` 串行执行追加或清理，`updateend` 推进队列并归还已追加片段的额度。seek 时立即释放排队的旧片段，在途旧追加完成后归还自身额度，其时序样本从新一轮自适应计算中排除。重配或关闭时释放旧 MSE 的队列与回调。
+
+Host 分块接收，只提交完整的 WebSocket 消息。回显直接把 HEVC 样本写入最终 fMP4 缓冲区，每组作为一条 WebSocket 消息发送。`/frames` 的 TCP 发送缓冲设为 2 MiB，`/output` 使用 Windows 默认值。应用层队列限制在四组待回显 HEVC 或十二条待发送消息。慢消费者触发背压，断线时结束会话并恢复原画面。[生产下行缓冲 A/B](frame-pipeline-redesign.md#生产-vfg-和-hevc-下行发送缓冲-ab)
 
 播放器容器全屏时对齐增强画面。原生 `<video>` 全屏时将现有增强画面放到全屏顶层，控件活动时为原生控件留出底部区域。进入或退出同一播放器的全屏时继续使用当前媒体会话。画中画、全屏顶层不可用或切到其他元素全屏时显示原画面。
 
@@ -33,7 +35,7 @@ Host 分块接收但只提交完整的 WebSocket 消息。回显直接把 HEVC �
 
 用户点击「增强当前视频」后，扩展在可见播放器文档就绪时查询 Chrome 的 `loopback-network` 权限。状态为「询问」时，同一文档的 ISOLATED 内容脚本发送带短效票据的 IPv4 回环 HTTP `HEAD` 请求触发 Chrome 授权，用 HTTP `204` 和 `X-Web-VFG-Probe` 校验本机 Host 的响应。授权完成或探测验证可达后继续启动。Chrome 已拒绝时可从弹窗打开站点设置，原视频继续播放。跨域嵌入播放器还需授予扩展访问嵌入站点的权限，且嵌入文档的 Permissions Policy 允许回环访问。[权限与会话调度](../chrome-extension/worker.js) · [文档内探测](../chrome-extension/frame-player.js)
 
-内容脚本先连接 `/frames` 供源帧上传，再连接 `/output` 接收 HEVC，两个握手完成后才启动帧传输。握手失败报告出错方向，结合 Host 的握手状态、Chrome `net::ERR_*` 和适用时的同端口 HTTP 探测。`net::ERR_BLOCKED_BY_CLIENT` 表示 Chrome 客户端拦截，可进一步检查请求拦截扩展或 DevTools 的屏蔽规则。授权未完成、任一 WebSocket 失败或断开时保留或恢复原画面。在页面 CSP 禁止网页 Worker、iframe 和页面回环请求时，获准访问回环的 ISOLATED 内容脚本仍可建立直连。HEVC 回显需页面的 `media-src` 允许 MSE 使用的 `blob:` 地址。[连接诊断](../chrome-extension/worker.js) · [双连接握手与回显](../chrome-extension/frame-player.js)
+内容脚本先连接 `/frames` 供源帧上传，再连接 `/output` 接收 HEVC，两个握手完成后才启动帧传输。握手失败报告出错方向，结合 Host 的握手状态、Chrome `net::ERR_*` 和适用时的同端口 HTTP 探测。`net::ERR_BLOCKED_BY_CLIENT` 表示 Chrome 客户端拦截，可进一步检查请求拦截扩展或 DevTools 的屏蔽规则。授权未完成、任一 WebSocket 失败或断开时保留或恢复原画面。在页面 CSP 禁止网页 Worker、iframe 和页面回环请求时，获准访问回环的 ISOLATED 内容脚本仍可建立直连。浏览器帧路径在内容脚本中运行，无需创建 Worker。HEVC 回显需页面的 `media-src` 允许 MSE 使用的 `blob:` 地址。[连接诊断](../chrome-extension/worker.js) · [双连接握手与回显](../chrome-extension/frame-player.js)
 
 ## 跨域视频兼容
 
@@ -62,7 +64,7 @@ HLS 入口已取得 CORS 响应、Chrome 仍无法完成试读时，扩展解析
 | 门槛与设置 | 各档横竖屏尺寸和帧率在边界内，超出所选任一门槛时回原画面。更改设置后重新检查当前会话，重启扩展后读取已保存的设置。由 `node tools/check-mvp-policy.mjs` 检查门槛、拖动后重新检测和设置持久化。 |
 | 视频统计 | 未选择档位时默认关闭。中英文弹窗可切换三档，立即应用到当前会话并保存选择。简洁帧率显示实测 `30 → 60 FPS`，输出降至 47 FPS 时显示 `30 → 47 FPS`。等待输出和会话内恢复原画面时显示 `30 → — FPS`。暂停和后台隐藏，拖动或重配后重新采样。简洁档和关闭档不主动启用 Host 诊断。 |
 | 播放与恢复 | 在可见原版 Chrome 中用真实按钮开启增强。检查原控件和音频、拖动进度、切清晰度、播放器重建、进出全屏及关闭增强后的恢复。 |
-| 回环与 CSP | 在禁用页面 Worker、iframe 和页面回环请求、允许 MSE 回显的 CSP 下，分别验证 Chrome 授权提示、允许与拒绝。检查两条 WebSocket 都返回 `101` 后才上传帧，任一握手失败或断开时恢复原画面。用 `node tools/check-frame-pipeline.mjs` 检查授权门槛、握手顺序、NV12 有序读回、拖动和关闭。 |
+| 回环与 CSP | 在禁用页面 Worker、iframe 和页面回环请求、允许 MSE 回显的 CSP 下，分别验证 Chrome 授权提示、允许与拒绝。检查两条 WebSocket 都返回 `101` 后才上传帧，任一握手失败或断开时恢复原画面。用 `node tools/check-frame-pipeline.mjs` 检查授权门槛、握手顺序、NV12 有序读回、读回超时恢复、慢 MSE 的额度归还和 seek、重配、关闭。 |
 | 跨域直链 | 验证匿名、带凭据和缺失 CORS 头的媒体。确认扩展在已有站点权限时自动补头，仅重载试读成功的原地址，失败时继续原播放。用 `node tools/check-mvp-policy.mjs` 检查试读状态与规则范围。 |
 | HLS 点播 | 验证明文和 AES-128 点播可试读与拖动，附加规则覆盖入口之后的清单与分片。覆盖后台 `403` 后页内重试、实际配额不足、密钥缺头后重试一次及独立密钥来源、持续 `403` 等失败场景。检查失败或离开文档后规则清理。 |
 | 像素与绿屏 | 用源码构建的像素校验比较上行与后台收到的 NV12 字节，以及编码前与解码后的 NV12。离线包用彩条样片确认插帧实际生效后继续播 10 秒，并检查第 10 秒的颜色。 |
@@ -136,7 +138,7 @@ pwsh -NoProfile -File tools/install-native-host.ps1
 
 详细调试面板标明 ISOLATED 双 WebSocket、HEVC/MSE、当前画面和上行像素格式，NV12 区分共享缓冲与普通缓冲。面板显示源帧率估算、实际发送与 Host 接纳速率、Chrome 增强帧回调速率，以及源帧回调漏采、扩展队列丢弃和 Chrome 增强视频丢帧。速率和计数使用两次面板刷新之间的时间差。
 
-近五秒延迟 P95 使用已完成样本。读回统计取已发送的源帧，包含异步等待和目标缓冲复制。Host 分别计量输入排队、GPU 上传与 VFG、每帧组转色与编码以及下行排队。上行到 Host 收齐和 Host 开始下发到网页的跨进程时间由两端时钟估算。MSE 统计从网页收到片段到 `updateend`，端到端估算使用源帧回调时间与 Chrome 的 `expectedDisplayTime`。Windows 实显由 PresentMon 测量。
+近五秒延迟 P95 使用已完成样本。读回统计取已发送的源帧，包含调用及异步等待，基准报告另列共享像素组包复制耗时。Host 分别计量输入排队、GPU 上传与 VFG、每帧组转色与编码以及下行排队。上行到 Host 收齐和 Host 开始下发到网页的跨进程时间由两端时钟估算。MSE 统计从网页收到片段到 `updateend`，端到端估算使用源帧回调时间与 Chrome 的 `expectedDisplayTime`。Windows 实显由 PresentMon 测量。
 
 用可读取的 1080p30 SDR 样片做基准。先注册本机后台，再用 Node.js 22+ 和可见原版 Chrome 走真实扩展弹窗流程。以下脚本使用独立 Chrome 配置，输出目录须为新目录。
 
@@ -146,9 +148,13 @@ node tools/measure-uplink.mjs $sample build/sdk-cache/PresentMon-2.6.0-x64.exe b
 node tools/summarize-uplink.mjs build/mvp-1080p30
 ```
 
-也可传入 YouTube `watch` URL。默认锁定 1440p，设置 `WEBVFG_BENCH_HEIGHT=2160` 可测 4K。测量前验证源帧率，在独立测试配置中授予站点回环权限。各组使用新报告目录，源帧接纳和传输延迟统计使用同一段媒体时间。严格 CSP 验收需要在测试页额外施加并验证对应的页面策略。
+也可传入 YouTube `watch` URL。默认锁定 1440p，设置 `WEBVFG_BENCH_HEIGHT=2160` 可测 4K。测量前验证源帧率，在独立测试配置中授予站点回环权限。各组使用新报告目录，源帧接纳和传输延迟统计使用同一段媒体时间。本地生产链路可设置 `WEBVFG_BENCH_STRICT_CSP=1`。独立的 4K30 原样回送基准见[扩展回送基准](frame-pipeline-redesign.md#4k30-扩展回送基准)。
 
-用 `WEBVFG_MSE_TRACE=1` 额外记录 Chrome 媒体追踪。汇总按 HEVC 时间戳及显示提交匹配源帧、回包、MSE 追加、`waiting` 与 PresentMon 实显。逐帧归因只使用可靠匹配的帧。1440p30 和 4K 直连分别使用 100 ms 和 110 ms 播放缓冲以吸收传输抖动，代价是更高的取帧到回显延迟。
+用 `WEBVFG_MSE_TRACE=1` 额外记录 Chrome 媒体追踪。汇总按 HEVC 时间戳及显示提交匹配源帧、回包、MSE 追加、`waiting` 与 PresentMon 实显。逐帧归因只使用可靠匹配的帧。1440p30 直连使用 100 ms 播放预留。4K 直连根据 MSE 供帧间隔调整缓冲目标，上限为 150 ms。4K30 正常从约一组连续可播数据起播，欠载时提高目标，供帧稳定后回落。静音回显在 0.98×、1× 和 1.02× 间调节，原视频和音频保持 1×。暂停续播、seek 和重配后重新计算目标，断线后恢复原画面。150 ms 是缓冲目标上限，实显延迟单独测量。
+
+历史下行发送缓冲 A/B 使用 `native-nv12-2160p30-bt709.mp4`（4K30 H.264，fMP4 回传约 29.4 MB/s）和固定 110 ms MSE 预留。默认下行缓冲两轮在严格 CSP 下各接纳 360/360，PresentMon 为 60.04、60.27 FPS，均无 MSE 等待。独立追踪的取帧至实显 P95/P99 为 215.01/220.04 ms。[生产下行缓冲 A/B](frame-pipeline-redesign.md#生产-vfg-和-hevc-下行发送缓冲-ab)
+
+`build/4K30FPS.mp4` 的 AV1 样片在 5–70 秒的严格 CSP 长测中，固定 110、40 和 0 ms MSE 预留分别实显 57.63、58.25 和 57.54 FPS，取帧至实显 P95 均约 300 ms。生产自适应档长测接纳 1,917/1,950，实显 57.76 FPS，`waiting` 85 次，实显帧间隔 P95/P99/最大为 34.96/45.00/134.95 ms。独立追踪的取帧至实显 P95/P99 为 314.90/340.02 ms。与同样片自适应 A/B 中的固定 110 ms 档相比，生产自适应档的等待从 115 次降至 85 次，实显延迟分位数相近，最长实显间隔从 75.07 ms 增至 134.95 ms。该样片尚未达到稳定 60 FPS。[延迟拆解与预留 A/B](frame-pipeline-redesign.md#4k30-的最低-mse-播放预留) · [自适应 MSE](frame-pipeline-redesign.md#自适应-mse-播放缓冲)
 
 下表为 Chrome 158 的既有 PresentMon 记录，各组取媒体时间 8–20 秒。严格 CSP 组均已授予回环权限，使用 ISOLATED 异步 NV12 和双 WebSocket 直连。
 

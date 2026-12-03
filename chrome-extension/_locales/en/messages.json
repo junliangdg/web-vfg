@@ -123,6 +123,9 @@
   "frameProtocolMismatch": {
     "message": "The native host’s frame protocol is incompatible. Update the native host."
   },
+  "frameReadbackTimeout": {
+    "message": "Reading a video frame timed out. The original video has been restored."
+  },
   "frameReplyFailed": {
     "message": "Could not process the native host’s reply."
   },

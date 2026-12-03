@@ -10,10 +10,11 @@ const direct = { port: 14200, ticket: 'direct-ticket', outputPort: 14201, output
 const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
 
-function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true, locale } = {}) {
+function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true,
+  locale, slowMse = false } = {}) {
   const sockets = [], requests = [], copies = [], copyTargets = [];
   const timers = new Map();
-  let now = 0, nextTimer = 0, animation, outputVideo, panel;
+  let now = 0, nextTimer = 0, animation, outputVideo, panel, sourceBuffer;
   const document = new EventTarget();
   document.visibilityState = 'visible';
   document.documentElement = { dataset: {} };
@@ -66,12 +67,16 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
   document.querySelectorAll = () => [video];
   class Buffer extends EventTarget {
     buffered = { length: 0 };
-    appendBuffer() {
+    appended = [];
+    appendBuffer(bytes) {
+      assert.ok(!this.updating);
+      this.appended.push(bytes.at(-1));
       this.updating = true;
-      queueMicrotask(() => {
-        this.updating = false;
-        this.dispatchEvent(new Event('updateend'));
-      });
+      if (!slowMse) queueMicrotask(() => this.finish());
+    }
+    finish() {
+      this.updating = false;
+      this.dispatchEvent(new Event('updateend'));
     }
   }
   function present(element, metadata) {
@@ -89,14 +94,14 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     ResizeObserver: class { observe() {} disconnect() {} },
     MediaSource: class extends EventTarget {
       static isTypeSupported() { return true; }
-      addSourceBuffer() { return new Buffer(); }
+      addSourceBuffer() { return sourceBuffer = new Buffer(); }
     },
     getComputedStyle: () => ({ objectFit: 'contain', position: 'relative' }),
     HTMLVideoElement: Video,
     VideoFrame: class {
       format = 'NV12';
       colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
-      visibleRect = { x: 0, y: 0, width, height };
+      visibleRect = { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight };
       copyTo(destination) {
         copyTargets.push(destination);
         return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
@@ -116,9 +121,10 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     chrome: { runtime: { onMessage: { addListener() {} } } },
   };
   vm.runInContext(script.replace('  chrome.runtime.onMessage.addListener',
-    '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
+    '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples, mseOutput };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
   return { ...context.pipeline, sockets, requests, copies, copyTargets, video, document,
     get panel() { return panel; },
+    get sourceBuffer() { return sourceBuffer; },
     render(at = now) { now = at; animation?.(now); },
     presentOutput(tick, at) {
       now = at;
@@ -240,14 +246,26 @@ function configurePage(page) {
   upload.open();
   const [, output] = page.sockets;
   output.open();
-  const { width, height, generation } = JSON.parse(upload.sent[0]);
-  output.receive({ inputWidth: width, inputHeight: height, generation, pixelFormat: 'hevc-lossless', asyncUplink: true, init: '', returnDiagnostics: true });
+  replyConfiguration(upload, output);
   return { upload, output };
+}
+function replyConfiguration(upload, output) {
+  const { width, height, generation } = JSON.parse(upload.sent.findLast(packet => typeof packet === 'string'));
+  output.receive({ inputWidth: width, inputHeight: height, generation, pixelFormat: 'hevc-lossless', asyncUplink: true, init: '', returnDiagnostics: true });
 }
 function uploaded(socket) {
   return socket.sent.filter(packet => packet instanceof ArrayBuffer);
 }
 const timestamp = packet => new DataView(packet).getFloat64(4, true);
+function fragmentFor(packet, tick, marker) {
+  const fragment = new ArrayBuffer(57);
+  const header = new DataView(fragment);
+  header.setUint32(32, new DataView(packet).getUint32(0, true) & 1 ? 1 : 2, true);
+  header.setUint32(48, tick, true);
+  header.setUint32(52, 1500, true);
+  header.setUint8(56, marker);
+  return fragment;
+}
 
 for (const [stage, fail, expected] of [
   ['upload', socket => socket.onerror(), /源帧上传 WebSocket 握手失败（127\.0\.0\.1:14200），已保留原视频/],
@@ -367,6 +385,126 @@ const qhdCounters = JSON.parse(qhd.document.documentElement.dataset.webVfgLastRe
 assert.equal(qhdCounters.uplinkReadbackWaits, 3);
 assert.equal(qhdCounters.queueDrops, 0);
 
+const slow = fixture('granted', { fps: 30, slowMse: true });
+const slowSession = startPage(slow);
+const slowSockets = configurePage(slow);
+await slowSession.connected;
+await flush();
+const stalledBuffer = slow.sourceBuffer;
+stalledBuffer.finish();
+for (let index = 10; index < 20; index++) {
+  slow.frame(index);
+  slow.copyTargets.at(-1).fill(index);
+  slow.copies.at(-1)();
+  await flush();
+  const packet = uploaded(slowSockets.upload).at(-1);
+  if (Math.round(timestamp(packet) * 30) === index) {
+    slowSockets.upload.receive({ accepted: timestamp(packet) });
+    slowSockets.output.receive(fragmentFor(packet, index * 3000, index));
+  }
+}
+assert.equal(uploaded(slowSockets.upload).length, 8);
+assert.deepEqual(stalledBuffer.appended, [undefined, 10]);
+stalledBuffer.finish();
+assert.equal(Math.round(timestamp(uploaded(slowSockets.upload).at(-1)) * 30), 19);
+assert.deepEqual([...new Uint8Array(uploaded(slowSockets.upload).at(-1), 12)], Array(24).fill(19));
+assert.equal(new DataView(uploaded(slowSockets.upload).at(-1)).getUint32(0, true) & 1, 1);
+slow.video.dispatchEvent(new Event('seeking'));
+slowSockets.upload.receive({ accepted: 19 / 30 });
+slowSockets.output.receive(fragmentFor(uploaded(slowSockets.upload).at(-1), 19 * 3000, 19));
+stalledBuffer.finish();
+assert.deepEqual(stalledBuffer.appended, [undefined, 10, 11]);
+
+for (let index = 20; index < 30; index++) slow.frame(index);
+assert.equal(slow.copies.length, 11);
+const obsoleteCopy = slow.copies.at(-1);
+slow.video.videoWidth = 6;
+slow.frame(30);
+replyConfiguration(slowSockets.upload, slowSockets.output);
+await flush();
+const replacementBuffer = slow.sourceBuffer;
+assert.notEqual(replacementBuffer, stalledBuffer);
+obsoleteCopy();
+await flush();
+assert.equal(uploaded(slowSockets.upload).length, 9);
+slow.frame(31);
+slow.copies.at(-1)();
+await flush();
+const resizedPacket = uploaded(slowSockets.upload).at(-1);
+assert.equal(resizedPacket.byteLength, 12 + 6 * 4 * 1.5);
+slowSockets.upload.receive({ accepted: 31 / 30 });
+slowSockets.output.receive(fragmentFor(resizedPacket, 0, 31));
+slowSockets.output.onclose({ code: 1006 });
+replacementBuffer.finish();
+assert.deepEqual(replacementBuffer.appended, [undefined]);
+assert.ok(slow.sockets.every(socket => socket.readyState === 3));
+
+const stalled = fixture();
+const stalledSession = startPage(stalled);
+const stalledSockets = configurePage(stalled);
+await stalledSession.connected;
+stalled.frame(10);
+stalled.frame(11);
+stalled.copies[1]();
+await flush();
+stalled.timeout();
+assert.match(stalled.document.documentElement.dataset.webVfgLastStatus, /读取视频帧超时/);
+stalled.copies[0]();
+await flush();
+assert.equal(uploaded(stalledSockets.upload).length, 0);
+assert.ok(stalled.sockets.every(socket => socket.readyState === 3));
+
+const adaptive = fixture('granted', { slowMse: true });
+const player = adaptive.document.createElement('video');
+player.paused = true;
+player.playbackRate = 1;
+player.play = async () => { player.paused = false; };
+player.pause = () => { player.paused = true; };
+let returnedCredits = 0;
+const adaptiveOutput = adaptive.mseOutput(player, { inputWidth: 3840, inputHeight: 2160, mime: 'video/mp4', init: '' },
+  () => {}, error => { throw error; }, () => 'direct4k', () => {}, () => returnedCredits++);
+await flush();
+const adaptiveBuffer = adaptive.sourceBuffer;
+adaptiveBuffer.finish();
+function appendGroup(index, delay) {
+  adaptive.advance(delay);
+  adaptiveOutput.append(new Uint8Array([0]), [{ tick: index * 3000 }, { tick: index * 3000 + 1500 }], 1 / 60);
+}
+function finishGroup(index) {
+  adaptiveBuffer.buffered = { length: 1, start: () => 0, end: () => (index + 1) / 30 };
+  adaptiveBuffer.finish();
+}
+appendGroup(0, 0);
+finishGroup(0);
+assert.equal(player.paused, false);
+assert.ok(adaptiveOutput.quality().startupLeadMs > 30 && adaptiveOutput.quality().startupLeadMs < 34);
+const initialLead = adaptiveOutput.quality().targetLeadMs;
+player.currentTime = .03;
+player.dispatchEvent(new Event('waiting'));
+assert.ok(adaptiveOutput.quality().targetLeadMs > initialLead);
+appendGroup(1, 55);
+finishGroup(1);
+assert.equal(player.playbackRate, .98);
+appendGroup(2, 200);
+finishGroup(2);
+assert.equal(adaptiveOutput.quality().targetLeadMs, 150);
+for (let index = 3; index < 63; index++) {
+  player.currentTime = index / 30;
+  appendGroup(index, 1000 / 30);
+  finishGroup(index);
+}
+assert.ok(adaptiveOutput.quality().targetLeadMs < 150);
+appendGroup(63, 33);
+adaptiveOutput.reset();
+finishGroup(63);
+assert.equal(adaptiveOutput.quality().targetLeadMs, 0);
+assert.equal(player.playbackRate, 1);
+assert.equal(returnedCredits, 64);
+appendGroup(64, 200);
+finishGroup(64);
+assert.equal(adaptiveOutput.quality().targetLeadMs, initialLead);
+adaptiveOutput.dispose();
+
 for (const locale of ['zh-CN', 'en-US']) {
   const page = fixture('granted', { fps: 30, locale });
   const { session, connected } = startPage(page, undefined, 'compact');
@@ -388,12 +526,8 @@ for (const locale of ['zh-CN', 'en-US']) {
       await flush();
       const input = uploaded(upload).at(-1);
       upload.receive({ accepted: timestamp(input) });
-      const count = new DataView(input).getUint32(0, true) & 1 ? 1 : 2;
-      const fragment = new ArrayBuffer(57);
-      const header = new DataView(fragment);
-      header.setUint32(32, count, true);
-      header.setUint32(48, tick, true);
-      header.setUint32(52, 1500, true);
+      const fragment = fragmentFor(input, tick, 0);
+      const count = new DataView(fragment).getUint32(32, true);
       output.receive(fragment);
       await flush();
       for (let i = 0; i < count; i++, tick += 1500) {
@@ -447,4 +581,4 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.stop();
 }
 
-console.log('Dual WebSocket handshake, loopback gating, ordered NV12 readback, video stats, seek, and shutdown passed.');
+console.log('Dual WebSocket handshake, loopback gating, ordered NV12 readback, slow MSE, reconfiguration, video stats, seek, and shutdown passed.');
