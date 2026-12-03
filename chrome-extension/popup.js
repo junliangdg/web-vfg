@@ -15,6 +15,7 @@ let selection;
 let active;
 let enabled = false;
 let sourceLimits;
+let statsMode;
 let busy = false;
 let refreshId = 0;
 let actionError;
@@ -34,6 +35,8 @@ function render() {
   const canEnhance = selection?.canStart || selection?.corsRetry || canRetry;
   enabledState.textContent = enabled ? t('popupAutoEnabled') : t('popupAutoDisabled');
   limitsFieldset.disabled = busy || !sourceLimits;
+  stats.disabled = busy || statsMode === undefined;
+  if (!busy) stats.value = statsMode ?? 'off';
   if (sourceLimits && !busy) {
     for (const select of limitSelects) select.value = sourceLimits[select.name];
   }
@@ -67,6 +70,7 @@ async function refresh() {
   if (active) {
     enabled = active.enabled;
     sourceLimits = active.sourceLimits;
+    statsMode = active.statsMode;
   }
   render();
   if (backend.status === 'rejected' || active?.unavailable || page.status === 'rejected') {
@@ -125,11 +129,9 @@ loopbackSettings.addEventListener('click', () => {
   if (site) void run(() => chrome.tabs.create({ url: `chrome://settings/content/siteDetails?site=${encodeURIComponent(site)}` }));
 });
 
-stats.addEventListener('change', () => {
-  if (tab) void request({ type: 'stats', enabled: stats.checked }).catch(error => {
-    statusText.textContent = userMessage(error, 'popupActionFailed');
-  });
-});
+stats.addEventListener('change', () => run(async () => {
+  ({ statsMode } = await request({ type: 'stats', mode: stats.value }));
+}));
 
 limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
   ({ sourceLimits } = await request({ type: 'source-limits', [target.name]: Number(target.value) }));
@@ -141,11 +143,7 @@ limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
   const preferences = await request({ type: 'preferences' });
   enabled = preferences.enabled;
   sourceLimits = preferences.sourceLimits;
-  const legacy = localStorage.getItem('webvfg.showStats');
-  if (preferences.showStats === null && legacy !== null) {
-    preferences.showStats = (await request({ type: 'stats', enabled: legacy === 'true', migrate: true })).showStats;
-  }
-  stats.checked = preferences.showStats === true;
+  statsMode = preferences.statsMode;
   render();
   await refresh();
   setInterval(refresh, 1600);

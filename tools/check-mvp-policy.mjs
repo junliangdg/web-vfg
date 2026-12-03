@@ -232,16 +232,18 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
 
 const initial = worker(false);
 assert.equal((await initial.send('preferences')()).enabled, false);
+assert.equal((await initial.send('preferences')()).statsMode, 'off');
 assert.deepEqual(structuredClone((await initial.send('preferences')()).sourceLimits), { resolution: 1440, frameRate: 45 });
 await initial.send('source-limits')({ resolution: 2160 });
 await initial.send('source-limits')({ frameRate: 60 });
 await assert.rejects(initial.send('source-limits')({ frameRate: 50 }), /有效的开启阈值/);
 assert.deepEqual(state.sourceLimits, { resolution: 2160, frameRate: 60 });
-await initial.send('stats')({ enabled: true, migrate: true });
+assert.equal((await initial.send('stats')({ mode: 'compact' })).statsMode, 'compact');
+await assert.rejects(initial.send('stats')({ mode: 'unknown' }), /有效的视频统计档位/);
 await initial.send('follow')();
 assert.equal(state.enabled, true);
 assert.deepEqual(state.enabledOrigins, [domain]);
-assert.equal(state.showStats, true);
+assert.equal(state.statsMode, 'compact');
 
 const authorizedRestart = worker(true);
 const unauthorizedRestart = worker(false);
@@ -249,18 +251,23 @@ await new Promise(setImmediate);
 assert.equal(authorizedRestart.inspections, 1);
 assert.equal(unauthorizedRestart.inspections, 0);
 assert.deepEqual(authorizedRestart.messages[0].limits, { longSide: 3840, shortSide: 2160, frameRate: 60 });
-assert.equal((await authorizedRestart.send('preferences')()).showStats, true);
+assert.equal((await authorizedRestart.send('preferences')()).statsMode, 'compact');
 await authorizedRestart.send('stop')();
 const disabledRestart = worker(true);
 await new Promise(setImmediate);
 assert.equal((await disabledRestart.send('preferences')()).enabled, false);
 assert.equal(disabledRestart.inspections, 0);
-assert.equal(state.showStats, true);
+assert.equal(state.statsMode, 'compact');
 
 const running = worker(true, [], {}, [], { state: 'running', owner: '1:document' });
 await running.send('status')();
 await running.send('source-limits')({ resolution: 720, frameRate: 24 });
 assert.deepEqual(running.messages, [{ type: 'webvfg-frame-limits', limits: { longSide: 1280, shortSide: 720, frameRate: 24 } }]);
+for (const mode of ['detailed', 'compact', 'off']) {
+  assert.equal((await running.send('stats')({ mode })).statsMode, mode);
+  assert.equal((await running.send('status')()).statsMode, mode);
+  assert.deepEqual(running.messages.at(-1), { type: 'webvfg-frame-stats', mode });
+}
 
 const embeddedOrigin = 'https://embed.example';
 const embeddedPermission = embeddedOrigin + '/*';

@@ -550,9 +550,6 @@
   "popupPageRestricted": {
     "message": "Chrome 不允许在此页面读取视频。"
   },
-  "popupPipeline": {
-    "message": "异步取帧 · RTX 插帧 · 无损 HEVC 回显"
-  },
   "popupPlayerChanged": {
     "message": "检测到播放器变更，可切换到当前视频。"
   },
@@ -565,15 +562,17 @@
   "popupRetryVideo": {
     "message": "重试增强"
   },
-  "popupShowStats": {
-    "message": "在视频上显示性能统计"
-  },
   "popupSourceLimits": {
     "message": "开启阈值"
   },
+  "popupStatsCompact": { "message": "简洁帧率" },
+  "popupStatsDetailed": { "message": "详细调试" },
+  "popupStatsInvalid": { "message": "请选择有效的视频统计档位。" },
+  "popupStatsOff": { "message": "关闭" },
   "popupSwitchVideo": {
     "message": "切换并增强"
   },
+  "popupVideoStats": { "message": "视频统计" },
   "popupWaitingLoopback": {
     "message": "正在等待 Chrome 回环网络授权。当前继续播放原视频。"
   },
@@ -892,6 +891,13 @@
   },
   "statsCollecting": {
     "message": "正在收集当前播放段的统计…"
+  },
+  "statsCompactFps": {
+    "message": "$source$ → $output$ FPS",
+    "placeholders": {
+      "source": { "content": "$1" },
+      "output": { "content": "$2" }
+    }
   },
   "statsDisplayLatency": {
     "message": "源回调→预计呈现 $arg1$",

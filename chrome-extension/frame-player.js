@@ -592,6 +592,7 @@
     const pending = [];
     const pendingAdmissions = [];
     const samples = [];
+    let statsMode = 'off';
     let profile, debugProfiling = false, nextDiagnosticId = 0, statsPanel, statsWindow, statsPosition, statsEpochAt = 0;
     const counters = { captured: 0, sent: 0, accepted: 0, received: 0, queueDrops: 0, lateDrops: 0, drawn: 0, resets: 0,
       captureGaps: 0, outputVisibilityChanges: 0, originalVisibilityChanges: 0, nv12Inputs: 0,
@@ -680,7 +681,7 @@
     }
 
     function updateProfiling() {
-      const enabled = debugProfiling || !!statsPanel;
+      const enabled = debugProfiling || statsMode === 'detailed';
       if (enabled && output && stream.enableProfiling && !profile) {
         profile = { capture: [], transport: [], serverSends: [], ingress: [], mse: [], appends: [], waitEvents: [] };
         stream.enableProfiling(nextDiagnosticId, settings?.returnDiagnostics === true);
@@ -698,18 +699,33 @@
 
     function restartStatsWindow() {
       if (!statsPanel) return;
+      if (statsMode === 'compact') {
+        statsWindow = undefined;
+        statsPanel.textContent = '';
+        statsPanel.style.setProperty('display', 'none', 'important');
+        return;
+      }
+      statsPanel.style.setProperty('display', 'block', 'important');
       statsWindow = statsSnapshot(performance.now());
       statsPanel.textContent = t('statsCollecting');
     }
 
-    function setStats(enabled) {
-      if (enabled === !!statsPanel) return;
-      if (enabled) {
+    function setStatsMode(mode) {
+      if (mode !== 'compact' && mode !== 'detailed') mode = 'off';
+      if (mode === statsMode) return;
+      statsMode = mode;
+      if (mode === 'off') {
+        statsPanel.remove();
+        statsPanel = statsWindow = statsPosition = undefined;
+        updateProfiling();
+        return;
+      }
+      if (!statsPanel) {
         statsPanel = document.createElement('pre');
         statsPanel.dataset.webVfgStats = '';
         statsPanel.setAttribute('aria-hidden', 'true');
         const styles = { position: 'fixed', display: 'block', visibility: 'hidden', 'z-index': '2147483647',
-          'pointer-events': 'none', 'user-select': 'none', margin: '0', padding: '7px 9px', border: '0',
+          'pointer-events': 'none', 'user-select': 'none', margin: '0', border: '0',
           width: 'max-content', 'max-width': 'calc(100vw - 16px)', 'box-sizing': 'border-box',
           'border-radius': '4px', contain: 'content',
           background: 'rgba(16, 19, 24, .86)', color: '#fff', 'white-space': 'pre-wrap',
@@ -717,17 +733,36 @@
         for (const [name, value] of Object.entries(styles)) statsPanel.style.setProperty(name, value, 'important');
         outputVideo.before(statsPanel);
         if (presentation === 'native-fullscreen') showInTopLayer(statsPanel);
-        restartStatsWindow();
         statsPosition = undefined;
         checkGeometry = true;
-      } else {
-        statsPanel.remove();
-        statsPanel = statsWindow = statsPosition = undefined;
       }
+      statsPanel.style.setProperty('padding', mode === 'compact' ? '3px 7px' : '7px 9px', 'important');
+      statsPanel.style.setProperty('white-space', mode === 'compact' ? 'nowrap' : 'pre-wrap', 'important');
+      statsPanel.dataset.webVfgStats = mode;
+      restartStatsWindow();
       updateProfiling();
     }
 
-    function updateStats(now) {
+    function updateCompactStats(now) {
+      if (!enabled() || video.ended || !video.isConnected) {
+        if (statsWindow) restartStatsWindow();
+        return;
+      }
+      const elapsed = now - statsWindow?.at;
+      if (statsWindow?.outputVisible === outputVisible && elapsed < 1000) return;
+      const cadence = sourceCadences.get(video);
+      const first = cadence?.[0], last = cadence?.at(-1);
+      const sourceFps = last?.mediaTime > first?.mediaTime ?
+        Math.round((last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime)) : '—';
+      const outputFps = outputVisible && statsWindow?.outputVisible ?
+        Math.round((counters.drawn - statsWindow.drawn) * 1000 / elapsed) : '—';
+      const label = t('statsCompactFps', sourceFps, outputFps);
+      if (statsPanel.textContent !== label) statsPanel.textContent = label;
+      if (!statsWindow) statsPanel.style.setProperty('display', 'block', 'important');
+      statsWindow = { at: now, drawn: counters.drawn, outputVisible };
+    }
+
+    function updateDetailedStats(now) {
       if (!statsPanel || !profile) return;
       if (!enabled()) {
         const message = t('statsWaiting');
@@ -1271,7 +1306,13 @@
 
     function render(now) {
       animationTicket = requestAnimationFrame(render);
-      updateStats(now);
+      renderVideo(now);
+      if (!active) return;
+      if (statsMode === 'compact') updateCompactStats(now);
+      else if (statsMode === 'detailed') updateDetailedStats(now);
+    }
+
+    function renderVideo(now) {
       const discover = now - lastDiscovery > 500;
       if (discover) {
         lastDiscovery = now;
@@ -1299,7 +1340,8 @@
       syncPresentation();
       if (!configuring && video.videoWidth && video.videoHeight &&
           (sourceWidth !== video.videoWidth || sourceHeight !== video.videoHeight)) configure();
-      if (!output || presentation === 'original' || (!enabled() && !(outputVisible && video.paused && !document.hidden))) return;
+      if ((!output && statsMode !== 'compact') || presentation === 'original' ||
+          (!enabled() && !(outputVisible && video.paused && !document.hidden))) return;
       if (checkGeometry || now - lastGeometryCheck > 250) updateGeometry(now);
       if (!usable) return show(false);
       if (outputVisible && lastDrawn !== undefined && now - lastDrawn > 120) show(false);
@@ -1475,13 +1517,13 @@
     document.addEventListener('fullscreenchange', syncPresentation, events);
     document.addEventListener('visibilitychange', reset, events);
     window.addEventListener('pagehide', () => stop(), events);
-    setStats(connection.stats === true);
+    setStatsMode(connection.statsMode);
     animationTicket = requestAnimationFrame(render);
     function setLimits(updated) {
       limits = updated;
       sourceAllowed();
     }
-    return { connect: stream.connect, stop, setStats, setLimits, renderStatus, playing: () => video.isConnected &&
+    return { connect: stream.connect, stop, setStatsMode, setLimits, renderStatus, playing: () => video.isConnected &&
       (presentation === 'original' || (!video.paused && !video.ended && viewportArea(video) > 0)) };
   }
 
@@ -1530,7 +1572,7 @@
       return reply({});
     }
     if (message.type === 'webvfg-frame-stats') {
-      session?.setStats(message.enabled === true);
+      session?.setStatsMode(message.mode);
       return reply({});
     }
     if (message.type === 'webvfg-frame-limits') {

@@ -5,6 +5,7 @@ const hostName = 'com.webvfg.frames';
 const popupUrl = chrome.runtime.getURL('popup.html');
 const resolutionWidths = new Map([[720, 1280], [1080, 1920], [1440, 2560], [2160, 3840]]);
 const frameRates = new Set([24, 30, 45, 60]);
+const statsModes = new Set(['off', 'compact', 'detailed']);
 const defaultSourceLimits = { resolution: 1440, frameRate: 45 };
 const hlsPlaylistTypes = ['application', 'audio'].flatMap(group =>
   ['vnd.apple.mpegurl', 'x-mpegurl', 'mpegurl'].map(type => `${group}/${type}`));
@@ -14,12 +15,13 @@ let nativePort;
 let requestId = 0;
 let lifecycle = Promise.resolve();
 let following;
-const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], showStats: null, sourceLimits: null }).then(preferences => {
+const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], statsMode: 'off', sourceLimits: null }).then(preferences => {
   const { resolution, frameRate } = preferences.sourceLimits ?? {};
   preferences.sourceLimits = {
     resolution: resolutionWidths.has(resolution) ? resolution : defaultSourceLimits.resolution,
     frameRate: frameRates.has(frameRate) ? frameRate : defaultSourceLimits.frameRate,
   };
+  if (!statsModes.has(preferences.statsMode)) preferences.statsMode = 'off';
   if (preferences.enabled) following = newTracker(preferences.enabledOrigins);
   return preferences;
 });
@@ -618,7 +620,7 @@ async function verifyFailedEndpoint(tabId, target, origin, endpoint, port) {
   }[result];
 }
 
-async function start(tabId, { documentId, origin }, replaceSessionId, stats, limits, retryFailed) {
+async function start(tabId, { documentId, origin }, replaceSessionId, statsMode, limits, retryFailed) {
   const target = { documentId };
   const response = await nativeRequest({
     action: 'start', owner: `${tabId}:${documentId}`, origin, replaceSessionId,
@@ -635,7 +637,7 @@ async function start(tabId, { documentId, origin }, replaceSessionId, stats, lim
   }
   try {
     const result = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-start',
-      sessionId: response.sessionId, direct, playingOnly: true, stats: stats === true, limits, retryFailed }, target);
+      sessionId: response.sessionId, direct, playingOnly: true, statsMode, limits, retryFailed }, target);
     const stage = result?.handshake?.stage;
     if (result?.error && (stage === 'upload' || stage === 'output')) {
       const diagnostics = await nativeRequest({ action: 'handshake-status', sessionId: response.sessionId }).catch(() => null);
@@ -770,7 +772,7 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
       }
       return;
     }
-    const result = await start(tab.id, candidate, active.sessionId, preferences.showStats, limits, canAsk);
+    const result = await start(tab.id, candidate, active.sessionId, preferences.statsMode, limits, canAsk);
     tracker.status = result.busy ? t('hostBusy') : result.status;
   } catch (error) {
     tracker.status = userMessage(error, 'playerStartFailed');
@@ -838,12 +840,12 @@ function wakeFollow() {
 
 async function handle(message) {
   const preferences = await preferencesReady;
-  if (message.type === 'preferences') return { enabled: preferences.enabled, showStats: preferences.showStats, sourceLimits: preferences.sourceLimits };
+  if (message.type === 'preferences') return { enabled: preferences.enabled, statsMode: preferences.statsMode, sourceLimits: preferences.sourceLimits };
   if (message.type === 'inspect') return inspectTab(message.tabId, frameLimits(preferences.sourceLimits), { ...message, findEmbedded: true });
   if (message.type === 'status') {
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
     const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: userMessage(error, 'hostConnectFailed') }));
-    return { ...active, enabled: preferences.enabled, sourceLimits: preferences.sourceLimits,
+    return { ...active, enabled: preferences.enabled, statsMode: preferences.statsMode, sourceLimits: preferences.sourceLimits,
       following: !!(await followedSite(following, tab)), followStatus: following?.status,
       loopbackPending: following?.loopbackRequests.has(message.tabId) };
   }
@@ -897,16 +899,16 @@ async function handle(message) {
     return {};
   }
   if (message.type === 'stats') {
-    if (message.migrate && preferences.showStats !== null) return { showStats: preferences.showStats };
-    const enabled = message.enabled === true;
-    await chrome.storage.local.set({ showStats: enabled });
-    preferences.showStats = enabled;
+    const { mode } = message;
+    if (!statsModes.has(mode)) throw new LocalizedError(t('popupStatsInvalid'));
+    await chrome.storage.local.set({ statsMode: mode });
+    preferences.statsMode = mode;
     const active = nativePort && await nativeRequest({ action: 'status' }).catch(() => null);
     if (active?.owner) {
       const [tabId, documentId] = active.owner.split(':');
-      await chrome.tabs.sendMessage(Number(tabId), { type: 'webvfg-frame-stats', enabled }, { documentId }).catch(() => {});
+      await chrome.tabs.sendMessage(Number(tabId), { type: 'webvfg-frame-stats', mode }, { documentId }).catch(() => {});
     }
-    return { showStats: enabled };
+    return { statsMode: mode };
   }
   if (message.type === 'stop') {
     await chrome.storage.local.set({ enabled: false });

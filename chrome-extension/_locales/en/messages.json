@@ -550,9 +550,6 @@
   "popupPageRestricted": {
     "message": "Chrome does not allow video capture on this page."
   },
-  "popupPipeline": {
-    "message": "Async capture · RTX interpolation · Lossless HEVC playback"
-  },
   "popupPlayerChanged": {
     "message": "The player changed. You can switch to the current video."
   },
@@ -565,15 +562,17 @@
   "popupRetryVideo": {
     "message": "Retry enhancement"
   },
-  "popupShowStats": {
-    "message": "Show performance stats on video"
-  },
   "popupSourceLimits": {
     "message": "Source limits"
   },
+  "popupStatsCompact": { "message": "Compact FPS" },
+  "popupStatsDetailed": { "message": "Detailed diagnostics" },
+  "popupStatsInvalid": { "message": "Select a valid video stats mode." },
+  "popupStatsOff": { "message": "Off" },
   "popupSwitchVideo": {
     "message": "Switch and enhance"
   },
+  "popupVideoStats": { "message": "Video stats" },
   "popupWaitingLoopback": {
     "message": "Waiting for Chrome to allow loopback network access. The original video keeps playing."
   },
@@ -892,6 +891,13 @@
   },
   "statsCollecting": {
     "message": "Collecting stats for the current playback segment…"
+  },
+  "statsCompactFps": {
+    "message": "$source$ → $output$ FPS",
+    "placeholders": {
+      "source": { "content": "$1" },
+      "output": { "content": "$2" }
+    }
   },
   "statsDisplayLatency": {
     "message": "Source callback → expected display $arg1$",

@@ -4,16 +4,13 @@
 <title data-i18n="extensionName">Web VFG</title>
 <style>
   body { width: 310px; padding: 10px; font: 14px system-ui; }
-  label, input { display: block; width: 100%; box-sizing: border-box; }
-  input { margin: 4px 0 10px; }
-  input[type=checkbox] { display: inline; width: auto; margin: 0 5px 0 0; }
+  label { display: block; }
   #options { margin-bottom: 10px; }
   #source-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 10px; }
-  #source-limits select { display: block; width: 100%; margin-top: 4px; }
+  select { display: block; width: 100%; margin-top: 4px; }
   button { margin-right: 5px; }
 </style>
 <div id="options">
-  <p data-i18n="popupPipeline"></p>
   <p id="enabled-state" data-i18n="popupLoadingSettings"></p>
   <fieldset id="source-limits" disabled>
     <legend data-i18n="popupSourceLimits"></legend>
@@ -34,7 +31,13 @@
       </select>
     </label>
   </fieldset>
-  <label><input type="checkbox" id="stats"><span data-i18n="popupShowStats"></span></label>
+  <label><span data-i18n="popupVideoStats"></span>
+    <select id="stats" disabled>
+      <option value="off" data-i18n="popupStatsOff"></option>
+      <option value="compact" data-i18n="popupStatsCompact"></option>
+      <option value="detailed" data-i18n="popupStatsDetailed"></option>
+    </select>
+  </label>
 </div>
 <button id="start" data-i18n="popupEnhanceVideo" disabled></button><button id="restore" data-i18n="popupRestoreVideo" disabled></button>
 <p id="status" data-i18n="popupFindingVideo" role="status"></p>
