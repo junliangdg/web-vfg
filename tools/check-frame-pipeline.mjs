@@ -31,7 +31,13 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     ownerDocument = document;
     currentTime = 0;
     checkVisibility() { return true; }
-    getBoundingClientRect() { return { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }; }
+    getBoundingClientRect() {
+      const left = parseFloat(this.styles.get('left')) || 0;
+      const top = parseFloat(this.styles.get('top')) || 0;
+      const width = parseFloat(this.styles.get('width')) || 640;
+      const height = parseFloat(this.styles.get('height')) || 360;
+      return { left, top, right: left + width, bottom: top + height, width, height };
+    }
     requestVideoFrameCallback(callback) { this.callbacks.add(callback); return callback; }
     cancelVideoFrameCallback(callback) { this.callbacks.delete(callback); }
     getRootNode() { return document; }
@@ -100,8 +106,9 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     element.callbacks.clear();
     for (const callback of callbacks) callback(now, metadata);
   }
+  const window = new EventTarget();
   const context = {
-    ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window: new EventTarget(), isSecureContext: secure,
+    ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window, isSecureContext: secure,
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
     URL: class extends URL {
       static createObjectURL(source) { queueMicrotask(() => source.dispatchEvent(new Event('sourceopen'))); return 'blob:test'; }
@@ -139,7 +146,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
   };
   vm.runInContext(script.replace('  chrome.runtime.onMessage.addListener',
     '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples, mseOutput };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
-  return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document,
+  return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document, window,
     get panel() { return panel; },
     get outputVideo() { return outputVideo; },
     get sourceBuffer() { return sourceBuffer; },
@@ -615,6 +622,34 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
   assert.ok(!('webVfgHidden' in replacement.dataset));
   page.presentOutput(15000, 1136);
   assert.ok('webVfgHidden' in replacement.dataset);
+
+  const sourceRect = replacement.getBoundingClientRect.bind(replacement);
+  const overlayRect = player.getBoundingClientRect.bind(player);
+  let scroll = 0, overlayMeasurable = true;
+  const scaledRect = ({ left, top, width, height }) => {
+    const x = 20 + left * 1.25;
+    const y = 30 - scroll + top * 1.25;
+    return { left: x, top: y, width: width * 1.25, height: height * 1.25,
+      right: x + width * 1.25, bottom: y + height * 1.25 };
+  };
+  replacement.getBoundingClientRect = () => ({ ...sourceRect(), top: 200 - scroll, bottom: 560 - scroll });
+  player.getBoundingClientRect = () => scaledRect(overlayMeasurable ? overlayRect() : { left: 0, top: 0, width: 0, height: 0 });
+  for (const [i, offset] of [30, 90, 180].entries()) {
+    scroll = offset;
+    page.window.dispatchEvent(new Event('scroll'));
+    page.render(1140 + i * 4);
+    const { left, top, width, height } = replacement.getBoundingClientRect();
+    const actual = player.getBoundingClientRect();
+    assert.deepEqual([actual.left, actual.top, actual.width, actual.height], [left + (width - height) / 2, top, height, height]);
+  }
+  overlayMeasurable = false;
+  page.window.dispatchEvent(new Event('scroll'));
+  page.render(1152);
+  assert.ok(!('webVfgHidden' in replacement.dataset));
+  overlayMeasurable = true;
+  page.window.dispatchEvent(new Event('scroll'));
+  page.render(1156);
+  assert.equal(player.getBoundingClientRect().top, replacement.getBoundingClientRect().top);
 
   replacement.dispatchEvent(new Event('waiting'));
   assert.ok(!('webVfgHidden' in replacement.dataset));

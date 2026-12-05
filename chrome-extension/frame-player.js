@@ -654,11 +654,16 @@
     const outputVideo = document.createElement('video');
     outputVideo.dataset.webVfg = '';
     outputVideo.setAttribute('aria-hidden', 'true');
-    for (const [name, value] of Object.entries({ position: 'fixed', display: 'block', visibility: 'hidden',
-      'pointer-events': 'none', margin: '0', padding: '0', border: '0', 'max-width': 'none', 'max-height': 'none',
-      contain: 'strict', 'will-change': 'transform', 'box-sizing': 'border-box', opacity: '1' })) {
+    const overlayStyles = { position: 'fixed', display: 'block', visibility: 'hidden', 'pointer-events': 'none',
+      top: '0px', left: '0px', right: 'auto', bottom: 'auto', margin: '0', border: '0', 'box-sizing': 'border-box',
+      transform: 'none', translate: 'none', rotate: 'none', scale: 'none', zoom: '1', animation: 'none', transition: 'none' };
+    let outputBox = { left: 0, top: 0, width: 256, height: 256 };
+    for (const [name, value] of Object.entries({ ...overlayStyles,
+      padding: '0', 'min-width': '0', 'min-height': '0', 'max-width': 'none', 'max-height': 'none',
+      'object-fit': 'fill', 'object-position': 'center', contain: 'strict', 'will-change': 'transform', opacity: '1' })) {
       outputVideo.style.setProperty(name, value, 'important');
     }
+    setOutputBox(outputBox);
     video.before(outputVideo);
     delete document.documentElement.dataset.webVfgLastStatus;
     const listeners = new AbortController();
@@ -679,7 +684,7 @@
     const readbacks = [];
     let readbackRetry;
     let output, settings, frameTicket, animationTicket, epoch = 0, previous, lastDrawn;
-    let geometry = '', usable = false, checkGeometry = true, lastGeometryCheck = 0, lastDiscovery = 0;
+    let outputClip, usable = false, checkGeometry = true, lastGeometryCheck = 0, lastDiscovery = 0;
     let presentation = 'window';
     let fullscreenTarget, pictureInPicture = false, controlsUntil = 0, pointerOverControls = false;
     let originalStyle, copiedStyle, outputVisible = false;
@@ -857,9 +862,8 @@
         statsPanel = document.createElement('div');
         statsPanel.dataset.webVfgStats = '';
         statsPanel.setAttribute('aria-hidden', 'true');
-        const styles = { position: 'fixed', display: 'block', visibility: 'hidden', 'z-index': '2147483647',
-          'pointer-events': 'none', 'user-select': 'none', margin: '0', border: '0',
-          width: 'max-content', 'max-width': 'calc(100vw - 16px)', 'box-sizing': 'border-box',
+        const styles = { ...overlayStyles, 'z-index': '2147483647', 'user-select': 'none',
+          width: 'max-content', 'max-width': 'calc(100vw - 16px)',
           'border-radius': '4px', contain: 'content',
           background: 'rgba(16, 19, 24, .86)', color: '#fff', 'overflow-wrap': 'anywhere', 'text-align': 'left', 'color-scheme': 'dark' };
         for (const [name, value] of Object.entries(styles)) statsPanel.style.setProperty(name, value, 'important');
@@ -1032,7 +1036,6 @@
       configuring = true;
       reset();
       intervals.length = 0;
-      geometry = '';
       checkGeometry = true;
       delete outputVideo.dataset.ready;
       const oldOutput = output;
@@ -1111,7 +1114,6 @@
       presentation = next;
       statsPanel?.style.setProperty('visibility', 'hidden', 'important');
       outputVideo.dataset.presentation = next;
-      geometry = '';
       checkGeometry = true;
     }
 
@@ -1460,29 +1462,44 @@
     function updateGeometry(now) {
       checkGeometry = false;
       lastGeometryCheck = now;
+      usable = viewportArea(video) > 0 && alignOutput(now);
+      statsPanel?.style.setProperty('visibility', usable ? 'visible' : 'hidden', 'important');
+    }
+
+    function alignOutput(now) {
       const rect = video.getBoundingClientRect();
       const fit = getComputedStyle(video).objectFit;
       const contain = Math.min(rect.width / sourceWidth, rect.height / sourceHeight);
       const scale = fit === 'cover' ? Math.max(rect.width / sourceWidth, rect.height / sourceHeight) :
         fit === 'none' ? 1 : fit === 'scale-down' ? Math.min(1, contain) : contain;
-      usable = scale > 0 && viewportArea(video) > 0;
-      statsPanel?.style.setProperty('visibility', usable ? 'visible' : 'hidden', 'important');
-      if (!usable) return;
       const videoWidth = fit === 'fill' ? rect.width : sourceWidth * scale;
       const videoHeight = fit === 'fill' ? rect.height : sourceHeight * scale;
-      const position = [rect.left + (rect.width - videoWidth) / 2, rect.top + (rect.height - videoHeight) / 2, videoWidth, videoHeight];
-      const parent = outputVideo.offsetParent;
-      const bounds = parent?.getBoundingClientRect();
-      const scaleX = (bounds?.width / parent?.offsetWidth) || 1;
-      const scaleY = (bounds?.height / parent?.offsetHeight) || 1;
-      const originX = parent ? bounds.left + (parent.clientLeft - parent.scrollLeft) * scaleX : 0;
-      const originY = parent ? bounds.top + (parent.clientTop - parent.scrollTop) * scaleY : 0;
-      const cssPosition = [(position[0] - originX) / scaleX, (position[1] - originY) / scaleY,
-        position[2] / scaleX, position[3] / scaleY];
+      const x = rect.left + (rect.width - videoWidth) / 2;
+      const y = rect.top + (rect.height - videoHeight) / 2;
+      const displayed = outputVideo.getBoundingClientRect();
+      if (!(displayed.width > 0 && displayed.height > 0 && videoWidth > 0 && videoHeight > 0)) return false;
+
+      // Chrome's rendered rectangle includes CSS zoom and the actual scroll and transform offsets.
+      const scaleX = displayed.width / outputBox.width;
+      const scaleY = displayed.height / outputBox.height;
+      const originX = displayed.left - outputBox.left * scaleX;
+      const originY = displayed.top - outputBox.top * scaleY;
+      const aligned = box => Math.max(Math.abs(box.left - x), Math.abs(box.top - y),
+        Math.abs(box.width - videoWidth), Math.abs(box.height - videoHeight)) <= .5;
+      if (!aligned(displayed)) {
+        const nextBox = { left: (x - originX) / scaleX, top: (y - originY) / scaleY,
+          width: videoWidth / scaleX, height: videoHeight / scaleY };
+        setOutputBox(nextBox);
+        if (!aligned(outputVideo.getBoundingClientRect())) {
+          setOutputBox(outputBox);
+          return false;
+        }
+        outputBox = nextBox;
+      }
       if (statsPanel) {
-        const left = (Math.max(position[0], rect.left, 0) - originX) / scaleX + 8;
-        const top = (Math.max(position[1], rect.top, 0) - originY) / scaleY + 8;
-        const right = Math.min(position[0] + videoWidth, rect.right, document.defaultView.innerWidth);
+        const left = (Math.max(x, rect.left, 0) - originX) / scaleX + 8;
+        const top = (Math.max(y, rect.top, 0) - originY) / scaleY + 8;
+        const right = Math.min(x + videoWidth, rect.right, document.defaultView.innerWidth);
         const maxWidth = Math.max(0, (right - originX) / scaleX - left - 8);
         const key = `${left}/${top}/${maxWidth}`;
         if (statsPosition !== key) {
@@ -1494,19 +1511,23 @@
         }
       }
       const nativeControls = presentation === 'native-fullscreen' && video.controls && (pointerOverControls || now < controlsUntil);
-      const nextGeometry = [...cssPosition, nativeControls].join();
-      if (geometry !== nextGeometry) {
-        const [left, top, width, height] = cssPosition.map(value => `${value}px`);
-        const cropX = Math.max(0, (videoWidth - rect.width) / 2) / scaleX;
-        const cropY = Math.max(0, (videoHeight - rect.height) / 2) / scaleY;
-        const controlsCrop = nativeControls ? Math.max(0, position[1] + videoHeight - (rect.bottom - nativeControlsHeight)) / scaleY : 0;
-        for (const [name, value] of Object.entries({ left, top, width, height, right: 'auto', bottom: 'auto',
-          'clip-path': `inset(${cropY}px ${cropX}px ${Math.max(cropY, controlsCrop)}px ${cropX}px)` })) {
-          outputVideo.style.setProperty(name, value, 'important');
-        }
-        if (originalStyle) video.style.setProperty('object-position', `left ${video.offsetWidth + 1}px top 0px`, 'important');
-        geometry = nextGeometry;
+      const cropX = Math.max(0, (videoWidth - rect.width) / 2) / scaleX;
+      const cropY = Math.max(0, (videoHeight - rect.height) / 2) / scaleY;
+      const controlsCrop = nativeControls ? Math.max(0, y + videoHeight - (rect.bottom - nativeControlsHeight)) / scaleY : 0;
+      const clip = `inset(${cropY}px ${cropX}px ${Math.max(cropY, controlsCrop)}px ${cropX}px)`;
+      if (outputClip !== clip) {
+        outputVideo.style.setProperty('clip-path', clip, 'important');
+        outputClip = clip;
       }
+      if (originalStyle) {
+        const hiddenPosition = `left ${video.offsetWidth + 1}px top 0px`;
+        if (video.style.getPropertyValue('object-position') !== hiddenPosition) video.style.setProperty('object-position', hiddenPosition, 'important');
+      }
+      return true;
+    }
+
+    function setOutputBox(box) {
+      for (const [name, value] of Object.entries(box)) outputVideo.style.setProperty(name, `${value}px`, 'important');
     }
 
     function render(now) {
@@ -1697,7 +1718,6 @@
         [name, value, priority, video.style.getPropertyValue(name), video.style.getPropertyPriority(name)]);
       reset();
       intervals.length = 0;
-      geometry = '';
       checkGeometry = true;
       usable = false;
       videoListeners.abort();
