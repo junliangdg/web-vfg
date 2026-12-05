@@ -1,43 +1,10 @@
-# 严格 CSP 下的端到端高吞吐流水线
+# Web VFG 帧流水线实验与实测
 
-当前帧链路是隔离世界内容脚本与本机 Host 之间的双 WebSocket 直连。以这条路径做性能基线，优先解决有测量依据的阶段等待。目标是在目标分辨率和帧率下持续接纳源帧、稳定显示增强画面，并限制队列字节数和帧龄。下游短时抖动可由有界队列吸收，持续超载时应减载或恢复原画面。 [现行技术设计](web-vfg-design.md) · [实施顺序](implementation-plan.md#严格-csp-下的端到端高吞吐流水线)
+这里记录已完成的对照实验、故障注入、实播测量及原始报告位置。文中的「生产」或「默认」指该次实验采用的版本。GPU Worker 预热、共享输入输出槽和独立封装已用于生产。异步 NVENC、扩展 Worker 上行与 4K 分块组包保留为历史实验，生产采用同步编码和页面整帧发送。[现行设计](frame-pipeline.md) · [验证指南](verification.md) · [实施计划](implementation-plan.md)
 
-## 当前链路与并发
+## GPU Worker 预热实测
 
-Service Worker 通过 Native Messaging 启动 Host 并管理会话。内容脚本在获准访问回环后先连 `/frames`，再连 `/output`。Host 分别校验视频文档 Origin 和会话票据。`/frames` 承载源帧、上行配置及反向 `accepted`，`/output` 回传初始化配置及 fMP4。任一连接失败或断开时恢复原画面。严格 CSP 下，已获回环权限的隔离世界内容脚本可在页面禁用 Worker、iframe 和页面回环请求时建立直连。回环权限、嵌入文档的 Permissions Policy 和页面对 MSE `blob:` URL 的限制仍要分别验证。 [连接与权限](web-vfg-design.md#严格-csp-与回环授权) · [双连接实现](../chrome-extension/frame-player.js#L236)
-
-```mermaid
-flowchart LR
-    A[源视频与有界读回] -->|/frames 原始像素| B[Host 异步收包与输入 FIFO]
-    B --> C[两个共享输入槽]
-    C -->|/frames accepted| A
-    C --> D[VFG 与同步 NVENC]
-    D -->|共享 HEVC 槽与管道描述符| E[Host 有界 FIFO 与 fMP4 封装]
-    E --> F[Host 下行 FIFO]
-    F -->|/output| G[Chrome 收包与 MSE 追加]
-    G --> H[增强视频解码与合成]
-```
-
-| 阶段 | 当前缓冲、并发及满载行为 |
-| --- | --- |
-| 页面取帧 | `requestVideoFrameCallback` 使用两个按序读回槽，并保留一张等待读回的 `VideoFrame`。兼容的 NV12 优先读回到共享缓冲，到发送时再复制到普通发送包。I420、RGBA 和共享读回失败后的普通路径仍可能在 `copyTo()` 返回前占用页面线程。读回完成后立即关闭 `VideoFrame`，后序结果先完成时保留槽位，等待前序交付。 |
-| Chrome 上传 | 每帧一条二进制消息，`send()` 表示提交给 Chrome。最多四帧待 `accepted`，待回包及待 MSE 追加合计最多八组。`bufferedAmount` 在发送前检查已有积压，通用水位按 `宽 × 高 × 4` 字节计算。4K 共享 NV12 在已有积压达到 2 MiB 时使用 16 ms 总让行预算。提交整帧可越过水位。额度不足时保留较新的读回结果，受阻且过期的帧会被丢弃。 |
-| Host 上行 | 每次只挂一个异步读，以最多 256 KiB 的目标缓冲逐块收取完整消息。校验后按序写入可用共享槽，写完立即回送 `accepted`。最多四条完整消息等待接纳，队列满时暂停挂读。收包和接纳可与上一组 GPU 处理重叠。 [接纳和收包](../src/native_host.cpp#L479) |
-| Host 处理 | 两个共享输入槽和两个共享 HEVC 输出槽。D3D11 上传读取完共享像素就归还输入槽。GPU 每次处理一组，VFG、CUDA 输出同步和同步 NVENC 按序执行，连续输入组依次编码中间帧、当前帧。管道发布码流描述符，Host 校验后交给独立 FIFO 封装，有额度即可在前一组封装时派发下一组。 [处理派发](../src/native_host.cpp) · [Worker 循环](../src/frames.cpp) |
-| Host 封装与下行 | 单线程按序从共享槽封装，完成后归还槽位。专用 I/O 线程按 FIFO 回传，一组 fMP4 一条消息，同一 socket 一次一个异步写。`/output` 使用 Windows 默认 TCP 发送缓冲。四个视频组、十二条消息的高水位合计预留封装、待写和在写的数据。 [封装与下行](../src/native_host.cpp) |
-| Chrome 接收与回显 | 完整消息以 `ArrayBuffer` 交付。页面回调按 FIFO 匹配结果。回显队列从空变为非空时启动追加，繁忙时由 `updateend` 释放已完成的片段额度并推进队列。单个 `SourceBuffer` 一次执行一次追加或删除。追加、解码和屏幕实显分别计时。1440p30 使用约 100 ms 固定预留，4K 使用目标上限 150 ms 的自适应缓冲。 |
-
-### 仍会相互等待的阶段
-
-- 普通读回、共享读回后的像素复制、Mojo 续写、WebSocket 消息回调和 MSE 调度共用页面线程。历史 1440p30 追踪观察到部分续写等待与 GPU 同步读回重叠，当前仍在上一帧积压至少 128 KiB 时给续写约 5 ms 的调度机会。4K30 共享 NV12 路径的深度追踪中，已匹配的续写排队多与读回完成后的同步组包重叠。 [历史追踪](implementation-plan.md#mojo-续写排队与读回避让) · [4K 追踪](#chrome-4k-上行续写追踪) · [避让条件](../chrome-extension/frame-player.js#L1094)
-- Host 的 `accepted` 走 `/frames`，已与 `/output` 的大视频包分流。下行积压仍会通过应用层传播。下行达到高水位时暂停派发，共享槽和收包 FIFO 填满后停读。Chrome 侧 `updateend` 变慢时，待追加片段占用八组总额度，也会压低上行接纳率。 [Host 派发](../src/native_host.cpp#L572) · [Chrome 发送额度](../chrome-extension/frame-player.js#L1052)
-- 普通 seek 和播放器重绑增加页面 `epoch`，清除未发的等待帧、已完成读回的待发帧和还未开始追加的旧片段。已发请求仍按 FIFO 结算，旧结果在页面丢弃，在途追加完成后归还其额度。重绑清空本地帧间隔样本。会话已配置且替代播放器的原始宽高相同时，沿用当前连接、Worker、fMP4 时间线和 MSE 起播策略，新源首帧设置不连续标志，重置 Worker 帧对并编码 IDR。原始尺寸变化或配置尚未就绪时发送 `configure`，推进 `generation` 并重建 MSE。等待新增强帧时显示原画面，连接失败时结束会话。
-
-### 开启时的 Worker 预热
-
-扩展通过 Native Messaging 请求 `prepare`，携带现有会话所有者、文档 Origin 和偶数尺寸。Host 空闲时在现有 GPU 工作线程启动 `vfg-frames.exe`，初始化 D3D11、NVIDIA VFG、NVENC 和共享槽，等待 HEVC 序列头。重复的同一请求共享四秒有效期；新的候选或 `cancel-prepare` 可终止未取用的 Worker。超时由 Host 定时器释放，从弹窗退出后也生效。
-
-`start` 携带候选尺寸，Host 在 `/frames` 握手通过后将匹配的预热 Worker 交给该会话。配置处理与预热在同一执行队列，点击过快时可以接着等待正在进行的初始化；配置尺寸不匹配、初始化失败或预热已失效时使用正常冷初始化。`configure` 回包中的 `prewarmed` 记录实际命中。两条连接均就绪后 Host 才读取输入，帧序、`accepted`、额度归还和 MSE 缓冲策略沿用现有流程。断线关闭所属 Worker 并恢复原画面。
+[预热协议](frame-pipeline.md#开启时的-worker-预热)
 
 `node tools/check-mvp-policy.mjs` 验证第 10 个样本通知、超限门槛、后台文档通知、弹窗预热去重、授权和旧 Host 回退。`node tools/check-frame-pipeline.mjs` 验证握手、慢 MSE、seek、重配、额度和恢复。独立 Release Host 实测了正在初始化时取用、尺寸/文档/Origin 不符、取消、四秒过期、`accepted`、首组单帧和次组双帧、重配及断线清理。标准位置的 Host 正被现有 Chrome 使用，`windows-release` 的通过结果来自指向 `build/startup-ab-hosts/candidate` 的独立输出。
 
@@ -58,9 +25,7 @@ flowchart LR
 
 另一次双连接页面压测以 `ArrayBuffer` 接收，下行约 **157–164 MB/s** 时，上行约 **150–160 MB/s**。该组的页面执行环境和流控设置与严格 CSP 对照不同。数据来自本地构建报告 `build/stage0-transport/direct-split-page-dh1gB0/report.json`。
 
-现有结果支持把双直连作为优化基线，并用目标 RTX 的实播判断可达档位。Port 中继会增加跨上下文的消息交接，`ArrayBuffer` 通过扩展消息传递时发生复制。早期 Port 提案可作为回环授权无法满足时的独立兼容性实验，届时应验证生命周期、复制成本及回显策略。 [Chrome 扩展消息的结构化克隆](https://developer.chrome.com/blog/structured-clone-messaging#unsupported-types) · [已有实播记录](web-vfg-design.md#性能复测)
-
-复测现有两条直连的纯上行、纯下行和双向负载。使用预分配缓冲，按实播的 HEVC 片段分布模拟下行。分别记录接收方有效 MB/s、`bufferedAmount`、`accepted` 等待、Chrome 供数空窗和 Host 挂读间隔。补测目标档位的实播，并区分传输容量、GPU 或回显背压造成的供数不足。 [性能工具](web-vfg-design.md#性能复测)
+这两组结果被用来选择双直连作为后续优化基线。Port 中继会增加跨上下文的消息交接，`ArrayBuffer` 通过扩展消息传递时发生复制。[Chrome 扩展消息的结构化克隆](https://developer.chrome.com/blog/structured-clone-messaging#unsupported-types) · [早期严格 CSP 实播对照](#早期严格-csp-实播对照)
 
 ### 各档位的理论负载
 
@@ -74,34 +39,11 @@ flowchart LR
 
 上表按十进制 MB 计算原始像素负载。实际无损 HEVC 下行大小随内容变化，高纹理和 IDR 应分别测量。60 FPS 源要求稳态平均每 16.7 ms 接纳一组，要观察 120 FPS 实显需使用能够呈现该帧率的显示配置。原视频解码、VFG、转色、NVENC 与增强视频解码还可能争用显存带宽。应同时测各阶段独跑和重叠后的速率。
 
-## 按实测瓶颈改造
+## 4K30 扩展回送基准
 
-### 4K30 扩展回送基准
+[复测方法与命令](verification.md#4k30-原样回送基准)
 
-- 用严格 CSP 测试页和 Chrome 的 ISOLATED 内容脚本运行现有取帧与双 WebSocket。测试页 `worker-src 'none'`、`frame-src 'none'`、`connect-src 'none'`。验证页面实际拒绝 Worker、iframe 和 WebSocket，同时验证隔离世界可以握手。帧路径不创建 Worker。用独立的回环测试 Host 核对 Origin 及两张票据，收齐后发送 `accepted`，把源帧包按字节原样放到下行，绕开 VFG、HEVC 和 fMP4 封装。
-- 固定每帧 12,441,600 像素字节（另计协议头）。分别测纯下行、预分配数据的双向回送，以及本地 3840×2160、30 FPS、BT.709 SDR 样片的真实取帧与原始帧回显。测试用 `<video>` 的视频轨播放原始帧，记录实际 Chrome 帧回调。产品 HEVC/MSE 保持单 `SourceBuffer` 的追加与回收规则，另行验证 MSE。先以 30 FPS 检查每方向 373.248 MB/s 的目标，再用无节拍的有界传输对照容量。
-- 扩展侧按序发布读回结果。上行 ACK 和下行消费各自归还额度。seek 后丢弃旧代数据，重配丢弃过期的回显队列，读回槽只在 `copyTo()` 结算后释放。连接失败、回显失败或浏览器读回 3 秒未结算时恢复原画面。
-- 共享读回完成即关闭源 `VideoFrame`。有发送额度时才把共享像素组装进普通发送包。背压时保留最新的未发送帧，已发送帧和回包仍按序结算，舍弃的源帧使下一帧标记为不连续。回包进入 MSE 忙时直接排队，由 `updateend` 继续追加。普通读回保留直接写入发送包的路径。
-- 用同一段媒体时间交替对照，记录 Chrome 收到、取帧、发送、Host 收齐、回送消费和回显各自的速率或 P95、丢帧、队列峰值和 Host 等待写出的时间。验收包括原样字节一致、帧序与额度有界、慢消费者与 seek、重配、断线的清理，以及 30 FPS 目标是否达到。只有两组在相同条件下可比较时才归因吞吐变化。
-- 传输长尾对照同时记录 Chrome `send()`、Chrome 网络服务的 socket 字节、Host 首字节与收齐、回送排队与写出、Chrome 收到及帧回调。先在原始 TCP 上测两个方向的容量，再比较同样字节量的 WebSocket 单向和双向回送。高开销追踪单独运行，吞吐验收使用无追踪组。目标为共同窗口内双向各 373.248 MB/s，按媒体 PTS 确认 4K30 样片每秒收到并回显 30 帧，另记连续缺帧和回显间隔。
-- 对照 Windows TCP 缓冲及下行消息大小。测试 Host 可将同一帧的原包按连续字节区间回送，扩展在同一连接上按序拼回整帧，整帧完成后才释放回包额度。切分模式最多保留一张正在拼装的帧，连接失败或帧尺寸不合法时丢弃未完成的帧并恢复原视频。对照组使用整帧消息，产品的 `/output` HEVC 协议无需采用原始回送格式。
-- 原始回显可另测基于 PTS 的定时交付，按同一固定播放预留吸收回包抖动。定时等候的帧仍占用现有额度，重置和关闭时取消定时任务。按到达 PTS 覆盖率和真实回调间隔分别判断吞吐及呈现节奏。
-
-用 Node.js 22+ 和原版 Chrome 运行。`webvfg-frame-echo` 是需显式构建的开发目标，发布构建只使用生产 Host。每轮使用一个新报告目录。`upload-capacity`、`download-capacity` 和 `duplex-capacity` 测有界饱和容量，`upload`、`download` 和 `duplex` 按 30 FPS 发包，`verify` 逐字节核对回包。`video` 测样片媒体时间 5–17 秒，可在样片参数后传入旧版 `frame-player.js` 进行 A/B。数据和逐帧时间写入每轮的 `report.json`。
-
-测试 Host 默认使用系统下行发送缓冲，上行接收缓冲为 4 MiB。`WEBVFG_ECHO_SEND_BUFFER=8388608` 可复现旧基线。原始回显默认预留 125 ms，`WEBVFG_ECHO_PRESENT_DELAY_MS=0` 可对照立即回显。`WEBVFG_ECHO_MESSAGE_BYTES=4194304` 将一个原包分成最多 4 MiB 的下行消息。`WEBVFG_ECHO_FRAGMENT_BYTES=131072` 仅改变 WebSocket 协议分片。整帧回送时可用 `WEBVFG_ECHO_TRACE=1` 记录 Chrome NetLog 和 Host 逐帧计时，再运行 `node tools/analyze-frame-echo.mjs <报告目录>` 对齐两端。
-
-```powershell
-cmake --preset windows-dev
-cmake --build --preset windows-release --target webvfg-frame-echo
-node tools/measure-frame-echo.mjs verify build/echo-verify
-node tools/measure-frame-echo.mjs download build/echo-download
-node tools/measure-frame-echo.mjs duplex build/echo-duplex
-$env:WEBVFG_ECHO_HEADED = '1'
-node tools/measure-frame-echo.mjs video build/echo-video D:\videos\sample-4k30-bt709.mp4
-```
-
-#### 2026-12-03 实测
+### 2026-12-03 实测
 
 Windows 11、Ryzen 7 5700X、RTX 4070 Ti（驱动 `32.0.16.2114`）、Chrome `158.0.8127.89`。测试页实际拒绝页面的 Worker、iframe 和 WebSocket，`crossOriginIsolated` 为 `false`，隔离世界双连接正常。四张带不同字节图案的 4K 帧回包逐字节一致。
 
@@ -122,7 +64,7 @@ Windows 11、Ryzen 7 5700X、RTX 4070 Ti（驱动 `32.0.16.2114`）、Chrome `15
 
 同机另跑严格 CSP 的生产扩展与 Host，4K30 样片在约 10 秒 PresentMon 窗口内接纳 304 帧、扩展无队列丢弃、MSE 无 `waiting`，Chrome 回调为 60.06 FPS，PresentMon 为 60.20 FPS。从弹窗关闭增强后验证原视频地址、音频和控件恢复。独立恢复验证中，真实 Chrome 拖动到 8 秒后继续增强，从 4K 切换至 1080p 后以代号 2 恢复增强，终止该测试会话的 Service Worker 后检测到 WebSocket 关闭并回到原画面。`check-frame-pipeline.mjs` 覆盖慢 MSE 的额度归还、读回乱序、seek、重配、读回超时及断线。`check-mvp-policy.mjs`、`windows-dev` 配置、Release 和测试 Host 构建均通过。浏览器基准使用预授予回环权限，提示和拒绝分支由模拟检查。
 
-#### 回环长尾与 30 FPS 复测
+### 回环长尾与 30 FPS 复测
 
 历史 `build/pipeline-capacity/capacity-summary.json` 的平衡组达到上行 671.85、下行 741.13 MB/s。该组为 Chrome 158.0.8127.37、两个网页 Worker、预分配上行 12.44 MB 包和独立生成的 6 MiB 下行包，统计共同的 5 秒窗口。历史 `capacity-8m.json` 使用双向 12.44 MB 消息，上行 644–664、下行 617–841 MB/s。两个方向独立发包，未读取或显示视频。
 
@@ -154,7 +96,9 @@ Windows 11、Ryzen 7 5700X、RTX 4070 Ti（驱动 `32.0.16.2114`）、Chrome `15
 
 额外的 Worker 测试保持页面 `worker-src 'none'` 与 `frame-src 'none'`。隔离世界中的 Blob Worker 未启动，扩展脚本 URL 的 Worker 构造抛出 `SecurityError`。扩展顶级页面可启动打包的 Dedicated Worker，嵌入测试页的扩展 iframe 无法完成 `VideoFrame` 往返。达到吞吐目标的链路使用无 Worker 的隔离世界直连。
 
-#### 生产 VFG 和 HEVC 下行发送缓冲 A/B
+## HEVC 下行与 MSE 播放缓冲
+
+### 生产 VFG 和 HEVC 下行发送缓冲 A/B
 
 生产 Host 的 `/output` 连接采用 Windows 默认发送缓冲，`/frames` 保留 2 MiB。两条连接继续独立完成握手和授权。Host 按序发送完整的 fMP4 消息，按现有队列上限传递背压，连接关闭后取消会话并恢复原画面。验证慢 MSE 时归还额度，以及 seek、重配和断线后的画面恢复。
 
@@ -175,7 +119,7 @@ Windows 11、Ryzen 7 5700X、RTX 4070 Ti（驱动 `32.0.16.2114`）、Chrome `15
 
 默认缓冲组通过真实 Chrome 的 seek 到 8 秒、4K 至 1080p 换代和断线恢复。四轮 A/B 都由弹窗恢复并检查原视频源、音频和控件。`check-frame-pipeline.mjs` 验证慢 MSE 的额度归还和取消，`check-mvp-policy.mjs` 也通过。默认 Release 路径的旧 Host 正运行，链接器无法覆盖该可执行文件。用独立 Release 目录成功构建全套目标，并用安装脚本将同一个已测新版 Host 注册到 `com.webvfg.frames`，新旧可执行文件在 Release 目录并存。正式注册后的 Chrome 验证接纳 270/270，PresentMon 60.00 FPS，MSE 等待和丢帧均为零。真实页面使用预授权，未复测授权弹窗。原始报告、逐帧追踪、输入校验和恢复记录位于 `build/production-sndbuf-ab`。
 
-#### 4K30 的最低 MSE 播放预留
+### 4K30 的最低 MSE 播放预留
 
 用 `build/4K30FPS.mp4` 复现当时的固定 110 ms 基线，按帧对齐取帧、Host 收包与处理、回传、MSE 追加、解码合成和 Windows 实显时间。0 ms 对照取消附加预留，首次播放仍需至少一组 MSE 可播帧。测试沿用严格 CSP、无浏览器帧 Worker、Windows 默认下行 TCP 缓冲以及生产 VFG 和无损 HEVC。同一媒体区间对照各固定档，先短测筛选，再用 PresentMon 长测检查是否能维持接近 60 FPS 及实显帧间隔长尾。记录 Host 接纳率、Chrome 回显帧率、实显整秒计数和帧间隔、MSE `waiting`、画面恢复及逐帧实显延迟 P95/P99。各档沿用初始化、seek、换代和错误恢复逻辑。[现行自适应缓冲](#自适应-mse-播放缓冲)
 
@@ -209,7 +153,7 @@ Windows 11、Ryzen 7 5700X、RTX 4070 Ti（驱动 `32.0.16.2114`）、Chrome `15
 
 独立双条带构建确认 4070 Ti 有两个编码引擎。以同一 15 秒样片区间和 40 ms 预留对照，双条带把两帧转色与编码 P95 从 28.7 ms 降到 17.1 ms，输入排队从 99.0 ms 降到 26.9 ms，Chrome 预期呈现 P95/P99 从 265/270 ms 降到 205/220 ms。实显从 58.04 降到 56.22 FPS，读回 P95 从 68.9 增到 81.3 ms。增加第三个读回槽后，40 ms 和 110 ms 两档实显分别为 57.68 和 56.07 FPS，读回 P95 为 101.4 和 86.9 ms。双条带与三槽仅用于独立测试，未做逐像素验证。实验未达到稳定性门槛，正式安装的浏览器扩展和 Host 使用现行生产配置。
 
-#### 自适应 MSE 播放缓冲
+### 自适应 MSE 播放缓冲
 
 在 4K 严格 CSP 的隔离测试扩展中，以动态播放目标代替固定 110 ms。根据每组 MSE 追加完成之间的墙钟间隔和新增长度估算供帧缺口，缺口加大时提高目标，稳定后缓慢回落。起播仍需一段连续可播数据。欠载后重新评估目标，输出播放速率在小范围调整，原视频和音频保持 1×。暂停、跳转或换代后清除旧的供帧统计。过久未回显时沿用原画面恢复逻辑，断线终止增强。
 
@@ -238,21 +182,15 @@ Windows 11、Ryzen 7 5700X、RTX 4070 Ti（驱动 `32.0.16.2114`）、Chrome `15
 
 生产扩展通过真实 Chrome 的暂停续播、seek、4K 至 1080p 换代和会话断线恢复。自动回归另外验证了动态目标上限、等待后抬升、稳定时回落，以及 seek 时在途旧片段保留追加额度归还且不污染新一代的供帧统计。正式构建、逐帧追踪和恢复结果在 `build/production-adaptive`。
 
-#### 近期生产改动复核
+### 近期生产改动复核
 
 取帧实现另做四轮 A/B/B/A。A 使用提交 `f587106` 的取帧实现，B 使用现行有序读回槽和发送时组包。两组共用当前 MSE 和正式注册的 Host，样片区间为 5–30 秒。A 接纳 733/750、736/750，实显 56.75、57.04 FPS，`waiting` 均为 42 次。B 两轮均接纳 737/750，实显 57.31、57.16 FPS，`waiting` 为 37、36 次。有序读回继续保留，同时验证超时、资源回收和慢消费者下的有界行为。该样片的吞吐改善较小，完整数据在 `build/production-adaptive/capture-summary.json`。
 
 生产保留 Windows 默认下行发送缓冲。原样回送的大包 A/B 验证了队列积压减少和双向 373.248 MB/s，生产 HEVC 的轻负载 A/B 接纳及实显基本持平。当前 AV1 样片未单独复测 8 MiB，因此原样回送收益不计入其生产成绩。原样回送 Host、消息切分、原始轨回显预留以及容量和追踪脚本属于开发验证工具。GPU 双条带和第三读回槽继续留在实验构建，现有无损、帧序和恢复规则仍用于生产。
 
-### 页面取帧和传输
+## Host 与 GPU 子进程的 IPC
 
-- 读回或页面调度受限时，先对照现行共享 NV12 两槽和一槽，拆开 `copyTo()` 调用、Promise 等待和 `pixels.set()` 的耗时。以源 PTS 覆盖率、最长连续漏帧和端到端尾延迟判断槽位收益。后序读回先完成时仍按序发布。过期读回结果可作废，目的缓冲须等相应 Promise 结算后才能复用。
-- 上行带宽受限时，优先验证能否扩展原生 YUV 覆盖，Host 转色要匹配色彩矩阵、范围及平面布局。原始像素仍超过目标容量的档位，再分别评估 WebCodecs 硬编码上行和站点源分片透传，计入硬解、画质、seek 与回退开销。 [读回和压缩上行计划](implementation-plan.md#降低取帧读回数据量) · [源分片实验](implementation-plan.md#mse-源视频分片透传备选上行)
-- 追踪 `send()`、Host 挂读和分块到达，定位发端供数还是收端停读。若收包缓冲分配或共享内存拷贝开销显著，试预分配或将已校验包头的像素直接读入独占槽。完整校验后才发布给 GPU。实际控制消息尾延迟超出帧龄或恢复预算时，再测试缩小已提交字节窗口或应用层切块。Beast 的分块读和单条 WebSocket 消息的协议分片都无法在该消息中穿插应用层消息。 [分块接收代码](../src/native_host.cpp#L536) · [WebSocket 分片规范](https://www.rfc-editor.org/rfc/rfc6455#section-5.4)
-
-### Host 与 GPU 子进程的 IPC
-
-#### 双共享输入槽试验
+### 双共享输入槽试验
 
 Host 按 `/frames` 消息顺序校验整帧。有空槽时先把像素写入该槽，写完即发送原格式的 `accepted`。两个共享槽各能容纳一张最大输入尺寸的 RGBA 帧，同时保留四条完整消息的收包 FIFO。两个槽都被占用时，未接纳的帧继续在该 FIFO 等待，FIFO 满后暂停挂读。`accepted` 只归还 Chrome 的四帧上行额度。下行和 MSE 仍各按原有条件归还各自额度。
 
@@ -274,7 +212,7 @@ GPU Worker 依次收到槽号和帧标志。`UpdateSubresource` 读取完该槽�
 
 `windows-dev` 配置、Release 构建、`check-frame-pipeline.mjs`、`check-mvp-policy.mjs` 均通过。从同一样片抽检 Chrome 到 Host 的 24 张 NV12 帧，以及离线解码的 32 张 HEVC 输出与编码前 NV12，整帧 SHA-256 全部一致。实际 Host 在下行停读时停止归还更多上行额度，恢复读取后 14 组按序结算，覆盖预排队换至 1080p、seek 不连续标记、在途断线和同一 Host 重连。Chrome 从样片 4 秒拖至 20 秒后重新收到输出，关闭 Host 后原视频继续播放。本次未开启增强回放或测量实显。
 
-#### 独立 fMP4 封装队列试验
+### 独立 fMP4 封装队列试验
 
 Host 收齐一组 HEVC 码流后，把码流和帧时间信息送入独立线程上的 FIFO。该组一经移交，GPU 线程可处理下一组。封装线程独占 fMP4 时间线和片段序号，封装完成后按原顺序送入 `/output`。两个共享输入槽的写入、`accepted` 和归还时点沿用双槽方案。
 
@@ -297,7 +235,7 @@ Host 收齐一组 HEVC 码流后，把码流和帧时间信息送入独立线程
 
 `windows-dev` 配置、Release 构建、两项扩展回归、正常下行及慢下行恢复均通过。独立测试构建每组延迟封装 180 ms，与下行停读叠加后恢复，14 组和重配消息按序结算。封装停顿 3.5 秒触发超时，暂停期间只接纳四帧，旧会话无二进制回包，新会话可重配。实际 Chrome 验证 seek 和 Host 关闭后源视频持续播放。抽检 24 张上行 NV12 和离线解码的 32 张 HEVC 输出，整帧 SHA-256 均一致。
 
-#### 共享 HEVC 输出槽试验
+### 共享 HEVC 输出槽试验
 
 独立封装继续使用两组预留容量。Host 在派发前为该组预留一个独占 HEVC 槽，并随输入槽号发送。Worker 把每个锁定的 NVENC access unit 复制到该输出槽的连续字节区间，再经管道发布槽号、长度和诊断数据。每槽最多两帧，每帧仍受既有 `maxRgbaFrameBytes` 上限约束。两槽共享映射总容量约 126.6 MiB。Host 校验描述符后直接从共享内存封装 fMP4，封装完成才归还槽位。两槽满时暂停派发，已派发组保有完成所需容量。浏览器协议、接纳时点和最终输出顺序保持一致。
 
@@ -318,7 +256,7 @@ Host 收齐一组 HEVC 码流后，把码流和帧时间信息送入独立线程
 
 `windows-dev`、Release 构建和两项扩展回归通过。正常及每组额外延迟封装 180 ms 的 Host 流控测试均在恢复下行后按序结算 14 组，覆盖重配、seek 不连续标记和断线重连。停止封装 3.5 秒触发超时，无效槽号描述符按帧处理失败关闭会话，两种情况下均未返回错误帧且可开启新会话。Chrome 拖动进度后恢复接收，关闭 Host 后原视频继续播放。额外延迟封装 65 ms 的独立测试对齐了 48 组槽位占用记录，其中相邻两组占用不同槽的区间重叠 47 次，同槽复用均晚于前一次封装完成。该轮 24 张上行 NV12 帧和 32 张离线解码 HEVC 帧的整帧 SHA-256 均与对应参考一致。
 
-#### NVENC 异步编码试验
+### NVENC 异步编码试验
 
 以共享 HEVC 输出槽版的同步编码作 A。B 在驱动支持时，用一个 NVENC 会话最多同时派发两组源帧。VFG 和编码提交保持单线程有序，保留 CUDA 输出同步。每个 HEVC 槽配两套独立的 NV12 表面、码流缓冲和完成事件。回收线程按提交顺序等待事件、非阻塞锁定码流并复制到共享槽，Host 按组序交给原有封装线程。保持无损 QP 0、无 B 帧、关闭 lookahead 和间断时强制 IDR。驱动未报告异步能力时在同一协议下逐帧同步编码。
 
@@ -342,7 +280,9 @@ B1、B2 分别有 274、231 次在上一组码流复制完成前开始处理下�
 
 `windows-dev`、Release 构建、两项扩展回归和 `git diff --check` 通过。正常下行和独立测试构建（回收每张额外等待 26 ms、封装每组额外等待 65 ms）在下行停读时各接纳 6 组，恢复后按序结算 14 组，覆盖不连续标记、4K 切换至 1080p、在途断线和同一 Host 重连。额外回收等待 3.5 秒、强制退出 Worker、无效槽号及封装停顿 3.5 秒均触发预期的失败回复，旧会话无二进制回包，能重开会话。实际 Chrome 由 seek 恢复收帧，关闭 Host 后源视频继续播放。独立构建强制禁用异步时，同一样片短测按序接纳和输出 120/120，峰值一组在途。异步试验构建抽检 24 张上行 NV12 及 32 张离线解码 HEVC 输出，整帧 SHA-256 均与对应参考一致，并核对 120 组共享槽生命周期。
 
-#### 真实网页 4K30 无回放复测
+## 真实网页取帧与上行
+
+### 真实网页 4K30 无回放复测
 
 2026-12-04 使用 Chrome 158.0.8127.89、RTX 4070 Ti 和实际注册的异步 NVENC Host。真实 [YouTube 视频](https://www.youtube.com/watch?v=GsAyY1CoCGM) 锁定 3840×2160、30 FPS，使用 AV1 SDR 源轨和 D3D11 硬解，统计源 PTS 2–22 秒。测试扩展沿用生产取帧和传输，在完整接收 fMP4 后丢弃，未启用 MSE 或增强播放。表中输出率按收到的 HEVC 图像张数除以源媒体时长计算，端到端在 Chrome 收到完整 WebSocket 消息时结束。延迟单位为 ms。
 
@@ -356,7 +296,7 @@ B1、B2 分别有 274、231 次在上一组码流复制完成前开始处理下�
 
 各轮发送、ACK 和输出组按 PTS 一致。有窗口第二轮缺少 9 张源帧中的 4 张未收到源回调，5 张在发送前因浏览器发送积压丢弃。四轮 YouTube 的 Host 入槽前排队 P95 约 0.003 ms，槽内等待 P95 约 0.10–0.11 ms，Host 分块追踪未见待接纳队列满而停挂读。NetLog 轮单独计量，避免把追踪开销纳入普通轮。对齐的 564 组中，Chrome `send()` 至最后一笔 socket 写入的 P95/P99 为 144.0/186.0 ms，最后一笔写入至 Host 收齐为 1.86/1.91 ms。226 个超过 33.3 ms 的上行样本中，208 个在调用 `send()` 时前一条 WebSocket 消息尚未写完。该轮两个末尾回包缺 Host 批次诊断，保留在接纳和输出计数中。报告位于 `build/real-web-4k-study`。
 
-#### Chrome 4K 上行续写追踪
+### Chrome 4K 上行续写追踪
 
 2026-12-04 在同一 YouTube 页面、源轨、2–22 秒区间和有窗口 Chrome 下，使用注册的异步 NVENC Host。每个 NV12 上行包带 12,441,600 字节像素和 12 字节头。两轮深度追踪同时记录 Chrome 任务流、Mojo watcher、`WebSocketSend`、分片头、socket 写入和 Host 分块读回调。按发送序号、PTS、分片字节数和时间对齐 598、597 组。另用 A/B/B/A 复测常态。A 使用默认取帧，B 在测试副本把 1440p30 的读回避让扩至 4K30，当 `bufferedAmount` 至少为 128 KiB 时给续写约 5 ms 调度机会。四轮 A/B 保留 Host 分块计时，关闭 Chrome 深度追踪与 NetLog。全部六轮收到 fMP4 后直接丢弃，未启用 MSE 或测量实显。
 
@@ -379,7 +319,7 @@ Chrome `send()` 到最后一笔 socket 写入的 P95/P99 分别为 45.4/131.3 �
 
 两轮 B 的整秒桶最低回包多一组，滑动 1 秒的最低值与 A 一致，上行 P95/P99 一轮变差、一轮改善，因此生产取帧配置未采用这项改动。逐帧对齐和回包汇总位于 `build/real-web-4k-study/chrome-supply`，可用该目录的 `summarize.mjs` 复算接纳率与分位数，并校验发送、接纳和回包顺序。
 
-#### 扩展 Dedicated Worker 上行试验
+### 扩展 Dedicated Worker 上行试验
 
 A 使用现行内容脚本直连。B 由视频文档取帧和读回，通过扩展文档的私有 `MessagePort` 转移普通 `ArrayBuffer` 的所有权，由扩展 Dedicated Worker 写帧头、组包并连接 `/frames`。两组的 `/output` 都留在视频文档。保留一个上行连接、现行帧格式、源 PTS、连续帧标记和 Host `accepted` 语义。扩展文档无权降低源文档的回环授权要求。试验 Host 仅在该 Native Messaging 会话显式请求 Worker 上行时，将 `/frames` 票据绑定到已配置的扩展 Origin，`/output` 仍绑定视频 Origin。使用独立构建和测试扩展，保留站点 CSP 和常规链路。
 
@@ -406,7 +346,7 @@ Chrome 任务与 socket 追踪单独运行。统计发送线程上成功关联�
 
 故障注入在真实 YouTube 页额外延迟 Worker 250 ms，观察到背压丢帧，移除延迟后恢复回包。拖动到 12 秒后继续取帧，4K 切换到 1080p 后收到新代回包。移除 Worker 后测试会话停止，原视频继续播放，峰值四帧待接纳。`check-frame-pipeline.mjs`、`check-mvp-policy.mjs`、`windows-dev` 配置、Windows Release 构建和 `git diff --check` 通过。逐轮数据、按帧对齐和试验代码位于 `build/real-web-4k-study/worker-uplink`。
 
-#### 页面到扩展 Worker 的共享 NV12 双槽试验
+### 页面到扩展 Worker 的共享 NV12 双槽试验
 
 先在同一个 YouTube 4K30 页面验证共享缓冲能否跨内容脚本、扩展文档和 Dedicated Worker 使用。保留网页实际的 CSP 和跨源隔离状态，沿已有扩展中继的 `MessagePort` 测试共享 Wasm 内存和它的 `SharedArrayBuffer`，用普通可转移缓冲核对通道，再以双方互相能读到的写入验证共享身份。另验内容脚本直接创建 Worker 的入口。只有共享身份验证通过才用原生 NV12 帧验证双槽和测量性能。启动无法建立共享时结束试验，现行页面双直连继续工作。
 
@@ -425,7 +365,7 @@ Chrome 任务与 socket 追踪单独运行。统计发送线程上成功关联�
 
 Mojo 数据取深度追踪中 358 次至少 5 ms 的帧内停顿，逐次关联发送线程任务投递和执行。Trace 和 NetLog 的两个分片头时间差为 1.11、1.25 ms，按发送序号、分片长度和时间复核后纳入。`check-frame-pipeline.mjs` 和 `git diff --check` 通过。
 
-#### 页面直连的 4K NV12 分块组包试验
+### 页面直连的 4K NV12 分块组包试验
 
 保留内容脚本的双 WebSocket 直连和异步 NV12 双槽。4K NV12 组包时，如果上行仍有至少 128 KiB 缓冲，把 12,441,600 字节的像素按 2 MiB 复制到同一个普通发送包。每块之间返回事件循环，让 Chrome 处理已投递的 WebSocket Mojo 续写。空闲上行沿用整段复制。队头在组包期间保有一个共享槽和一个发送包，队尾不得越过队头发送。写完才提交连续帧标记、占用原有接纳和回包额度，并一次 `send()` 发送完整帧。
 
@@ -457,7 +397,7 @@ Mojo 数据取深度追踪中 358 次至少 5 ms 的帧内停顿，逐次关联�
 
 分块保留为实验。常规四轮的端到端延迟和最差单秒回包尚未显示可重复的收益，默认链路继续整段组包。`build/real-web-4k-study/chunked-pack` 保留 A/B 内容脚本、`chunked-pack.patch` 和逐轮报告。`worker-uplink/measure-chunked-pack.mjs` 接收两份内容脚本作为第四个参数，分别用独立目录运行。在应用 B 的源码上，`check-frame-pipeline.mjs` 验证 12,441,600 字节像素一致、乱序读回、组包期间的槽上限、上行高水位、过期、seek、4K 到 1080p 重配与断线，原有回归还验证慢 MSE 的额度归还。`check-mvp-policy.mjs` 和 `git diff --check` 通过。实测统计截至 Chrome 收齐 fMP4。
 
-#### YouTube 4K30 默认链路完整回显复测
+### YouTube 4K30 异步 NVENC 完整回显复测
 
 2026-12-04 在有窗口的 Chrome 158.0.8127.89 用真实扩展弹窗增强同一 [YouTube 视频](https://www.youtube.com/watch?v=GsAyY1CoCGM)。使用页面直连、共享 NV12 双读回槽、整段组包、Host 共享输入与 HEVC 输出槽、异步 NVENC、独立 fMP4 封装及 4K 自适应 MSE。源 AV1 SDR 和回显 HEVC 均用 D3D11 硬解。关闭 Chrome 深度追踪和 NetLog。首轮在源媒体 19.94 秒发生 YouTube 缓冲，未覆盖计划的 16–24 秒。补测预先确认视频缓冲覆盖所需区间，统计源 PTS 6–14 秒及其周围约 10.1 秒的 PresentMon 实显。
 
@@ -465,7 +405,7 @@ Host 接纳 238/240（99.2%），测量区间已发送的 238 帧全部接纳并
 
 Chrome 回显帧回调为 56.55 FPS，PresentMon 实显为 57.05 FPS，最低整秒为 48 帧，最长实显间隔为 75.00 ms。MSE 记录 17 次 `waiting`。取帧到 Chrome 预计显示时间 P95/P99 为 225/240 ms。退出增强后验证原视频、音频及控件恢复。报告位于 `build/real-web-4k-study/full-playback-20261204/early-window`。
 
-#### 完整回显下的 NV12 读回和 Mojo 续写
+### 完整回显下的 NV12 读回和 Mojo 续写
 
 在同一 YouTube 4K30 页面、源 PTS 6–14 秒开启默认的完整回显执行一次 Chrome 追踪。按媒体时间戳对齐 NV12 两平面读回、后台线程的排队和执行、GPU 进程读回处理以及页面回调。区分 HEVC 与 AV1 的解码事件并核对 DirectComposition 和 Mojo 续写的重叠。GPU 进程事件提供命令处理的墙钟耗时，不能拆出硬件引擎利用率和驱动内部等待。
 
@@ -497,7 +437,7 @@ Chrome 回显帧回调为 56.55 FPS，PresentMon 实显为 57.05 FPS，最低整
 
 启用组包前短等策略。补测中 115 帧进入等待，实际等待 P95 为 11.6 ms，Chrome 任务调度使执行时刻可能超过 8 ms 预算。超过 33.3 ms 的上行样本从 98 降到 46，最大值从 84.88 升到 98.97 ms。该对比包含每种配置各一轮的自然运行波动。页面管线回归覆盖 NV12 字节、乱序读回、积压清除和超出等待预算、seek、重配及断线，既有慢消费者与 MSE 额度回归通过。每轮实际启动和恢复原视频的验证均通过。Windows Release 构建已更新开发扩展。逐帧读回对齐、NetLog 对齐和三个无追踪结果位于 `build/real-web-4k-study/full-playback-20261204`。
 
-#### 4K 上行首片头前的排队
+### 4K 上行首片头前的排队
 
 对短等方案在同一 YouTube 4K30 源 PTS 6–14 秒追踪一次，保留带增强解码和合成的完整回显，以便复现原来出现约 99 ms 上行的条件。逐帧对齐组包前等待、`send()`、前一帧最后一次 socket 写入、本帧首片头、Mojo 续写及 Host 收齐。前一次未开启网络追踪的最大样本只用来核对已记录的页面和 Host 时间。
 
@@ -532,7 +472,7 @@ Chrome 回显帧回调为 56.55 FPS，PresentMon 实显为 57.05 FPS，最低整
 
 无追踪复测中，上行尾延迟和取帧到 Host 的最大值下降，取帧到 Host 的 P95/P99 各升约 8/7 ms，组包前等待 P95 从 11.4 增至 24.3 ms（未等待计 0）。本轮退出后原视频、音频和控件恢复。对比汇总见 `build/real-web-4k-study/full-playback-20261204/tail-two-mib-untraced/comparison.json`。
 
-#### 2 MiB 积压下的 16 ms 总让行
+### 2 MiB 积压下的 16 ms 总让行
 
 从 4K 共享 NV12 队头首次因积压让行开始计时。积压达到 2 MiB 时，组包前最多继续主动让行到同一个 16 ms 截止点。积压降到 2 MiB 以下时，沿用从同一起点算的 8 ms 短等。满预算后，下一次页面任务调度到队头且发送额度允许时整段组包，Chrome 任务排队可能让实际等待超过预算。积压提前解除时直接重查发送，等待中的过期帧按原规则释放。seek、重配和断线清理待发槽和定时器。
 
@@ -549,7 +489,7 @@ Chrome 回显帧回调为 56.55 FPS，PresentMon 实显为 57.05 FPS，最低整
 
 采用 16 ms 总预算。相对原 2 MiB 方案，上行 P99 与最大值下降，取帧到 Host 的 P95/P99 各缩短约 12 ms，最大值增加 16.2 ms。实际让行包含页面唤醒等待，最大为 23.4 ms。回归覆盖软硬等待预算、过期、槽复用、seek、重配、断线与慢消费者。帧流水线、MVP 策略和 Windows Release 构建通过，退出后原视频、音频和控件恢复。对比汇总见 `build/real-web-4k-study/full-playback-20261204/tail-two-mib-16ms/comparison.json`。
 
-### 生产收敛与复测
+## 生产收敛与复测
 
 保留双共享输入槽、独立有界封装和共享 HEVC 输出槽。生产 NVENC 恢复单会话同步编码，每次派发一组，继续与前一组封装重叠。移除异步能力分支、独立码流回收线程及其专用资源和计时。浏览器继续使用双 WebSocket、异步 NV12 双槽及带 16 ms 总预算的整帧组包。浏览器握手、帧格式、接纳与回包额度继续遵循现行协议。升级内部 IPC 版本校验，Host 与 GPU Worker 作为一套构建和安装，混用版本时结束增强并恢复原视频。
 
@@ -557,11 +497,11 @@ Chrome 回显帧回调为 56.55 FPS，PresentMon 实显为 57.05 FPS，最低整
 
 最终同步构建通过 `cmake --preset windows-dev`、`cmake --build --preset windows-release`、两项扩展回归和 `git diff --check`。实际双 WebSocket 拒绝错误 Origin、无效或重复使用的票据，以及在上行之前发起的下行握手。下行停读时接纳 6 组，恢复后按序处理完 14 组，覆盖 seek 的不连续标记、4K 到 1080p 的排队重配、在途断线和同一 Host 重开会话。在严格 CSP 的本地 Chrome 页面用 `4K30FPS.mp4` 验证，24 张 4K 上行 NV12 的 Chrome 与 Host 哈希一致，32 张 HEVC 离线解码的 NV12 与编码前参考逐字节一致。结果位于 `build/shared-hevc-study` 的 `native-flow-production-sync-auth-review.json` 和 `production-sync-pixels`。
 
-上表三轮完整回显的数据均使用异步 NVENC。2026-12-05 用同步版在同一 YouTube 4K30 源轨的 6–14 秒做无追踪完整回显，接纳 239/240，PresentMon 实显 57.66 FPS。上行到 Host 收齐 P95/P99 为 38.69/52.17 ms，取帧到 Host 收齐为 102.33/112.78 ms。报告见 `build/real-web-4k-study/sync-full-diagnosis-20261205`。
+[16 ms 让行对照](#2-mib-积压下的-16-ms-总让行)的三轮完整回显均使用异步 NVENC。2026-12-05 用同步版在同一 YouTube 4K30 源轨的 6–14 秒做无追踪完整回显，接纳 239/240，PresentMon 实显 57.66 FPS。上行到 Host 收齐 P95/P99 为 38.69/52.17 ms，取帧到 Host 收齐为 102.33/112.78 ms。报告见 `build/real-web-4k-study/sync-full-diagnosis-20261205`。
 
 本轮整理后重新通过 Windows Release 构建、两项扩展回归及本机慢下行、seek、排队重配和断线重连检查（停读时接纳 6 组，恢复后 14 组按序返回）。另在同一会话连续发送 16 组，前后各 2 组关闭诊断、中间 12 组开启，所有组的 ACK、输出顺序和逐张编码总耗时均通过校验，12 组详细样本的码流回收时间均包含交付时间。本地严格 CSP 页用 `4K30FPS.mp4` 抽检 24 张上行 NV12 和 32 张解码后的 HEVC 图像，逐帧 SHA-256 全部匹配。结果在 `build/shared-hevc-study` 的 `native-flow-final-review.json` 和 `final-review-pixels`。本轮验证限于功能与像素，网页完整回显性能沿用下文历史记录。
 
-#### 同步版真实网页长测
+### 同步版真实网页长测
 
 Chrome 158、4K30 AV1 SDR 与 HEVC 回显均使用 D3D11 硬解。两次起播取得源媒体 6–58 秒和 81–138 秒，共 109 个互不重叠的有效播放秒。开启详细面板，关闭 Chrome Trace 和 NetLog。前段每约 8 秒读取一次完整统计，5 个最慢上行样本在读统计的 30 ms 内开始发送。剔除从取帧至回包与每次采样前后 250 ms 重叠的帧，前段上行 P95/P99 从 37.47/59.09 变为 36.67/53.45 ms。后段用测试扩展副本收集相同的生产计时，结束时一次导出，播放期间仅轮询播放器状态。
 
@@ -576,17 +516,202 @@ Chrome 158、4K30 AV1 SDR 与 HEVC 回显均使用 D3D11 硬解。两次起播�
 
 源播放也出现独立停顿。从开头播放，开启和关闭增强的原视频都在 59.928 秒进入等待，缓冲止于 60.001 秒，随后 YouTube 播放器报错。从后面起播时原视频在 139.926 秒再次进入等待。两段性能分位数均取停播前已收齐的样本。前段长测的 PresentMon 报告丢失 ETW 事件，后段统计 Chrome 回显帧回调。源播放器错误使长测末尾的原视频续播断言未通过，短测的恢复断言通过。诊断数据与图表分别位于 `build/real-web-4k-study` 下的 `sync-full-long-observed-20261205`、`long-source-only-20261205` 和 `sync-offset75-20261205`。
 
-### 额度归还与换代
+## 早期单连接与中继实验
 
-- 当页面收包回调过长或 MSE 经常占满当前窗口时，把收包回调缩到校验和入队，再由单个短任务推进 MSE。保留原有播放预留完成 A/B。追加等待字节、`SourceBuffer` 操作完成和已缓冲的可播放时长各自计量。成功追加才推进可播放位置，错误或中止时回收该操作占用的资源。
-- 先为各队列设组数、字节和最老帧龄预算，并为已派发工作预留可完成的输出容量。队列条数取达到目标吞吐所需的最小值。需要跨进程或 WebSocket 扩大重叠时，再为相应资源引入显式额度。每项额度在下游预留后才发放，在对应消费者释放后才归还。Host 写完只释放 Host 缓冲，页面追加完成才释放页面的待追加预算。
-- 新协议可用 `generation/seq` 标识媒体和完成事件，关联各端独立的额度账目。如在 `/frames` 上新增 Chrome 发往 Host 的取消或下行额度归还消息，测试这些消息排在大上行包后或 Host 暂停挂读时的等待，保留已授信数据的接收容量和本地结束会话的路径。现行 `/output` 只接收协议控制帧，收到 Chrome 发来的应用数据会关闭会话。 [当前 `/output` 读路径](../src/native_host.cpp#L393)
-- 积压超过帧龄预算时优先淘汰尚未提交的过期源帧，下一组标记不连续。若必须丢弃已编码的参考链，从新 IDR 恢复。换代时停止接纳旧代，已经在途的操作继续计入总预算，迟到或重复的回包只结算一次且只归还所属代的额度。新代从实际空出的容量启动，无法按预算清理时结束增强并恢复原画面。
+这些测量来自单连接及中继仍在评估的版本。单连接、iframe、Port 和当时的权限回退属于历史方案。现行扩展在获准访问回环后使用双连接，失败时恢复原画面。[现行握手](frame-pipeline.md#双-websocket-与配置)
 
-## 回归与性能验收方法
+### 合成回环时延
 
-- 详细调试的 MSE 追加 P95 在 `updateend` 按媒体片段采样，回显帧回调只用于取帧至预计呈现的延迟。用模拟慢追加验证 seek 前已开始的旧片段完成时归还自己的额度，完成记录从新播放段排除。再验证无回显回调、两帧片段及重配后的样本数和恢复后的计时。[详细调试面板口径与验收](web-vfg-design.md#性能复测)
+Windows 11 和 Chrome 158 上的本机回环测试使用合成二进制数据对比传输时延。每次发一包，C++ 收齐后回复小 ACK，每组记录 48 个预热后的样本。后续有界连续发包的结果见[双向吞吐测试](frame-pipeline-experiments.md#websocket-持续吞吐实测)。
 
-- 使用同一源轨、媒体区间、Chrome、驱动、GPU、显示刷新率和播放预留交替做 A/B。先测 1080p30 基线，再测受影响的 1440p30、1440p60 或 4K30 档位，并加一组高纹理样片。先用低开销计时确认收益，再单独做深度追踪和逐字节校验。
-- 记录源 PTS 覆盖率、接纳率、最长连续漏帧、各段 P50/P95/P99、队列组数和字节峰值、最老帧龄、MSE `waiting`、音画偏差与 PresentMon 实显帧间隔。端到端延迟按帧计算。页面帧回调、`updateend` 和 Windows 实显分别报告。
-- 对改动的阶段注入慢 GPU、慢封装、慢读、慢 MSE 或进程退出。验证内存有界、可取消、超时可恢复。覆盖暂停、seek、重配、结果迟到、严格 CSP、回环分别允许与拒绝，以及 MSE 的 `blob:` 被阻止。两条连接启动与断开及帧序可先跑现有回归脚本。 [帧链路回归](../tools/check-frame-pipeline.mjs) · [浏览器基准](../tools/measure-uplink.mjs) · [汇总工具](../tools/summarize-uplink.mjs)
+| 负载与指标 | 扩展 iframe 中继 | 内容脚本直连 |
+| --- | ---: | ---: |
+| 1440p NV12 等量数据，页面发出到 C++ 收齐 P95 | 35.8 ms | 18.6 ms |
+| 4K NV12 等量数据，ACK 往返 P50 | 77.6 ms | 37.7 ms |
+
+4K 等量数据用于测量大包传输。测试时的 MVP 视频输入上限为 2560×1440 或竖屏 1440×2560。模拟公网 HTTPS 页面的测试中，Chrome 已授予站点回环权限、Host 接受会话绑定的网页 Origin 后，直连成功。原始数据保存在本地构建目录的 `build/websocket-benchmark/followup.json` 和 `public-https.json`。
+
+### 直连、iframe 与 Port 的实播
+
+使用默认构建目录的 0.6.9 Host 与扩展、Chrome 158.0.8127.37、RTX 4070 Ti 和 PresentMon 2.6.0，在 [同一 YouTube 视频](https://www.youtube.com/watch?v=GsAyY1CoCGM) 锁定 2560×1440、30 FPS，按直连→iframe、iframe→直连顺序各测一次。接纳和传输延迟统计取相同的 16–24 秒片段，丢帧和实显统计取约 10 秒的采集窗口。
+
+| 指标 | 直连，两轮 | iframe 回退，两轮 |
+| --- | ---: | ---: |
+| 源帧接纳 | 239/240、240/240 | 240/240、240/240 |
+| 扩展队列丢帧 / 回显播放器丢帧 | 1/17、0/16 | 0/18、0/22 |
+| 取帧→Host 收齐 P95 | 49.5、49.4 ms | 52.7、46.2 ms |
+| Host 发出→页面收到 P95 | 25.2、29.4 ms | 30.6、31.3 ms |
+| PresentMon 主视频交换链实显 FPS | 59.68、60.12 | 59.96、59.89 |
+
+直连移除了页面→iframe WebSocket 的 6.4–6.7 ms P95，并降低回包延迟；取帧→Host 收齐没有稳定改善。四轮实显帧间隔 P95 均约 25 ms，最长 35–60 ms，无法视为稳定 60 FPS。该视频菜单未提供 60 FPS 源轨。本次汇总保存在 `build/youtube-2k30-v069-ab-summary.json`，各轮包含 `run.json`、`present.csv` 和恢复原画面的验证结果。
+
+另在拒绝回环权限且阻止 iframe 的独立配置中验证 Port 回退：接纳 232/240，扩展队列丢 11 帧，Host 发出→页面收到 P95 为 43.0 ms，PresentMon 记录 56.78 FPS。Port 能正常回显和恢复原画面，但不满足此样片的 60 FPS 目标。
+
+### 直连尾延迟复测
+
+同环境、同视频与片段，用 Chrome 媒体时间戳对齐 PresentMon：旧版基线 22 次 `waiting` 中，17 次下一回包未到、18 次匹配到至少一个实显长间隔（≥24 ms，按时钟及两端帧时间戳匹配）。19 次发生时缓冲不足一帧，其中 14 次下一回包还未到。一个回包间隔为 73.3 ms 的样本中，Host 写回耗时 43.7 ms；另一个间隔为 76.3 ms 的样本中，WebSocket 发出到 Host 收齐耗时 53.9 ms。Host 输出队列基线 P95 仅 0.25 ms，写回和上行尾部都是抖动来源。
+
+| 直连版本 | 上行 / 回包 P95 | `waiting` / 回显丢帧 | PresentMon FPS |
+| --- | ---: | ---: | ---: |
+| 优化前基线 | 40.0 / 30.9 ms | 22 / 23 | 60.07 |
+| 仅 WebSocket 写分片 4→128 KiB | 22.2 / 21.7 ms | 12 / 14 | 59.98 |
+| 加 2K30 直连 100 ms 播放缓冲，带追踪两轮 | 21.5–27.0 / 24.5–28.6 ms | 0 / 0、0 / 0 | 59.99、59.99 |
+| 最终版，不启用 Chrome 媒体追踪三轮 | 19.5–30.6 / 21.0–24.6 ms | 4 / 10、0 / 1、0 / 0 | 58.99、60.02、60.00 |
+
+两轮带追踪的缓冲版各完整接纳 240/240；60 个能对齐的剩余长间隔均未跳过 HEVC 帧。无追踪异常轮接纳 238/240，浏览器源视频掉了两帧，出现 135 ms 源帧回调间隔，回包间隔 107.3 ms、实显间隔最长 130.0 ms。最终版取帧→MSE 预期呈现 P95 为 145–155 ms，基线为 130 ms。逐帧与 P99 详情见 `build/youtube-2k30-tail-summary.json`。
+
+### 上下行拷贝与读写优化复测
+
+当时的 Host 以最多 256 KiB 的目标缓冲分块收取 WebSocket 消息，收齐后才交给 GPU Worker。测试以每组 fMP4 一条 WebSocket 消息下发，关闭自动分片，使用 2 MiB TCP 发送缓冲和 100 ms 播放预留。HEVC NAL 直接写入最终 `mdat` 后回填 `trun`，省去复制整个样本区。[生产下行缓冲 A/B](frame-pipeline-experiments.md#生产-vfg-和-hevc-下行发送缓冲-ab)
+
+用默认构建目录的 Host 与扩展、同环境和同一 YouTube 2K30 视频对比直连前后各两轮。接纳及传输取媒体时间 16–24 秒，PresentMon 记录约 10 秒。
+
+| 指标 | 优化前，两轮 | 优化后，两轮 |
+| --- | ---: | ---: |
+| 取帧→Host 收齐 P95 | 33.0 / 26.9 ms | 24.5 / 22.9 ms |
+| WebSocket 发出→Host 收齐 P95 | 22.9 / 18.4 ms | 15.5 / 14.8 ms |
+| Host 发出→页面收到 P95 | 24.4 / 19.6 ms | 20.4 / 17.2 ms |
+| Host WebSocket 写完成 P95 | 22.9 / 17.7 ms | 6.1 / 6.1 ms |
+| 取帧→页面收到 P95 | 71.0 / 59.8 ms | 59.9 / 52.1 ms |
+| 取帧→MSE 预期呈现 P95 | 155.0 / 135.1 ms | 155.0 / 135.0 ms |
+| PresentMon 实显 FPS | 60.00 / 59.99 | 59.97 / 59.96 |
+| 实显最长帧间隔 | 35.1 / 30.0 ms | 25.0 / 25.1 ms |
+
+直连四轮均接纳 240/240，扩展队列无丢帧，MSE 无 `waiting`，所有完整秒桶均实显 60 帧。回显播放器丢帧从 1/0 降为 0/0；平均实显 FPS 已接近 2× 上限，没有提升。上行 WebSocket P99 有一轮由 36.2 ms 增至 40.4 ms，不能认为上行尾部已消除。传输节省未缩短受播放缓冲调度的 MSE 预期呈现延迟。
+
+新版 iframe 回退同样接纳 240/240、无扩展队列丢帧，取帧→Host 与 Host 发出→页面 P95 分别为 37.0 和 27.2 ms，实显 59.86 FPS，但有 12 次 `waiting` 和 13 张回显丢帧。增强播放和恢复原视频均正常。独立本地 1440p30 样片的 24 张上行 NV12 帧均逐字节匹配，28 张解码后的 HEVC 帧与编码输入按 PTS 匹配。汇总见 `build/youtube-2k30-link-summary.json`。
+
+### 单连接上行热点
+
+同一 YouTube 视频锁定 2560×1440、30 FPS，统计 16–24 秒；复用优化后两轮，加测一轮直连和一轮 Host 分块追踪。四轮各接纳 240/240，稳态没有新分配的上行大包、待发送积压、源帧或回显丢帧，也没有 MSE `waiting`；实显约 60 FPS。优化目标是缩短延迟、减少长尾并给高源帧率留余量，不是把 30→60 的平均帧率再加倍。
+
+| 阶段 | 四轮直连 P95 | 结论 |
+| --- | ---: | --- |
+| `VideoFrame.copyTo()` 读回 | 12.8–13.4 ms | 本样片几乎全在调用返回之前，单把 Promise 回调搬走没有收益 |
+| 读回完→发送 | 0.1 ms | 单路读回、待发送槽、两帧上行额度已足够 |
+| `WebSocket.send()` 调用 | 1.3–1.6 ms | 已包含在下一行，返回不代表发完 |
+| WebSocket 发出→Host 收齐 | 14.8–20.7 ms | P99 21.7–40.4 ms，是最大的波动源 |
+| Host 收齐→接纳 | 0.61–0.98 ms | 共享内存拷贝约 0.6 ms P95；个别轮 Host 入队 P99 约 13 ms |
+| 取帧回调→Host 收齐 | 22.9–28.0 ms | 逐帧直接计算，不能相加各阶段 P95 |
+
+Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` 之前已挂读；发出到首个有数据的读完成回调 P95 0.20 ms，首块→收齐 P95 19.40 ms，每帧读完成回调数 P95 为 170，帧内最大相邻读回调间隔 P95 12.16 ms。最慢帧的首块为 0.22 ms，余下 38.04 ms 才收完。当前观测只能把长尾定位于首块之后；不能据此区分 Chrome 分段供数、TCP 或 Host I/O 回调调度。四轮统计与逐帧追踪见 `build/youtube-2k30-uplink-hotspots-summary.json` 和 `build/youtube-2k30-uplink-chunk-trace/read-analysis.json`。
+
+同一片段另做数据复用和离线压缩对照。对同段 16.000–17.033 秒的 32 张实际 NV12 帧，16/32/64 像素块完全相同的可省字节平均为 2.19%/0.77%/0.06%（未扣块索引）。离线 JS/Node 测试中，逐帧 Zstd -5 的压缩字节量按源帧率折算约为 120.4 MB/s。
+
+### Chrome 续写长尾定位与 A/B
+
+用 Chrome NetLog 的 `WEBSOCKET_SENT_FRAME_HEADER` 和 `SOCKET_BYTES_SENT`，按同连接的二进制消息序号、长度和时钟对齐到 Host 逐帧接收时间。对帧内 Host 读回调间隔，按前后累计 payload 字节数定位 Chrome 对应片段。两轮直连基线各对齐 240 帧：73 个至少 5 ms 的读间隔中，73 个都等到 Chrome 生成下一片段头；对应的写记录和 Host 读完相差不超过 2 ms（NetLog 为 1 ms 分辨率）。末次 Chrome 写→Host 收齐 P95 约 1.1 ms。最慢的 16.333 秒帧上行近 45 ms，其中一次 Host 读间隔约 18.8 ms，Chrome 约 18.1 ms 后才写下一段。没有观察到 Chrome 已及时写完相应字节、Host 随后长时间不读的样本。长尾发生在 Chrome 供数一侧；这不能进一步确认是渲染线程、Mojo 管道还是 Chrome 网络服务调度。
+
+保持单条 WebSocket、原队列与缓冲，交替实测默认直连和将发送移出取帧回调的 `scheduler.postTask()` 直连。每轮同一 16–24 秒窗口均接纳 240/240，源帧与扩展队列均无丢帧。
+
+| 方案 | 取帧→Host P95 / P99，两轮 | PresentMon FPS | 回显丢帧 / MSE waiting | 最长实显间隔 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认直连 | 31.6 / 49.4、28.9 / 43.2 ms | 60.04、60.01 | 0 / 0、1 / 0 | 35.0、30.0 ms |
+| 直连独立发送任务 | 30.0 / 50.2、31.1 / 53.0 ms | 59.99、59.95 | 1 / 0、0 / 0 | 35.0、35.0 ms |
+
+独立发送任务未稳定改善 P95，P99 反而偏高，不进入默认路径。YouTube CSP 拒绝内容脚本的 Blob Worker，未放宽站点策略。用原有 iframe 中继做独立对照，窗口→Dedicated Worker 的取帧→Host P95/P99 从 39.0/56.4 变为 40.1/54.2 ms，仍有 13 次 `waiting`，也不替代直连。随后对齐 Chrome 渲染线程和网络服务的任务调度，结果见下文的 Mojo 追踪。
+
+关闭两侧网络追踪后重跑默认直连：取帧→Host P95/P99 为 27.4/46.7 ms，接纳 240/240，源帧与扩展队列零丢帧，回显丢 1 帧，无 `waiting`。PresentMon 实显 59.955 FPS，每个完整秒桶 60 帧，最长间隔 30.0 ms；平均接近 60 FPS，但不是严格均匀的 16.67 ms 帧间隔。
+
+`WEBVFG_UPLINK_NETLOG=1` 同时开启两侧追踪；`node tools/analyze-uplink-netlog.mjs <报告目录>` 输出逐帧对齐。实验直连用 `WEBVFG_UPLINK_DEFER_SEND=1`，仅改基准目录内扩展副本。NetLog 仅作本地诊断，直接分享原始日志前应移除会话地址与普通网页请求。汇总见 `build/youtube-2k30-netlog-summary.json`。
+
+### Mojo 续写排队与读回避让
+
+同一 YouTube 2K30 片段，按发送序号/PTS 对齐 `CrRendererMain` 的 `WebSocketSend`，按每分片 payload 和时间对齐 Mojo watcher、Chrome 网络服务写分片和 Host 分块读回调。补测任务流也对齐了 240 张源帧。帧内 60 个至少 5 ms 的读间隔中，有 17 个可匹配渲染线程 watcher 的投递和执行，排队 P95 **18.07 ms**；另有 43 个可匹配网络服务 watcher 的任务流，排队 P95 **0.062 ms**。全部 60 个分片续写都在网络服务 watcher 内发生，回调进入到生成分片头 P95 **0.045 ms**。Chrome 发布版没有在本次追踪输出每个管道字节的可写通知，不能对未匹配的间隔作同样归因。
+
+已确认的一类长尾发生在 **Mojo 已经投递续写，渲染线程尚未执行**。7 个任务流样本的间隔至少一半与采集回调内 `GpuChannel::WaitForGetOffsetInRange` 重叠；最长匹配案例中渲染 watcher 等 18.07 ms、GPU 等待重叠 13.76 ms，随后约 0.05 ms 即恢复网络分片。另一轮基础追踪的 21.400 秒帧有一次 24.34 ms 读间隔，其中 20.68 ms 为该类 GPU 等待。未证明所有长尾都来自读回或 Mojo 自身。
+
+只对 2K30 直连启用读回避让：当上一帧仍有至少 128 KiB 待 Chrome 发送时，占用原有一格待取帧槽保留当前 `VideoFrame`，先让续写执行；不再堵塞或 5 ms 预算到点后继续既有单路 `copyTo()`。计时器遵循浏览器调度，5 ms 不是硬实时保证。单 WebSocket、帧序、槽上限、发送额度、回退和 100 ms MSE 缓冲都不变。匹配到读回阻塞的长间隔在简化追踪的两轮中由 5/55 降至 0/45；两轮均为 240/240。性能对照不使用高开销 Chrome 和网络追踪：
+
+| 指标 | 原路径，无重型追踪三轮 | 读回避让，无重型追踪三轮 |
+| --- | ---: | ---: |
+| 取帧→Host P95 | 23.2 / 28.8 / 22.9 ms | 26.9 / 28.2 / 28.4 ms |
+| 取帧→Host P99 | 38.5 / 47.5 / 40.8 ms | 32.3 / 34.2 / 46.5 ms |
+| PresentMon 实显 FPS | 60.01 / 60.02 / 59.96 | 59.98 / 59.94 / 60.00 |
+| 实显帧间隔 P95 | 25.0 / 25.0 / 25.0 ms | 25.0 / 25.0 / 20.0 ms |
+| 最长实显间隔 | 30.0 / 30.0 / 35.0 ms | 30.0 / 30.0 / 25.1 ms |
+| 回显丢帧 | 0 / 1 / 0 | 0 / 0 / 0 |
+
+六轮均接纳 240/240，源帧与队列无丢帧，MSE 无 `waiting`。避让版每个完整秒均 60 实显帧；实显间隔仍不均匀。取帧→Host 的三轮 P99 中位数从 40.8 降到 34.2 ms，但 P95 中位数从 23.2 增到 28.2 ms，且 P99 并非逐轮改善。此改动以小范围平均延迟成本换取尾部稳定，不提升已接近上限的平均 FPS。
+
+用 `WEBVFG_UPLINK_CHROME_TRACE=1` 记录 Chrome 线程、NetLog 和 Host 分块，另设 `WEBVFG_UPLINK_TRACE_TASK_FLOW=1` 采集任务流；先生成 `alignment.json`，再用 `node tools/analyze-uplink-chrome.mjs <报告目录>` 输出线程对齐。A/B 仅在基准副本通过 `WEBVFG_UPLINK_UNGUARDED_READBACK=1` 关闭避让。逐帧报告位于 `build/youtube-2k30-mojo-*/thread-alignment.json`，实播对照汇总为 `build/youtube-2k30-mojo-ab-summary.json`。
+
+### 早期严格 CSP 实播对照
+
+以下是 Chrome 158 的既有 PresentMon 记录，各组取媒体时间 8–20 秒。严格 CSP 组均已授予回环权限，使用 ISOLATED 异步 NV12 和双 WebSocket 直连。
+
+| 测试 | 样片与页面策略 | 实显 FPS |
+| --- | --- | ---: |
+| 历史 A/B 的网页 Worker 基线 | 本地 4K30 样片，普通页面 | 59.40–59.60 |
+| 历史 A/B 的 ISOLATED 直连组 | 同一本地 4K30 样片，严格 CSP | 57.45–57.67 |
+| 仅保留直连后的本地回归 | 同一本地 4K30 样片，严格 CSP | 56.85、57.62 |
+| 仅保留直连后的 YouTube 回归 | 2160p30，测试响应头附加严格 CSP | 57.22 |
+
+原始汇总保存在本地构建目录的 `build/4k30-isolated-csp-summary.json` 和 `build/4k30-isolated-release-summary.json`。
+
+## 备选取帧与上行原型
+
+### 外部 C++ 读取 NV12 上行
+
+在 Windows 上用未修改的 Chrome for Testing 148.0.7778.97 播放 YouTube 的 3840×2160、30 FPS 视频。Chrome 用 D3D11 硬解 AV1，MV3 测试扩展的隔离世界内容脚本通过 `VideoFrame.copyTo()` 写入预分配的 `ArrayBuffer`。两条路径各测两轮并交换顺序，每轮统计预缓冲后的 16–24 秒、240 个源 PTS。两边各有两个在途额度。延迟从 `requestVideoFrameCallback` 进入计到 C++ Host 拿到完整 NV12，测试期间关闭插帧和回显。[测试视频](https://www.youtube.com/watch?v=GsAyY1CoCGM) · [逐帧报告](../build/websocket-benchmark/youtube-arraybuffer-host-chrome148.json)
+
+| 指标 | 外部 C++ `ReadProcessMemory` | 单条本机 WebSocket |
+| --- | ---: | ---: |
+| 源帧接纳率，两轮合计 | 436/480（90.8%） | 225/480（46.9%） |
+| 取帧到 Host 可用 P95，各轮 | 37.1 / 29.7 ms | 110.6 / 131.1 ms |
+| 取帧到 Host 可用 P95，合并 | 36.3 ms | 124.9 ms |
+| `copyTo()` 完成耗时 P95，合并 | 32.5 ms | 30.6 ms |
+| 发布帧或调用 `send()` 到 Host 可用 P95，合并 | 4.4 ms | 94.7 ms |
+
+外部读取收齐了全部 436 张触发采集回调的帧，另有 44 个源 PTS 未进入回调，平均接纳 27.25 FPS。WebSocket 有 146 张触发回调的帧因在途额度用满而跳过。另抽检 3 张 YouTube 帧，每张 12,441,600 字节，C++ 读出的 Y、UV 全平面 SHA-256 均与同一 `VideoFrame` 的第二次 `copyTo()` 一致。独立本地样片还做了逐字节验证，7/7 帧完全一致，外部读取与 WebSocket 的合并 P95 分别为 27.3 和 85.4 ms，接纳率分别为 394/420 和 241/420。[本地样片报告](../build/websocket-benchmark/arraybuffer-host-chrome148.json)
+
+这项原型的对照是早期单连接，实验运行于独立 Chrome 配置，未覆盖正常安装下的渲染进程和授权文档生命周期，也未测 VFG 与回显的完整路径。现行源码使用双 WebSocket。这项原型归档，生产集成未排期。
+
+### WebGPU 重建 NV12
+
+独立取帧原型用 Chrome 158、Intel 核显及 D3D11 硬解播放同一段 4K30 SDR 样片。两条路径都从带媒体时间戳的 `VideoFrame` 开始，每次处理一帧，计时到 JS 持有完整的可发送字节。两轮交换顺序，每轮统计 390 张源帧，关闭 WebSocket 和后端处理。
+
+| 4K30 取帧指标 | 原生 NV12 `copyTo()`，两轮 | WebGPU 生成 NV12，两轮 |
+| --- | ---: | ---: |
+| 按源视频时间戳取到的帧数 | 206/390、223/390 | 387/390、390/390 |
+| 整帧字节就绪 P95 | 77.7、67.7 ms | 27.8、20.2 ms |
+| 整帧字节就绪 P99 | 83.9、72.9 ms | 30.5、29.2 ms |
+| 最长连续漏帧数 | 7、6 | 1、0 |
+
+逐帧结果见本地构建报告 `build/websocket-benchmark/frame-readback-4k30-cadence.json`。单独的同帧像素抽检中，WebGPU 输出与解码器原生 NV12 的平均绝对差约为 5.6 个 8 位码值，详见 `build/websocket-benchmark/frame-readback-nv12-ab.json`。默认路径以原生读回的像素为基准，传输与无损 HEVC 往返分别做逐字节校验。
+
+隔离原型与当时的单路读回比较，未和现行共享 NV12 异步双槽做端到端 A/B。像素差异使其只作为画质及性能对照保留。
+
+### MSE 源视频分片透传
+
+在 Chrome for Testing 148.0.7778.97 上预缓冲同一段 YouTube 2560×1440、30 FPS、非 DRM AV1 视频，统计媒体时间 16–24 秒的 240 个源样本。隔离原型使用本机 WebSocket，分别测量 NV12 与源 AV1 透传的纯收包，以及源 AV1 透传开启 FFmpeg D3D11VA 硬解后的 GPU 出帧。各对照模式各跑两轮，测量终点为 Host 收齐或 GPU 解码完成。[测试视频](https://www.youtube.com/watch?v=GsAyY1CoCGM) · [纯收包报告](../build/websocket-benchmark/youtube-chrome148-mse-1440p-receive-only-isolated.json) · [硬解报告](../build/websocket-benchmark/youtube-chrome148-mse-1440p-hardware-decode-isolated.json)
+
+| 指标 | 两轮结果 |
+| --- | --- |
+| NV12 与源 AV1 窗口折算上行 | 145.15–146.53 MB/s 与 1.25 MB/s，减少约 99.1%。计入启动预读分片后为 2.06 MB/s |
+| 纯收包覆盖率 | NV12 接收 212/240、210/240，源 AV1 分片各覆盖 240/240 |
+| 源 AV1 `send()` 到 Host 收齐 P95 | 纯收包为 16.2–17.1 ms，开启硬解为 16.8–19.7 ms |
+| 收齐分片到该分片首帧完成 P95 | 3.8–4.6 ms |
+| 收齐分片到窗口内对应帧完成 P95 | 224.9–231.7 ms。`send()` 到对应帧完成 P95 为 241.7–244.5 ms |
+| Host 硬解输出 | 两轮各 240/240，解码丢帧为 0 |
+
+每轮有两个覆盖窗口的完整分片，每个分片含 160 帧。分片级 P95 为两片中较慢的一片，逐帧延迟包含前序样本的解码时间。预读分片可以早于浏览器呈现相应帧到达 Host，实际播放延迟仍需在完整链路测量。
+
+首个匹配帧以 Host 输出的分辨率和 PTS 与 Chrome 呈现的源帧一致为准。从操作到 Host 解出首个匹配帧，缓冲区内拖到 3 秒约 347 ms，1440p 切到 1080p 约 752 ms，切回 1440p 约 860 ms，缓冲区外拖到 22 秒约 1,461 ms。[恢复实测](../build/websocket-benchmark/youtube-chrome148-mse-1440p-hardware-decode-isolated.json)
+
+晚注入可能错过初始化段，页面钩子也只覆盖能观测到的 MSE 数据。原型评估的是未加密的单视频轨 fMP4 AV1，直接媒体地址和 Worker MSE 各有接入限制。对照止于 Host 收包或硬解，生产集成及完整回显未测。[晚注入实测](../build/websocket-benchmark/youtube-chrome148-mse-1440p-actions.json)
+
+### 捕获端编码与 10-bit 原生读回构想
+
+曾提出 WebCodecs 编码上行并由 Host 硬解，以及保留可原样读回的 I420P10 SDR。两项都缺少现行链路的收益证据。前者需要量化编码、解码、画质与恢复代价，后者需要先确认实际的 10-bit SDR 覆盖与收益。
+
+## 早期回显缓冲构想
+
+早期提出让 1440p30 和高帧率档共用滑动分位数，按回包抖动 P99 加一帧设置目标，并在缓冲领先过多时跳过已缓存的回显帧。2K30 按 2–6 个输出帧推算约为 33–100 ms，收益与跳帧影响均未实测。下表为当时对照使用的配置。
+
+| 模式 | 选择条件 | 目标 / 启动领先量 | 抖动估计 |
+| --- | --- | --- | --- |
+| `directQhd` | 直连、2560×1440、帧间隔 31–36 ms | `directQhdLeadMs` = 100 ms / 100 ms | 不使用 |
+| `lowLatency` | 帧间隔 ≤20 ms | `asyncHevcTargetLeadMs` = 43 ms / `asyncHevcStartupMs` = 19 ms | `sourceJitterMs`、`jitterHoldUntil` |
+
+动机来自早期单连接对照：传输耗时下降后，取帧到预计呈现的延迟分位数没有随之下降。现行 4K 已采用基于 MSE 供帧缺口的自适应缓冲，1440p30 与低延迟档各有自己的策略。[早期直连尾延迟](#直连尾延迟复测) · [历史上下行优化](#上下行拷贝与读写优化复测) · [4K 自适应实测](#自适应-mse-播放缓冲) · [现行策略](frame-pipeline.md#播放缓冲与资源清理)

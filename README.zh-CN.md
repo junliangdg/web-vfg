@@ -26,12 +26,12 @@ Web VFG 为 Windows 上的 Chrome 网页视频提供实时插帧。它用 NVIDIA
 
 ## 截图
 
-本地 1080p30 样片开启插帧后，原播放器的控件仍然可用。
+本地 1080p30 样片开启插帧后，画面显示详细调试统计，原播放器的控件仍然可用。
 
-![Web VFG 在 1080p 视频上显示性能统计](docs/images/vfg-playback.png)
+![Web VFG 在 1080p 视频上显示详细调试统计](docs/images/vfg-playback.png)
 
 下图是简体中文弹窗。扩展跟随 Chrome 界面语言，其他未支持的语言使用英文。
 
-![Web VFG 弹窗中的开启阈值和增强控件](docs/images/extension-popup.png)
+![Web VFG 弹窗中的开启阈值、视频统计选择器及增强控件](docs/images/extension-popup.png)
 
-[升级与卸载](docs/windows-package/README.zh-CN.md) · [从源码构建](docs/web-vfg-design.md#从源码构建) · [技术文档](docs/web-vfg-design.md)
+[升级与卸载](docs/windows-package/README.zh-CN.md) · [从源码构建](docs/development.md#从源码构建) · [技术文档](docs/web-vfg-design.md)

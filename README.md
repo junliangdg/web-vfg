@@ -26,12 +26,12 @@ Use **Source limits** to set the maximum source resolution and frame rate. The d
 
 ## Screenshots
 
-Frame interpolation on a 1080p30 sample with the original player controls visible.
+Frame interpolation on a 1080p30 sample with detailed diagnostics and the original player controls visible.
 
-![Web VFG showing performance stats over a 1080p video](docs/images/vfg-playback.png)
+![Web VFG showing detailed diagnostics over a 1080p video](docs/images/vfg-playback.png)
 
 The extension popup in Simplified Chinese. The interface follows Chrome's display language, with English as the fallback.
 
-![Web VFG popup with source limits and enhancement controls](docs/images/extension-popup.png)
+![Web VFG popup with source limits, the video stats selector, and enhancement controls](docs/images/extension-popup.png)
 
-[Upgrade and uninstall](docs/windows-package/README.md) · [Build from source (Chinese)](docs/web-vfg-design.md#从源码构建) · [Technical documentation (Chinese)](docs/web-vfg-design.md)
+[Upgrade and uninstall](docs/windows-package/README.md) · [Build from source (Chinese)](docs/development.md#从源码构建) · [Technical documentation (Chinese)](docs/web-vfg-design.md)
