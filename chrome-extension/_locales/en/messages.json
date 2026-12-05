@@ -892,9 +892,26 @@
   "sourceWaitingPlayback": {
     "message": "Waiting for video playback at 1× speed."
   },
-  "statsCollecting": {
-    "message": "Collecting stats for the current playback segment…"
+  "statsAccepted": {
+    "message": "Host accepted $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
   },
+  "statsAppend": { "message": "Fragment receipt → MSE appended" },
+  "statsCallbackMisses": {
+    "message": "Missed source callbacks $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsCaptureDrops": {
+    "message": "Pre-send drops $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsCollecting": { "message": "Collecting stats…" },
   "statsCompactFps": {
     "message": "$source$ → $output$ FPS",
     "placeholders": {
@@ -902,140 +919,88 @@
       "output": { "content": "$2" }
     }
   },
-  "statsDisplayLatency": {
-    "message": "Source callback → expected display $arg1$",
+  "statsDisplayLatency": { "message": "Capture → Chrome expected display" },
+  "statsDownload": { "message": "Host send start → Chrome receipt" },
+  "statsEncode": { "message": "Color conversion + encode total" },
+  "statsEnhanced": { "message": "Enhanced video" },
+  "statsFrames": {
+    "message": "$value$ frames",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsDownloadAppend": {
-    "message": "Host send start → page $arg1$ · Page → MSE append complete $arg2$",
+  "statsGroups": {
+    "message": "$value$ groups",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsDrops": {
-    "message": "Last $arg1$ s · Missed source callbacks $arg2$ · Queue drops $arg3$ · Chrome output drops $arg4$",
+  "statsHostInput": { "message": "Host receipt → shared slot write start" },
+  "statsHostOutput": { "message": "Mux complete → Host send start" },
+  "statsOneFrame": {
+    "message": "$value$ frame",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      },
-      "arg3": {
-        "content": "$3"
-      },
-      "arg4": {
-        "content": "$4"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsEncodeQueue": {
-    "message": "Color conversion + encoding per frame group $arg1$ · Host output queue $arg2$",
+  "statsOneGroup": {
+    "message": "$value$ group",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsEnhanced": {
-    "message": "Enhanced video"
-  },
-  "statsHostVfg": {
-    "message": "Host input queue $arg1$ · GPU upload + VFG $arg2$",
-    "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
-    }
-  },
-  "statsOriginal": {
-    "message": "Original video"
-  },
+  "statsOriginal": { "message": "Original video" },
   "statsOutput": {
-    "message": "Enhanced frame callbacks $arg1$ FPS",
+    "message": "Chrome output callbacks $value$",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsOutputWithInput": {
-    "message": "Enhanced frame callbacks $arg1$ FPS · Upload $arg2$",
+  "statsOutputDrops": {
+    "message": "Chrome output drops $value$",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsP95": {
-    "message": "P95 over 5 s (ms, cross-process estimates)"
-  },
+  "statsP95": { "message": "Latency P95 (ms) · 5 s sample window" },
   "statsPipeline": {
-    "message": "$arg1$×$arg2$ · ISOLATED dual WebSocket · HEVC/MSE · $arg3$",
+    "message": "Upload $value$ · ISOLATED dual WebSocket · HEVC/MSE",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      },
-      "arg3": {
-        "content": "$3"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsReadbackUpload": {
-    "message": "Readback for sent frames $arg1$ · Upload to host receipt $arg2$",
+  "statsReadback": { "message": "Sent-frame readback" },
+  "statsRecent": {
+    "message": "Last $value$ s · rates in FPS",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsRegularNv12": {
-    "message": "NV12 standard buffer"
-  },
-  "statsSharedNv12": {
-    "message": "NV12 shared buffer"
-  },
-  "statsSource": {
-    "message": "Est. source $arg1$ FPS · Sent $arg2$ FPS · Host accepted $arg3$ FPS",
+  "statsRegularNv12": { "message": "NV12 (standard buffer)" },
+  "statsSent": {
+    "message": "Upload submitted $value$",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      },
-      "arg3": {
-        "content": "$3"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsWaiting": {
-    "message": "Waiting for source playback to collect enhancement stats…"
+  "statsSharedNv12": { "message": "NV12 (shared buffer)" },
+  "statsSourceDimensions": {
+    "message": "Source $width$×$height$",
+    "placeholders": {
+      "width": { "content": "$1" },
+      "height": { "content": "$2" }
+    }
   },
+  "statsSourceFps": {
+    "message": "Est. source $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsSparseNote": { "message": "* <20 samples" },
+  "statsUpload": { "message": "Upload submission → Host receipt" },
+  "statsVfg": { "message": "GPU upload + VFG" },
+  "statsWaiting": { "message": "Waiting for source playback…" },
   "uploadSocketLabel": {
     "message": "Source upload"
   },

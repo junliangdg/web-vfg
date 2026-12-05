@@ -892,9 +892,26 @@
   "sourceWaitingPlayback": {
     "message": "正在等待视频以 1× 播放。"
   },
-  "statsCollecting": {
-    "message": "正在收集当前播放段的统计…"
+  "statsAccepted": {
+    "message": "Host 接纳 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
   },
+  "statsAppend": { "message": "片段到达 → MSE 追加完成" },
+  "statsCallbackMisses": {
+    "message": "源回调漏采 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsCaptureDrops": {
+    "message": "扩展发送前丢弃 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsCollecting": { "message": "正在收集统计…" },
   "statsCompactFps": {
     "message": "$source$ → $output$ FPS",
     "placeholders": {
@@ -902,140 +919,88 @@
       "output": { "content": "$2" }
     }
   },
-  "statsDisplayLatency": {
-    "message": "源回调→预计呈现 $arg1$",
+  "statsDisplayLatency": { "message": "取帧 → Chrome 预计呈现" },
+  "statsDownload": { "message": "Host 开始发包 → Chrome 收齐" },
+  "statsEncode": { "message": "转色＋编码合计" },
+  "statsEnhanced": { "message": "增强画面" },
+  "statsFrames": {
+    "message": "$value$ 帧",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsDownloadAppend": {
-    "message": "Host 开始下发→网页 $arg1$ · 网页→MSE 写入完成 $arg2$",
+  "statsGroups": {
+    "message": "$value$ 组",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsDrops": {
-    "message": "近 $arg1$ 秒 · 源回调漏采 $arg2$ · 队列丢弃 $arg3$ · Chrome 回显丢帧 $arg4$",
+  "statsHostInput": { "message": "Host 收齐 → 开始写入共享槽" },
+  "statsHostOutput": { "message": "封装完成 → 下行开始" },
+  "statsOneFrame": {
+    "message": "$value$ 帧",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      },
-      "arg3": {
-        "content": "$3"
-      },
-      "arg4": {
-        "content": "$4"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsEncodeQueue": {
-    "message": "转色＋编码 / 帧组 $arg1$ · Host 下行排队 $arg2$",
+  "statsOneGroup": {
+    "message": "$value$ 组",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsEnhanced": {
-    "message": "增强画面"
-  },
-  "statsHostVfg": {
-    "message": "Host 输入排队 $arg1$ · GPU 上传＋VFG $arg2$",
-    "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
-    }
-  },
-  "statsOriginal": {
-    "message": "原画面"
-  },
+  "statsOriginal": { "message": "原画面" },
   "statsOutput": {
-    "message": "增强帧回调 $arg1$ FPS",
+    "message": "Chrome 回显帧回调 $value$",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsOutputWithInput": {
-    "message": "增强帧回调 $arg1$ FPS · 上行 $arg2$",
+  "statsOutputDrops": {
+    "message": "Chrome 回显丢帧 $value$",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsP95": {
-    "message": "近 5 秒 P95（ms，跨进程为估算）"
-  },
+  "statsP95": { "message": "延迟 P95（ms）· 近 5 秒样本" },
   "statsPipeline": {
-    "message": "$arg1$×$arg2$ · ISOLATED 双 WebSocket · HEVC/MSE · $arg3$",
+    "message": "上行 $value$ · ISOLATED 双 WebSocket · HEVC/MSE",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      },
-      "arg3": {
-        "content": "$3"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsReadbackUpload": {
-    "message": "已发送帧读回 $arg1$ · 上行到 Host 收齐 $arg2$",
+  "statsReadback": { "message": "已发送帧读回" },
+  "statsRecent": {
+    "message": "近 $value$ 秒 · 速率 FPS",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsRegularNv12": {
-    "message": "NV12 普通缓冲"
-  },
-  "statsSharedNv12": {
-    "message": "NV12 共享缓冲"
-  },
-  "statsSource": {
-    "message": "源帧率估算 $arg1$ FPS · 发送 $arg2$ FPS · Host 接纳 $arg3$ FPS",
+  "statsRegularNv12": { "message": "NV12（普通缓冲）" },
+  "statsSent": {
+    "message": "提交上行 $value$",
     "placeholders": {
-      "arg1": {
-        "content": "$1"
-      },
-      "arg2": {
-        "content": "$2"
-      },
-      "arg3": {
-        "content": "$3"
-      }
+      "value": { "content": "$1" }
     }
   },
-  "statsWaiting": {
-    "message": "增强帧统计等待原视频正常播放…"
+  "statsSharedNv12": { "message": "NV12（共享缓冲）" },
+  "statsSourceDimensions": {
+    "message": "源 $width$×$height$",
+    "placeholders": {
+      "width": { "content": "$1" },
+      "height": { "content": "$2" }
+    }
   },
+  "statsSourceFps": {
+    "message": "源帧率约 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsSparseNote": { "message": "* 样本 <20" },
+  "statsUpload": { "message": "提交上行 → Host 收齐" },
+  "statsVfg": { "message": "GPU 上传与 VFG" },
+  "statsWaiting": { "message": "等待原视频播放…" },
   "uploadSocketLabel": {
     "message": "源帧上传"
   },

@@ -1,10 +1,12 @@
 #pragma once
 
+#include "frame_ipc.h"
 #include "frame_mp4.h"
 
 #include <windows.h>
 
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -20,15 +22,21 @@ public:
 
     FrameBytes start(const std::filesystem::path& root, unsigned width, unsigned height);
     void cancel();
-    void copyPixels(std::span<const std::uint8_t> pixels);
-    std::span<const std::uint8_t> pixels(std::size_t length) const { return {pixels_, length}; }
+    void copyPixels(std::uint32_t slot, std::span<const std::uint8_t> pixels);
+    std::span<const std::uint8_t> pixels(std::uint32_t slot, std::size_t length) const {
+        return {pixels_ + slot * slotBytes_, length};
+    }
 
     struct Result {
         std::array<float, 5> timings;
-        std::array<float, 2> encode{};
-        std::vector<FrameBytes> frames;
+        std::array<float, maxEncodedFrames> encode{};
+        std::array<std::span<const std::uint8_t>, maxEncodedFrames> frames;
+        std::uint32_t count{};
+        double bitstreamRecoveryMs{}, bitstreamDeliveryMs{};
+        double encodeWaitMs{};
+        std::int64_t startedAt{};
     };
-    Result enhance(std::uint32_t flags);
+    Result enhance(const FrameRequest& request, const std::function<void()>& inputConsumed);
 
 private:
     void reset();
@@ -40,4 +48,7 @@ private:
     HANDLE request_{};
     HANDLE response_{};
     std::uint8_t* pixels_{};
+    // Reconfiguration is a queue barrier. Only reset after all mux views have expired.
+    const std::uint8_t* bitstream_{};
+    std::size_t slotBytes_{};
 };

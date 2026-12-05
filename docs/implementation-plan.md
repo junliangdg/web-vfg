@@ -344,12 +344,13 @@ flowchart LR
 
 - 严格 CSP 下在 ISOLATED 内容脚本中取帧、收发和回显，沿 `/frames` 上行、`/output` 下行。浏览器帧路径不创建 Worker，扩展 Service Worker 负责会话管理。两个握手各自验证 Origin 和票据。Host 经本机 GPU 进程执行 VFG 和同步 NVENC P4 无损 HEVC，按组回传 fMP4。
 - 取帧最多两个有序异步读回槽和一张等待读回的源帧，关闭已完成读回的 `VideoFrame`，有发送额度时再组装共享 NV12。MSE 由 `updateend` 归还额度并推进追加。seek 清理排队旧片段，在途旧追加完成时归还自身额度。重配重建 MSE，任一连接断开或读回超时结束增强并恢复原画面。
+- Host 写入双共享输入槽即接纳。GPU 依序将每组码流写入两个共享 HEVC 输出槽之一，独立封装线程与下一组 GPU 处理重叠。页面仍整帧发送，4K 共享 NV12 上行积压达到 2 MiB 时按 16 ms 总预算让给 Chrome 续写。[生产收敛与验证](frame-pipeline-redesign.md#生产收敛与复测)
 - 4K 使用目标上限 150 ms 的自适应 MSE，4K30 约一组可播数据起播，静音回显按供帧情况在 0.98× 至 1.02× 间调节。1440p30 保留 100 ms 固定预留。生产 `/output` 使用 Windows 默认 TCP 发送缓冲，`/frames` 使用 2 MiB。
-- 原样回送 Host、消息切分、原始轨回显预留和网络诊断用于开发验证。三槽读回与 NVENC 双条带保留为独立实验。
+- 原样回送 Host、消息切分、原始轨回显预留和网络诊断用于开发验证。三槽读回、NVENC 双条带与两组在途异步 NVENC 保留为独立实验。
 
 同一 `build/4K30FPS.mp4` 的 5–70 秒生产长测接纳 1,917/1,950，PresentMon 实显 57.76 FPS，`waiting` 85 次。独立追踪测得取帧至实显 P95/P99 为 314.90/340.02 ms。固定 110 ms 的历史对照等待 115 次，实显 57.64 FPS，延迟 P95/P99 为 310.00/339.98 ms。采用自适应档以减少欠载等待，该样片仍有实显长尾，未达到稳定 60 FPS。[实测与保留依据](frame-pipeline-redesign.md#近期生产改动复核)
 
-本次文档同步复跑了 `node tools/check-frame-pipeline.mjs` 和 `node tools/check-mvp-policy.mjs`，均通过。生产实播、恢复与逐帧追踪引用既有的同样片测试记录。[生产自适应复测](frame-pipeline-redesign.md#自适应-mse-播放缓冲)
+当前同步构建的扩展回归、双 WebSocket 流控及像素校验已通过。同步版在真实 YouTube 4K30 的两个有效播放区间完成 109 秒完整回显采样，逐段接纳和延迟见[同步版真实网页长测](frame-pipeline-redesign.md#同步版真实网页长测)。上段样片与固定缓冲对照见[生产自适应复测](frame-pipeline-redesign.md#自适应-mse-播放缓冲)。
 
 [详细设计](frame-pipeline-redesign.md) · [回归与性能验收方法](frame-pipeline-redesign.md#回归与性能验收方法)
 

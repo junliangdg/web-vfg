@@ -1,4 +1,4 @@
-#include "frame_limits.h"
+#include "frame_ipc.h"
 #include "nvidia.h"
 #include "lossless_hevc.h"
 
@@ -14,6 +14,7 @@
 #include <format>
 #include <filesystem>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -31,7 +32,6 @@ void check(HRESULT result, const char* operation) {
 }
 
 constexpr DWORD i420Input = 8;
-constexpr DWORD profileFrame = 16;
 
 bool transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
     auto* bytes = static_cast<std::byte*>(buffer);
@@ -45,9 +45,9 @@ bool transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
     return true;
 }
 
-class SharedPixels {
+class SharedFrameMemory {
 public:
-    SharedPixels(const wchar_t* name, DWORD size) {
+    SharedFrameMemory(const wchar_t* name, DWORD size) {
         mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name);
         if (!mapping_) throw std::runtime_error("Unable to create the local frame mapping.");
         if (GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -58,12 +58,12 @@ public:
             throw std::runtime_error("Unable to open a private local frame mapping.");
         }
     }
-    ~SharedPixels() {
+    ~SharedFrameMemory() {
         if (data) UnmapViewOfFile(data);
         if (mapping_) CloseHandle(mapping_);
     }
-    SharedPixels(const SharedPixels&) = delete;
-    SharedPixels& operator=(const SharedPixels&) = delete;
+    SharedFrameMemory(const SharedFrameMemory&) = delete;
+    SharedFrameMemory& operator=(const SharedFrameMemory&) = delete;
     std::byte* data{};
 private:
     HANDLE mapping_{};
@@ -179,31 +179,34 @@ void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* map
         referenceFrames = 32;
     }
 #endif
-    SharedPixels shared(mappingName, options.inputWidth * options.inputHeight * 4);
-    std::array<uint32_t, 2> outputSize{options.inputWidth, options.inputHeight};
+    const auto slotBytes = options.inputWidth * options.inputHeight * 4;
+    SharedFrameMemory shared(mappingName, sharedInputSlots * slotBytes);
+    const auto outputName = std::wstring(mappingName) + L"-HEVC";
+    SharedFrameMemory bitstream(outputName.c_str(), sharedOutputSlots * sharedOutputSlotBytes);
+    std::array<std::uint32_t, 3> outputSize{frameIpcSignature, options.inputWidth, options.inputHeight};
     if (!transfer(out, outputSize.data(), sizeof(outputSize), true)) return;
     auto sequence = encoder.sequence();
     auto sequenceSize = static_cast<uint32_t>(sequence.size());
     if (!transfer(out, &sequenceSize, sizeof(sequenceSize), true) ||
         !transfer(out, sequence.data(), sequenceSize, true)) return;
 
-    const auto* inputPixels = shared.data;
-    uint32_t flags{};
-    while (transfer(in, &flags, sizeof(flags), false)) {
+    FrameRequest request;
+    while (transfer(in, &request, sizeof(request), false)) {
+        const auto slot = request.inputSlot;
+        const auto flags = request.flags;
+        const auto outputSlot = request.outputSlot;
         const bool nv12 = (flags & 2) != 0;
         const bool i420 = (flags & i420Input) != 0;
-        const DWORD allowed = 3u | i420Input | profileFrame;
-        if ((flags & ~allowed) || (nv12 && i420)) throw std::runtime_error("Invalid live frame flags.");
+        const DWORD allowed = 3u | i420Input | frameProfileFlag;
+        if (slot >= sharedInputSlots || outputSlot >= sharedOutputSlots || (flags & ~allowed) || (nv12 && i420))
+            throw std::runtime_error("Invalid live frame input.");
+        const auto* inputPixels = shared.data + slot * slotBytes;
         const auto vfgAt = Clock::now();
-        const bool measure = (flags & profileFrame) != 0;
+        const bool measure = (flags & frameProfileFlag) != 0;
         pipeline.measureVfg(measure);
         if (flags & 1) pipeline.reset();
-        FramePair pair;
-        float uploadMs = -1.0f;
         if (nv12) {
             context->UpdateSubresource(yuv.Get(), 0, nullptr, inputPixels, options.inputWidth, 0);
-            if (measure) uploadMs = milliseconds(vfgAt);
-            pair = pipeline.pushNv12(yuv.Get());
         } else if (i420) {
             const auto* plane = inputPixels;
             for (size_t index = 0; index < planarTextures.size(); ++index) {
@@ -217,23 +220,25 @@ void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* map
                 context->UpdateSubresource(planarTextures[index].Get(), 0, nullptr, plane, planeStride, 0);
                 plane += planeStride * lines;
             }
-            if (measure) uploadMs = milliseconds(vfgAt);
-            pair = pipeline.pushI420(planarViews[0].Get(), planarViews[1].Get(), planarViews[2].Get());
         } else {
             context->UpdateSubresource(input.Get(), 0, nullptr, inputPixels, options.inputWidth * 4, 0);
-            if (measure) uploadMs = milliseconds(vfgAt);
-            pair = pipeline.pushRgb(view.Get());
         }
+        const auto uploadMs = measure ? milliseconds(vfgAt) : -1.0f;
+        // UpdateSubresource has copied the CPU source by the time it returns.
+        FrameNotice consumed{FrameNoticeKind::inputConsumed, request.group, slot};
+        if (!transfer(out, &consumed, sizeof(consumed), true)) return;
+        FramePair pair;
+        if (nv12) pair = pipeline.pushNv12(yuv.Get());
+        else if (i420) pair = pipeline.pushI420(planarViews[0].Get(), planarViews[1].Get(), planarViews[2].Get());
+        else pair = pipeline.pushRgb(view.Get());
         float vfgMs = milliseconds(vfgAt);
         uint32_t count = pair == FramePair::midpointAndAnchor ? 2 : 1;
         const auto vfg = pipeline.lastVfgTimings();
         std::array<float, 5> timings{vfgMs, uploadMs, vfg.inputInteropMs, vfg.inferenceMs, vfg.midpointInteropMs};
-        if (!transfer(out, &count, sizeof(count), true) || !transfer(out, timings.data(), sizeof(timings), true)) return;
+        auto* bitstreamCursor = bitstream.data + outputSlot * sharedOutputSlotBytes;
         for (uint32_t index = 0; index < count; ++index) {
             const auto encodeAt = Clock::now();
             converter.convert(pipeline.sdrFrame(count == 2 && index == 0));
-            auto bytes = encoder.encode(options.inputWidth, options.inputHeight, (flags & 1) && index == 0);
-            float encodeMs = milliseconds(encodeAt);
 #ifdef WEBVFG_HEVC_PIXEL_CHECK
             if (referenceFrames) {
                 context->CopyResource(referenceTexture.Get(), encodeTexture.Get());
@@ -247,9 +252,19 @@ void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* map
                 if (!--referenceFrames) reference.close();
             }
 #endif
-            auto size = static_cast<uint32_t>(bytes.size());
-            if (!transfer(out, &size, sizeof(size), true) || !transfer(out, &encodeMs, sizeof(encodeMs), true) ||
-                !transfer(out, bytes.data(), size, true)) return;
+            BitstreamDescriptor descriptor{};
+            descriptor.startedAt = vfgAt.time_since_epoch().count();
+            descriptor.timings = timings;
+            descriptor.count = count;
+            descriptor.index = index;
+            descriptor.size = encoder.encode(options.inputWidth, options.inputHeight, (flags & 1) && index == 0,
+                {bitstreamCursor, maxRgbaFrameBytes}, measure ? &descriptor : nullptr);
+            descriptor.encodeMs = milliseconds(encodeAt);
+            bitstreamCursor += descriptor.size;
+            MemoryBarrier();
+            FrameNotice ready{FrameNoticeKind::pictureReady, request.group, outputSlot};
+            if (!transfer(out, &ready, sizeof(ready), true) ||
+                !transfer(out, &descriptor, sizeof(descriptor), true)) return;
         }
     }
 }

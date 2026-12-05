@@ -35,7 +35,8 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     requestVideoFrameCallback(callback) { this.callbacks.add(callback); return callback; }
     cancelVideoFrameCallback(callback) { this.callbacks.delete(callback); }
     getRootNode() { return document; }
-    getVideoPlaybackQuality() { return {}; }
+    droppedVideoFrames = 0;
+    getVideoPlaybackQuality() { return { droppedVideoFrames: this.droppedVideoFrames }; }
     before(node) { node.nextElementSibling = this; }
     pause() {}
     load() {}
@@ -45,10 +46,19 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
   }
   document.createElement = tag => {
     if (tag === 'video') return outputVideo = new Video();
-    assert.equal(tag, 'pre');
+    assert.equal(tag, 'div');
     const styles = style();
-    return panel = { dataset: {}, styles, style: { setProperty: (name, value) => styles.set(name, value) },
+    const children = [];
+    let text = '';
+    const node = { dataset: {}, styles, children, style: { setProperty: (name, value) => styles.set(name, value) },
+      set textContent(value) { children.length = 0; text = value; },
+      get textContent() { return children.length ? children.map(child => child.textContent).join('\n') : text; },
+      get innerText() { return styles.get('display') === 'none' ? '' :
+        children.length ? children.map(child => child.innerText).filter(Boolean).join('\n') : text; },
+      append(child) { children.push(child); },
       setAttribute() {}, removeAttribute() {}, remove() { panel = undefined; } };
+    panel ??= node;
+    return node;
   };
   class Socket {
     static CONNECTING = 0;
@@ -124,6 +134,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples, mseOutput };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
   return { ...context.pipeline, sockets, requests, copies, copyTargets, video, document,
     get panel() { return panel; },
+    get outputVideo() { return outputVideo; },
     get sourceBuffer() { return sourceBuffer; },
     render(at = now) { now = at; animation?.(now); },
     presentOutput(tick, at) {
@@ -385,6 +396,95 @@ const qhdCounters = JSON.parse(qhd.document.documentElement.dataset.webVfgLastRe
 assert.equal(qhdCounters.uplinkReadbackWaits, 3);
 assert.equal(qhdCounters.queueDrops, 0);
 
+{
+  const fourK = fixture('granted', { width: 3840, height: 2160, fps: 30 });
+  const { connected } = startPage(fourK, { longSide: 3840, shortSide: 2160, frameRate: 60 });
+  const { upload, output } = configurePage(fourK);
+  await connected;
+  const backlog = 1024 * 1024;
+  const hardBacklog = 2 * backlog;
+  upload.bufferedAmount = hardBacklog;
+  fourK.frame(10);
+  fourK.frame(11);
+  fourK.copyTargets[0].fill(0x5a);
+  fourK.copies[1]();
+  await flush();
+  fourK.copies[0]();
+  await flush();
+  assert.equal(uploaded(upload).length, 0);
+  fourK.advance(9);
+  fourK.timeout();
+  assert.equal(uploaded(upload).length, 0);
+  upload.bufferedAmount = 0;
+  fourK.advance(1);
+  fourK.timeout();
+  assert.deepEqual(uploaded(upload).map(timestamp), [10 / 30, 11 / 30]);
+  assert.ok(new Uint8Array(uploaded(upload)[0], 12).every(byte => byte === 0x5a));
+  for (const packet of uploaded(upload)) upload.receive({ accepted: timestamp(packet) });
+
+  // Changing watermarks keeps the budget anchored to the first wait.
+  upload.bufferedAmount = hardBacklog;
+  fourK.frame(12);
+  fourK.copies[2]();
+  await flush();
+  upload.bufferedAmount = backlog;
+  fourK.advance(9);
+  fourK.timeout();
+  assert.equal(uploaded(upload).length, 3);
+
+  fourK.frame(13);
+  fourK.copies[3]();
+  await flush();
+  fourK.video.dispatchEvent(new Event('seeking'));
+  upload.receive({ accepted: 12 / 30 });
+  assert.equal(uploaded(upload).length, 3);
+
+  for (let index = 14; index < 24; ++index) fourK.frame(index);
+  fourK.copies[4]();
+  await flush();
+  fourK.video.videoWidth = 1920;
+  fourK.video.videoHeight = 1080;
+  fourK.timeout();
+  replyConfiguration(upload, output);
+  fourK.frame(24);
+  fourK.copies[5]();
+  await flush();
+  assert.deepEqual(uploaded(upload).map(timestamp), [10 / 30, 11 / 30, 12 / 30, 24 / 30]);
+  assert.equal(uploaded(upload).at(-1).byteLength, 12 + 1920 * 1080 * 1.5);
+
+  fourK.video.videoWidth = 3840;
+  fourK.video.videoHeight = 2160;
+  fourK.frame(25);
+  replyConfiguration(upload, output);
+  upload.bufferedAmount = hardBacklog;
+  fourK.frame(26);
+  fourK.advance(80);
+  fourK.copies[6]();
+  await flush();
+  fourK.advance(11);
+  fourK.timeout();
+  assert.equal(uploaded(upload).length, 4);
+  fourK.frame(30);
+  upload.bufferedAmount = backlog;
+  fourK.copies[7]();
+  await flush();
+  assert.equal(fourK.copyTargets[7].buffer, fourK.copyTargets[6].buffer);
+  upload.bufferedAmount = hardBacklog;
+  fourK.advance(15);
+  fourK.timeout();
+  assert.equal(uploaded(upload).length, 4);
+  fourK.advance(1);
+  fourK.timeout();
+  assert.equal(timestamp(uploaded(upload).at(-1)), 30 / 30);
+  fourK.frame(31);
+  fourK.copies[8]();
+  await flush();
+  output.onclose({ code: 1006 });
+  assert.equal(uploaded(upload).length, 5);
+  assert.ok(fourK.sockets.every(socket => socket.readyState === 3));
+  assert.equal(JSON.parse(fourK.document.documentElement.dataset.webVfgLastReport).counters.expiredDrops, 1);
+}
+
 const slow = fixture('granted', { fps: 30, slowMse: true });
 const slowSession = startPage(slow);
 const slowSockets = configurePage(slow);
@@ -578,6 +678,114 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.setStatsMode('off');
   assert.equal(page.panel, undefined);
   assert.deepEqual(diagnostics().map(packet => packet.enabled), [true, false]);
+  session.stop();
+}
+
+for (const locale of ['zh-CN', 'en-US']) {
+  const zh = locale === 'zh-CN';
+  const page = fixture('granted', { fps: 30, locale, slowMse: true });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  page.render(300);
+  assert.match(page.panel.innerText, zh ? /^原画面\n源 4×4/ : /^Original video\nSource 4×4/);
+  assert.match(page.panel.innerText, zh ? /回显帧回调 —/ : /Chrome output callbacks —/);
+  const { upload, output } = configurePage(page);
+  await connected;
+  page.sourceBuffer.finish();
+
+  async function receive(index, tick) {
+    page.frame(index);
+    page.advance(5);
+    page.copies.at(-1)();
+    await flush();
+    const input = uploaded(upload).at(-1);
+    assert.equal(timestamp(input), index / 30);
+    upload.receive({ accepted: timestamp(input) });
+    const fragment = fragmentFor(input, tick, index);
+    const header = new DataView(fragment);
+    const sendAt = 1000 + index * 1000 / 30 + 5;
+    header.setFloat64(20, sendAt + 2, true);
+    header.setFloat64(4, sendAt + 4, true);
+    header.setFloat64(12, sendAt + 6, true);
+    header.setUint32(28, index, true);
+    page.advance(10);
+    output.receive(fragment);
+  }
+
+  const row = label => {
+    const lines = page.panel.innerText.split('\n');
+    const index = lines.indexOf(label);
+    assert.ok(index >= 0, `Missing ${label} in ${page.panel.innerText}`);
+    return lines.slice(index + 1, index + 3);
+  };
+  const sample = (n, en, cn) => `* ${n} ${zh ? cn : en}`;
+  const append = zh ? '片段到达 → MSE 追加完成' : 'Fragment receipt → MSE appended';
+  const display = zh ? '取帧 → Chrome 预计呈现' : 'Capture → Chrome expected display';
+  const uplink = zh ? '提交上行 → Host 收齐' : 'Upload submission → Host receipt';
+  const hostOutput = zh ? '封装完成 → 下行开始' : 'Mux complete → Host send start';
+  const outputRate = zh ? 'Chrome 回显帧回调 —' : 'Chrome output callbacks —';
+  await receive(10, 0);
+  page.advance(16);
+  page.sourceBuffer.finish();
+  await receive(11, 1500);
+  page.advance(12);
+  page.sourceBuffer.finish();
+  page.presentOutput(1500, 1250);
+  page.presentOutput(3000, 1270);
+  page.render(1300);
+  assert.match(page.panel.innerText, zh ? /^增强画面/ : /^Enhanced video/);
+  assert.ok(page.panel.innerText.includes(outputRate));
+  assert.match(page.panel.innerText, zh ? /Chrome 回显丢帧 0/ : /Chrome output drops 0/);
+  assert.match(page.panel.innerText, zh ? /\* 样本 <20/ : /\* <20 samples/);
+  assert.match(page.panel.innerText, zh ? /NV12（共享缓冲）/ : /NV12 \(shared buffer\)/);
+  assert.equal(page.panel.innerText.match(/\bms\b/g)?.length, 1);
+  assert.match(page.panel.innerText, zh ? /近 1\.0 秒 · 速率 FPS/ : /Last 1\.0 s · rates in FPS/);
+  assert.deepEqual(row(append), ['16.0', sample(2, 'groups', '组')]);
+  assert.deepEqual(row(display), ['903.3', sample(2, 'frames', '帧')]);
+  assert.deepEqual(row(uplink), ['≈2.0', sample(2, 'frames', '帧')]);
+  assert.deepEqual(row(hostOutput), ['2.0', sample(2, 'groups', '组')]);
+
+  page.render(1500);
+  assert.match(page.panel.innerText, zh ? /^原画面/ : /^Original video/);
+  await receive(46, 4500);
+  page.video.seeking = true;
+  page.video.dispatchEvent(new Event('seeking'));
+  page.video.seeking = false;
+  page.video.dispatchEvent(new Event('seeked'));
+  page.advance(20);
+  page.sourceBuffer.finish();
+  page.render(2570);
+  assert.deepEqual(row(append), ['—', '—']);
+  assert.deepEqual(row(display), ['—', '—']);
+  assert.deepEqual(row(uplink), ['—', '—']);
+  assert.match(page.panel.innerText, zh ? /提交上行 0\.0\n/ : /Upload submitted 0\.0\n/);
+
+  for (let index = 78; index < 87; index++) page.frame(index);
+  await receive(87, 6000);
+  page.advance(7);
+  page.sourceBuffer.finish();
+  page.render(3570);
+  assert.deepEqual(row(append), ['7.0', sample(1, 'group', '组')]);
+  assert.deepEqual(row(display), ['—', '—']);
+
+  await receive(108, 7500);
+  const oldBuffer = page.sourceBuffer;
+  page.video.videoWidth = 6;
+  page.render(3620);
+  replyConfiguration(upload, output);
+  await flush();
+  page.sourceBuffer.finish();
+  oldBuffer.finish();
+  page.render(4620);
+  assert.match(page.panel.innerText, zh ? /^原画面\n源 6×4/ : /^Original video\nSource 6×4/);
+  assert.deepEqual(row(append), ['—', '—']);
+  assert.deepEqual(row(uplink), ['—', '—']);
+  await receive(140, 0);
+  page.advance(4);
+  page.sourceBuffer.finish();
+  page.render(5620);
+  assert.deepEqual(row(append), ['4.0', sample(1, 'group', '组')]);
+  page.render(10720);
+  assert.deepEqual(row(append), ['—', '—']);
   session.stop();
 }
 

@@ -13,7 +13,7 @@ public:
     static constexpr std::uint32_t timescale = 90000;
 
     FrameMp4(unsigned width, unsigned height, std::span<const std::uint8_t> sequence);
-    FrameBytes fragment(std::span<const FrameBytes> frames, std::uint32_t duration, std::size_t prefixBytes);
+    FrameBytes fragment(std::span<const std::span<const std::uint8_t>> frames, std::uint32_t duration, std::size_t prefixBytes);
     std::uint64_t time() const { return time_; }
 
     std::string mime;

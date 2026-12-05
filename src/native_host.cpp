@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <io.h>
 #include <optional>
@@ -54,10 +55,6 @@ json::object errorReply(std::string_view code, std::string_view diagnostic) {
 
 double milliseconds(Clock::duration duration) {
     return std::chrono::duration<double, std::milli>(duration).count();
-}
-
-double since(Clock::time_point time) {
-    return milliseconds(Clock::now() - time);
 }
 
 double epoch() {
@@ -156,9 +153,18 @@ std::string pixelDigest(std::span<const std::uint8_t> pixels) {
     return result;
 }
 
+struct AdmittedFrame {
+    std::uint32_t slot, flags;
+    double pts;
+    std::size_t pixelBytes;
+    Clock::time_point copyStart, copiedAt;
+    double admitted;
+};
+
 struct Input {
     beast::flat_buffer buffer{maxPacket};
     bool text{};
+    std::optional<AdmittedFrame> frame;
     double arrived{};
     Clock::time_point received;
     Clock::time_point readArmed, firstChunk, lastChunk;
@@ -166,6 +172,12 @@ struct Input {
     double longestReadGap{};
     json::array readGaps;
     json::array previousRead, readStalls;
+};
+
+struct EncodedFrame {
+    FrameWorker::Result result;
+    Clock::time_point ready;
+    std::uint32_t outputSlot;
 };
 
 struct Output {
@@ -202,15 +214,10 @@ public:
 
     void cancel() { worker_.cancel(); }
 
-    template<typename Acknowledge>
-    Output process(const Input& input, Acknowledge acknowledge) {
+    AdmittedFrame admit(const Input& input, std::uint32_t slot) {
         const auto buffer = input.buffer.data();
         const auto data = static_cast<const std::uint8_t*>(buffer.data());
-        if (input.text) {
-            if (buffer.size() > 256) throw HostError("invalid_configuration", "Frame configuration is too large.");
-            return configure({reinterpret_cast<const char*>(data), buffer.size()});
-        }
-        if (!muxer_ || buffer.size() < inputHeaderSize)
+        if (!pixelCount_ || buffer.size() < inputHeaderSize)
             throw HostError("invalid_frame", "Expected a configured video frame.");
         const std::span packet{data, buffer.size()};
         const auto flags = load<std::uint32_t>(packet, 0);
@@ -222,24 +229,38 @@ public:
             pixels.size() != pixelCount_ * (nv12 || i420 ? 3 : 8) / 2)
             throw HostError("invalid_frame", "Invalid video frame format or size.");
 
-        const auto start = Clock::now();
-        worker_.copyPixels(pixels);
-        const auto copied = since(start);
-        const auto admitted = epoch();
-        acknowledge(pts);
-        if (hashPixels_ && nv12 && hashes_.size() < 24)
-            hashes_.push_back(json::array{std::llround(pts * 1e6), pixelDigest(worker_.pixels(pixels.size()))});
+        const auto copyStart = Clock::now();
+        worker_.copyPixels(slot, pixels);
+        return {slot, flags, pts, pixels.size(), copyStart, Clock::now(), epoch()};
+    }
 
-        const auto result = worker_.enhance(flags | (profiling_ ? 16U : 0U));
-        const auto count = static_cast<std::uint32_t>(result.frames.size());
-        const auto delta = previousPts_ ? pts - *previousPts_ : 0;
-        previousPts_ = pts;
+    EncodedFrame encode(const Input& input, std::uint32_t outputSlot, std::uint32_t group,
+                        const std::function<void()>& inputConsumed) {
+        const auto& frame = *input.frame;
+        if (hashPixels_ && (frame.flags & 2) && hashes_.size() < 24)
+            hashes_.push_back(json::array{std::llround(frame.pts * 1e6),
+                pixelDigest(worker_.pixels(frame.slot, frame.pixelBytes))});
+        const FrameRequest request{group, frame.slot, frame.flags | (profiling_ ? frameProfileFlag : 0), outputSlot};
+        return {worker_.enhance(request, inputConsumed), Clock::now(), outputSlot};
+    }
+
+    Output mux(const Input& input, const EncodedFrame& encoded) {
+        const auto muxStart = Clock::now();
+        const auto& frame = *input.frame;
+        const auto copyMs = milliseconds(frame.copiedAt - frame.copyStart);
+        const auto& result = encoded.result;
+        const auto started = Clock::time_point(Clock::duration(result.startedAt));
+        const auto count = result.count;
+        const auto delta = previousPts_ ? frame.pts - *previousPts_ : 0;
+        previousPts_ = frame.pts;
         const auto duration = count == 2 && delta >= .010 && delta <= .080 ?
             static_cast<std::uint32_t>(std::lround(delta * FrameMp4::timescale / 2)) : FrameMp4::timescale / 60;
         const auto tick = static_cast<std::uint32_t>(muxer_->time());
         Output output;
-        output.bytes = muxer_->fragment(result.frames, duration, outputHeaderSize);
-        store(output.bytes, 0, static_cast<float>(since(start)));
+        output.bytes = muxer_->fragment(std::span(result.frames).first(count), duration, outputHeaderSize);
+        const auto muxDone = Clock::now();
+        const auto muxMs = milliseconds(muxDone - muxStart);
+        store(output.bytes, 0, static_cast<float>(copyMs + milliseconds(encoded.ready - started) + muxMs));
         store(output.bytes, 4, epoch());
         store(output.bytes, 20, input.arrived);
         store(output.bytes, 32, count);
@@ -249,14 +270,14 @@ public:
         store(output.bytes, 48, tick);
         store(output.bytes, 52, duration);
         output.profile = profiling_;
-        if (profiling_) {
+        if (output.profile) {
             output.stages = {0, 0, result.timings[0],
-                std::chrono::duration<double, std::milli>(start - input.received).count()};
+                milliseconds(frame.copyStart - input.received)};
             for (std::size_t index = 1; index < result.timings.size(); ++index) {
                 const auto value = result.timings[index];
                 output.stages.push_back(value >= 0 ? json::value(value) : json::value(nullptr));
             }
-            output.stages.push_back(copied);
+            output.stages.push_back(copyMs);
             if (input.readChunks) {
                 const auto readSpan = milliseconds(input.received - input.firstChunk);
                 const auto armedBeforeLast = milliseconds(input.received - input.readArmed);
@@ -264,14 +285,22 @@ public:
                     {"armedBeforeLastMs", armedBeforeLast}, {"maxChunkGapMs", input.longestReadGap},
                     {"queueDepth", input.queueDepth},
                     {"gaps", input.readGaps}, {"previousRead", input.previousRead}, {"readStalls", input.readStalls}});
+            } else {
+                output.stages.emplace_back(nullptr);
             }
-            output.ingress = {pts, input.arrived, admitted};
+            output.stages.push_back(json::object{{"muxQueueMs", milliseconds(muxStart - encoded.ready)},
+                {"muxMs", muxMs},
+                {"bitstreamRecoveryMs", result.bitstreamRecoveryMs}, {"bitstreamDeliveryMs", result.bitstreamDeliveryMs},
+                {"encodeWaitMs", result.encodeWaitMs}});
+            output.ingress = {frame.pts, input.arrived, frame.admitted, milliseconds(started - frame.copiedAt)};
         }
         return output;
     }
 
-private:
-    Output configure(std::string_view message) {
+    Output configure(const Input& input) {
+        const auto buffer = input.buffer.data();
+        if (buffer.size() > 256) throw HostError("invalid_configuration", "Frame configuration is too large.");
+        const std::string_view message(static_cast<const char*>(buffer.data()), buffer.size());
         boost::system::error_code parseError;
         const auto data = json::parse(message, parseError, {}, {.max_depth = 8});
         if (parseError || !data.is_object())
@@ -306,6 +335,7 @@ private:
         return output;
     }
 
+private:
     const std::filesystem::path root_;
     std::filesystem::path trace_;
     FrameWorker worker_;
@@ -319,9 +349,10 @@ private:
 
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
-    Connection(beast::tcp_stream stream, asio::thread_pool& workers,
+    Connection(beast::tcp_stream stream, asio::thread_pool& workers, asio::thread_pool& muxers,
                const std::filesystem::path& root, std::function<void()> closed)
-        : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), workers_(workers),
+        : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), muxDeadline_(network_),
+          workers_(workers), muxers_(muxers),
           processor_(root), closed_(std::move(closed)) {}
 
     void start(http::request<http::empty_body> request) {
@@ -372,6 +403,7 @@ public:
         const auto self = shared_from_this();
         closedFlag_ = true;
         deadline_.cancel();
+        muxDeadline_.cancel();
         beast::error_code ignored;
         beast::get_lowest_layer(socket_).socket().close(ignored);
         if (downlink_) asio::post(outputNetwork_, [self] {
@@ -380,6 +412,7 @@ public:
             beast::get_lowest_layer(*self->downlink_).socket().close(error);
         });
         processor_.cancel();
+        discardQueuedWork();
         closed_();
     }
 
@@ -405,11 +438,15 @@ private:
         Clock::time_point start, end;
         unsigned blockers;
     };
-    enum ReadBlocker : unsigned { frameWorker = 1, hevcDownlink = 2, controlDownlink = 4 };
+    enum ReadBlocker : unsigned { frameWorker = 1, hevcDownlink = 2, controlDownlink = 4, muxQueue = 8 };
 
-    bool outputFull() const {
-        // Bound encoded output independently from the browser's frame-group credits.
-        return outgoingVideo_ >= 4 || outgoingCount_ >= 12;
+    std::size_t reservedOutputs() const {
+        return std::ranges::count(outputSlots_, true);
+    }
+
+    bool outputFull(std::size_t reserved) const {
+        // Include reserved results so mux completion can always hand off to the output queue.
+        return outgoingVideo_ + reserved >= 4 || outgoingCount_ + reserved >= 12;
     }
 
     bool inputFull() const {
@@ -421,8 +458,11 @@ private:
         if (reading_ || !previousReadEnd_) return;
         unsigned blockers = 0;
         if (inputFull()) {
-            if (processing_) blockers |= frameWorker;
-            if (outputFull()) blockers |= outgoingVideo_ ? hevcDownlink : controlDownlink;
+            const auto reserved = reservedOutputs();
+            const bool full = outputFull(reserved);
+            if (processingControl_ || processingFrame_) blockers |= frameWorker;
+            if (reserved == outputSlots_.size() || (reserved && full)) blockers |= muxQueue;
+            if (full && outgoingCount_) blockers |= outgoingVideo_ ? hevcDownlink : controlDownlink;
         }
         if (blockers == readBlockers_) return;
         if (readBlockers_) readStalls_.push_back({readStallStart_, now, readBlockers_});
@@ -432,22 +472,52 @@ private:
 
     void schedule() {
         dispatch();
+        admit();
         read();
+    }
+
+    void admit() {
+        while (!closedFlag_ && !failing_ && !processingControl_ && !pending_.empty() && !pending_.front()->text) {
+            const auto slot = std::ranges::find(inputSlots_, false);
+            if (slot == inputSlots_.end()) return;
+            auto input = std::move(pending_.front());
+            pending_.pop();
+            try {
+                input->frame = processor_.admit(*input, static_cast<std::uint32_t>(slot - inputSlots_.begin()));
+            } catch (const HostError& error) {
+                return fail(error.code, error.what());
+            }
+            *slot = true;
+            recycleInput(*input);
+            ready_.push(input);
+            acknowledge(input->frame->pts);
+            dispatch();
+        }
+    }
+
+    void recycleInput(Input& input) {
+        input.buffer.consume(input.buffer.size());
+        spare_.push_back(std::move(input.buffer));
+    }
+
+    void discardQueuedWork() {
+        pending_ = {};
+        ready_ = {};
+        encoded_ = {};
+        spare_.clear();
     }
 
     void read() {
         if (closedFlag_ || failing_ || reading_ || !uplinkReady_ || !downlinkReady_) return;
         if (traceSocketReads_) updateReadStall(Clock::now());
         if (inputFull()) return;
-        auto input = spare_.empty() ? std::make_shared<Input>() : std::move(spare_.back());
-        if (!spare_.empty()) spare_.pop_back();
+        auto input = std::make_shared<Input>();
+        if (!spare_.empty()) {
+            input->buffer = std::move(spare_.back());
+            spare_.pop_back();
+        }
         if (traceSocketReads_) {
             input->readArmed = Clock::now();
-            input->readChunks = 0;
-            input->longestReadGap = 0;
-            input->readGaps.clear();
-            input->previousRead.clear();
-            input->readStalls.clear();
             if (previousReadEnd_) {
                 // Offsets use this read's arm time so the client can clip them to its send time.
                 input->previousRead = {milliseconds(previousReadArmed_ - input->readArmed),
@@ -500,44 +570,120 @@ private:
     }
 
     void dispatch() {
-        if (closedFlag_ || failing_ || processing_ || pending_.empty() || outputFull()) return;
+        if (closedFlag_ || failing_ || processingControl_ || processingFrame_) return;
+        const auto reserved = reservedOutputs();
+        if (outputFull(reserved)) return;
+        if (!ready_.empty()) {
+            const auto slot = std::ranges::find(outputSlots_, false);
+            if (slot != outputSlots_.end()) startFrame(static_cast<std::uint32_t>(slot - outputSlots_.begin()));
+            return;
+        }
+        if (reserved || pending_.empty() || !pending_.front()->text) return;
+        // Reconfiguration may replace mappings and the muxer only after all prior groups finish.
         auto input = std::move(pending_.front());
         pending_.pop();
-        processing_ = true;
-        deadline_.expires_after(input->text ? 18s : 3s);
+        processingControl_ = true;
+        workerDeadline(Clock::now() + 18s);
         const auto self = shared_from_this();
-        deadline_.async_wait([self](beast::error_code error) {
-            if (!error) self->fail("worker_timeout", "The NVIDIA frame worker timed out.");
-        });
         asio::post(workers_, [self, input] {
             Output output;
             std::string_view errorCode;
             std::string error;
             try {
-                output = self->processor_.process(*input, [self](double pts) {
-                    // Admission releases Chrome's upload credit before waiting for the VFG result.
-                    asio::post(self->network_, [self, pts] {
-                        if (!self->closedFlag_ && !self->failing_) self->acknowledge(pts);
-                    });
-                });
+                output = self->processor_.configure(*input);
             } catch (const HostError& failure) {
                 errorCode = failure.code;
                 error = failure.what();
             } catch (const std::exception& failure) {
-                errorCode = input->text ? "initialization_failed" : "frame_processing_failed";
+                errorCode = "initialization_failed";
                 error = failure.what();
             }
-            input->buffer.consume(input->buffer.size());
-            asio::post(self->network_,
-                [self, input, output = std::move(output), errorCode, error = std::move(error)]() mutable {
-                    if (self->closedFlag_ || self->failing_) return;
-                    self->deadline_.cancel();
-                    self->processing_ = false;
-                    if (!errorCode.empty()) return self->fail(errorCode, error);
-                    self->spare_.push_back(input);
-                    if (!output.text.empty() || !output.bytes.empty()) self->send(std::move(output));
-                    self->schedule();
+            asio::post(self->network_, [self, input, output = std::move(output), errorCode, error = std::move(error)]() mutable {
+                if (self->closedFlag_ || self->failing_) return;
+                self->deadline_.cancel();
+                self->processingControl_ = false;
+                if (!errorCode.empty()) return self->fail(errorCode, error);
+                self->recycleInput(*input);
+                if (!output.text.empty()) self->send(std::move(output));
+                self->schedule();
+            });
+        });
+    }
+
+    void workerDeadline(Clock::time_point deadline) {
+        deadline_.expires_at(deadline);
+        const auto self = shared_from_this();
+        deadline_.async_wait([self, deadline](beast::error_code error) {
+            if (!error && self->deadline_.expiry() == deadline && (self->processingControl_ || self->processingFrame_))
+                self->fail("worker_timeout", "The NVIDIA frame worker timed out.");
+        });
+    }
+
+    void startFrame(std::uint32_t outputSlot) {
+        outputSlots_[outputSlot] = true;
+        auto input = std::move(ready_.front());
+        ready_.pop();
+        const auto group = ++groupId_;
+        processingFrame_ = true;
+        workerDeadline(Clock::now() + 3s);
+        const auto self = shared_from_this();
+        asio::post(workers_, [self, input = std::move(input), outputSlot, group]() mutable {
+            std::optional<EncodedFrame> encoded;
+            std::string error;
+            try {
+                encoded = self->processor_.encode(*input, outputSlot, group, [self, slot = input->frame->slot] {
+                    asio::post(self->network_, [self, slot] {
+                        if (self->closedFlag_ || self->failing_) return;
+                        self->inputSlots_[slot] = false;
+                        self->schedule();
+                    });
                 });
+            } catch (const std::exception& failure) {
+                error = failure.what();
+            }
+            asio::post(self->network_, [self, input = std::move(input), encoded = std::move(encoded),
+                                        error = std::move(error)]() mutable {
+                if (self->closedFlag_ || self->failing_) return;
+                self->deadline_.cancel();
+                self->processingFrame_ = false;
+                if (!encoded) return self->fail("frame_processing_failed", error);
+                self->encoded_.emplace(std::move(input), std::move(*encoded));
+                self->startMux();
+                self->schedule();
+            });
+        });
+    }
+
+    void startMux() {
+        if (muxing_ || encoded_.empty()) return;
+        auto job = std::move(encoded_.front());
+        encoded_.pop();
+        muxing_ = true;
+        muxDeadline_.expires_after(3s);
+        const auto self = shared_from_this();
+        muxDeadline_.async_wait([self](beast::error_code error) {
+            if (!error && self->muxing_ && Clock::now() >= self->muxDeadline_.expiry())
+                self->fail("frame_processing_failed", "The fMP4 muxer timed out.");
+        });
+        asio::post(muxers_, [self, job = std::move(job)]() mutable {
+            std::optional<Output> output;
+            std::string error;
+            try {
+                output = self->processor_.mux(*job.first, job.second);
+            } catch (const std::exception& failure) {
+                error = failure.what();
+            }
+            asio::post(self->network_, [self, slot = job.second.outputSlot, output = std::move(output),
+                                        error = std::move(error)]() mutable {
+                if (self->closedFlag_ || self->failing_) return;
+                self->muxDeadline_.cancel();
+                self->muxing_ = false;
+                if (!output) return self->fail("frame_processing_failed", error);
+                self->outputSlots_[slot] = false;
+                self->send(std::move(*output));
+                self->startMux();
+                self->schedule();
+            });
         });
     }
 
@@ -596,10 +742,10 @@ private:
             const auto done = Clock::now();
             if (output->profile) {
                 output->stages[1] = milliseconds(done - start);
-                // Keep the original timing columns and the optional read trace at their fixed offsets.
-                if (output->stages.size() == 9) output->stages.emplace_back(nullptr);
-                output->stages.push_back(json::object{{"writeDoneEpoch", epoch()},
-                    {"hostSendQueueMs", milliseconds(start - output->queued)}, {"outputQueueDepth", output->queueDepth}});
+                auto& details = output->stages[10].as_object();
+                details["writeDoneEpoch"] = epoch();
+                details["hostSendQueueMs"] = milliseconds(start - output->queued);
+                details["outputQueueDepth"] = output->queueDepth;
             }
             self->downlinkQueue_.pop();
             if (error) self->outputClosed_ = true;
@@ -630,7 +776,9 @@ private:
     void fail(std::string_view code, std::string_view diagnostic) {
         if (closedFlag_ || failing_) return;
         failing_ = true;
+        muxDeadline_.cancel();
         processor_.cancel();
+        discardQueuedWork();
         // Bound shutdown even if Chrome has stopped reading the socket.
         deadline_.expires_after(2s);
         deadline_.async_wait([self = shared_from_this()](beast::error_code waitError) {
@@ -643,21 +791,27 @@ private:
     std::optional<FrameSocket> downlink_;
     std::array<std::byte, 1> unexpectedDownlink_{};
     asio::any_io_executor network_, outputNetwork_;
-    asio::steady_timer deadline_;
+    asio::steady_timer deadline_, muxDeadline_;
     asio::thread_pool& workers_;
+    asio::thread_pool& muxers_;
     FrameProcessor processor_;
     std::function<void()> closed_;
-    std::queue<std::shared_ptr<Input>> pending_;
-    std::vector<std::shared_ptr<Input>> spare_;
+    std::queue<std::shared_ptr<Input>> pending_, ready_;
+    std::queue<std::pair<std::shared_ptr<Input>, EncodedFrame>> encoded_;
+    std::array<bool, sharedInputSlots> inputSlots_{};
+    std::array<bool, sharedOutputSlots> outputSlots_{};
+    std::vector<beast::flat_buffer> spare_;
     std::queue<std::shared_ptr<Output>> downlinkQueue_;
     std::queue<std::string> acknowledgements_;
     std::size_t outgoingCount_{}, outgoingVideo_{};
     json::array sendTrace_;
     json::array ingress_;
-    std::uint32_t packetId_{};
+    std::uint32_t packetId_{}, groupId_{};
     bool closedFlag_{};
     bool failing_{};
-    bool processing_{};
+    bool processingControl_{};
+    bool processingFrame_{};
+    bool muxing_{};
     bool reading_{};
     bool outputClosed_{}; // Accessed by the output executor.
     bool uplinkReady_{}, downlinkReady_{};
@@ -692,6 +846,7 @@ public:
             stopSession();
         });
         workers_.join();
+        muxers_.join();
         asio::post(outputIo_, [this] { outputListener_.close(); });
         outputWork_.reset();
         outputThread_.join();
@@ -894,7 +1049,7 @@ private:
                     recordHandshake(false, "validated");
                     session_->directTicket.clear();
                     const auto id = session_->id;
-                    session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, root_,
+                    session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, muxers_, root_,
                         [this, id] {
                             if (session_ && session_->id == id) session_.reset();
                         });
@@ -928,6 +1083,7 @@ private:
     asio::io_context outputIo_{1};
     asio::executor_work_guard<asio::io_context::executor_type> outputWork_{asio::make_work_guard(outputIo_)};
     asio::thread_pool workers_{1};
+    asio::thread_pool muxers_{1};
     tcp::acceptor listener_, outputListener_;
     const unsigned port_, outputPort_;
     std::optional<Session> session_;

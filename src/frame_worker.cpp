@@ -3,7 +3,7 @@
 
 #include <bcrypt.h>
 
-#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -72,6 +72,7 @@ void FrameWorker::cancel() {
 
 void FrameWorker::reset() {
     if (pixels_) UnmapViewOfFile(std::exchange(pixels_, nullptr));
+    if (bitstream_) UnmapViewOfFile(std::exchange(bitstream_, nullptr));
     const std::lock_guard guard(mutex_);
     if (job_) CloseHandle(std::exchange(job_, nullptr));
     if (request_) CloseHandle(std::exchange(request_, nullptr));
@@ -134,17 +135,27 @@ FrameBytes FrameWorker::start(const std::filesystem::path& root, unsigned width,
         response_ = parentOutput.release();
     }
 
+    std::uint32_t signature{};
+    read(bytes(signature));
+    if (signature != frameIpcSignature)
+        throw std::runtime_error("Incompatible NVIDIA frame worker IPC version.");
     std::array<std::uint32_t, 3> header;
     read(bytes(header));
-    if (header[0] != width || header[1] != height || header[2] == 0 || header[2] > 4096)
+    if (header[0] != width || header[1] != height || !header[2] || header[2] > 4096)
         throw std::runtime_error("Invalid NVIDIA worker initialization response.");
     FrameBytes sequence(header[2]);
     read(sequence);
+    slotBytes_ = static_cast<std::size_t>(width) * height * 4;
     const Handle shared(OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping.c_str()));
     if (shared.get())
         pixels_ = static_cast<std::uint8_t*>(MapViewOfFile(shared.get(), FILE_MAP_WRITE, 0, 0,
-            static_cast<std::size_t>(width) * height * 4));
+            sharedInputSlots * slotBytes_));
     if (!pixels_) throw std::runtime_error("Unable to open the NVIDIA frame mapping.");
+    const Handle output(OpenFileMappingW(FILE_MAP_READ, FALSE, (mapping + L"-HEVC").c_str()));
+    if (output.get())
+        bitstream_ = static_cast<const std::uint8_t*>(MapViewOfFile(output.get(), FILE_MAP_READ, 0, 0,
+            sharedOutputSlots * sharedOutputSlotBytes));
+    if (!bitstream_) throw std::runtime_error("Unable to open the NVIDIA bitstream mapping.");
     return sequence;
 }
 
@@ -157,26 +168,53 @@ void FrameWorker::read(std::span<std::uint8_t> bytes) {
     }
 }
 
-void FrameWorker::copyPixels(std::span<const std::uint8_t> pixels) {
-    std::memcpy(pixels_, pixels.data(), pixels.size());
+void FrameWorker::copyPixels(std::uint32_t slot, std::span<const std::uint8_t> pixels) {
+    std::memcpy(pixels_ + slot * slotBytes_, pixels.data(), pixels.size());
 }
 
-FrameWorker::Result FrameWorker::enhance(std::uint32_t flags) {
+FrameWorker::Result FrameWorker::enhance(const FrameRequest& request, const std::function<void()>& inputConsumed) {
     DWORD written{};
-    if (!WriteFile(request_, &flags, sizeof(flags), &written, nullptr) || written != sizeof(flags))
+    if (!WriteFile(request_, &request, sizeof(request), &written, nullptr) || written != sizeof(request))
         throw std::runtime_error("The NVIDIA frame worker closed its input.");
-    std::uint32_t count{};
-    read(bytes(count));
-    if (!count || count > 2) throw std::runtime_error("Invalid NVIDIA frame count.");
-    Result result;
-    read(bytes(result.timings));
-    for (std::uint32_t index = 0; index < count; ++index) {
-        std::uint32_t size{};
-        read(bytes(size));
-        read(bytes(result.encode[index]));
-        if (!size || size > maxRgbaFrameBytes) throw std::runtime_error("Invalid NVENC bitstream size.");
-        result.frames.emplace_back(size);
-        read(result.frames.back());
-    }
+
+    FrameNotice notice;
+    read(bytes(notice));
+    if (notice.kind != FrameNoticeKind::inputConsumed || notice.group != request.group || notice.slot != request.inputSlot)
+        throw std::runtime_error("Invalid NVIDIA input slot release.");
+    inputConsumed();
+
+    Result result{};
+    const auto* begin = bitstream_ + request.outputSlot * sharedOutputSlotBytes;
+    std::size_t offset = 0;
+    std::uint32_t index = 0;
+    do {
+        read(bytes(notice));
+        if (notice.kind != FrameNoticeKind::pictureReady || notice.group != request.group || notice.slot != request.outputSlot)
+            throw std::runtime_error("Unexpected NVIDIA worker output group or slot.");
+        BitstreamDescriptor descriptor;
+        read(bytes(descriptor));
+        if (descriptor.index != index || !descriptor.count || descriptor.count > maxEncodedFrames ||
+            (index && descriptor.count != result.count) ||
+            !descriptor.size || descriptor.size > maxRgbaFrameBytes ||
+            descriptor.size > sharedOutputSlotBytes - offset)
+            throw std::runtime_error("Invalid NVIDIA bitstream descriptor.");
+        if (!index) {
+            result.count = descriptor.count;
+            result.timings = descriptor.timings;
+            result.startedAt = descriptor.startedAt;
+        }
+        MemoryBarrier();
+        result.frames[index] = {begin + offset, descriptor.size};
+        result.encode[index++] = descriptor.encodeMs;
+        offset += descriptor.size;
+        if (request.flags & frameProfileFlag) {
+            using Clock = std::chrono::steady_clock;
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            const auto received = Clock::now().time_since_epoch();
+            result.bitstreamRecoveryMs += Milliseconds(received - Clock::duration(descriptor.lockedAt)).count();
+            result.bitstreamDeliveryMs += Milliseconds(received - Clock::duration(descriptor.copiedAt)).count();
+            result.encodeWaitMs += descriptor.waitMs;
+        }
+    } while (index < result.count);
     return result;
 }

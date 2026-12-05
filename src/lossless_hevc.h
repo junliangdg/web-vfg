@@ -1,10 +1,15 @@
 #pragma once
 
+#include "frame_ipc.h"
+
 #include <d3d11.h>
 #include <nvEncodeAPI.h>
 
+#include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <format>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -116,12 +121,15 @@ public:
         return bytes;
     }
 
-    std::vector<std::byte> encode(UINT width, UINT height, bool keyframe) {
+    std::uint32_t encode(UINT width, UINT height, bool keyframe, std::span<std::byte> destination,
+                         BitstreamDescriptor* timing) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = resource_;
         checkStatus(api_.nvEncMapInputResource(encoder_, &map), "Map NVENC texture");
+
         NV_ENC_LOCK_BITSTREAM result{};
+        bool locked = false;
         try {
             NV_ENC_PIC_PARAMS pic{};
             pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -133,22 +141,37 @@ public:
             pic.outputBitstream = bits_;
             if (keyframe) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
             checkStatus(api_.nvEncEncodePicture(encoder_, &pic), "Encode lossless HEVC frame");
+
             result.version = NV_ENC_LOCK_BITSTREAM_VER;
             result.outputBitstream = bits_;
+            const auto waiting = timing ? Clock::now() : Clock::time_point{};
             checkStatus(api_.nvEncLockBitstream(encoder_, &result), "Read NVENC bitstream");
-            const auto* start = static_cast<const std::byte*>(result.bitstreamBufferPtr);
-            std::vector<std::byte> bytes(start, start + result.bitstreamSizeInBytes);
-            api_.nvEncUnlockBitstream(encoder_, bits_);
-            api_.nvEncUnmapInputResource(encoder_, map.mappedResource);
-            return bytes;
+            locked = true;
+            if (timing) {
+                const auto lockedAt = Clock::now();
+                timing->lockedAt = lockedAt.time_since_epoch().count();
+                timing->waitMs = std::chrono::duration<float, std::milli>(lockedAt - waiting).count();
+            }
+
+            if (!result.bitstreamSizeInBytes || result.bitstreamSizeInBytes > destination.size())
+                throw std::runtime_error("NVENC bitstream exceeds its shared slot.");
+            std::memcpy(destination.data(), result.bitstreamBufferPtr, result.bitstreamSizeInBytes);
+            if (timing) timing->copiedAt = Clock::now().time_since_epoch().count();
         } catch (...) {
-            if (result.bitstreamBufferPtr) api_.nvEncUnlockBitstream(encoder_, bits_);
+            if (locked) api_.nvEncUnlockBitstream(encoder_, bits_);
             api_.nvEncUnmapInputResource(encoder_, map.mappedResource);
             throw;
         }
+        const auto unlocked = api_.nvEncUnlockBitstream(encoder_, bits_);
+        const auto unmapped = api_.nvEncUnmapInputResource(encoder_, map.mappedResource);
+        checkStatus(unlocked, "Unlock NVENC bitstream");
+        checkStatus(unmapped, "Unmap NVENC texture");
+        return result.bitstreamSizeInBytes;
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     void checkStatus(NVENCSTATUS status, const char* operation) const {
         if (status == NV_ENC_SUCCESS) return;
         const auto detail = encoder_ ? api_.nvEncGetLastErrorString(encoder_) : nullptr;

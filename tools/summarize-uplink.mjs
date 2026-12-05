@@ -26,7 +26,7 @@ function summarizeReadSchedule(reads) {
     const [previousArm, previousFirstChunk, previousEnd] = read.previousRead;
     const row = { delayMs, previousReadMs: overlap(previousArm, previousEnd),
       previousPayloadReadMs: overlap(previousFirstChunk, previousEnd), pendingFullMs: 0, workerOnlyMs: 0,
-      hevcOnlyMs: 0, workerAndHevcMs: 0, hevcQueueMs: 0, controlQueueMs: 0 };
+      hevcOnlyMs: 0, workerAndHevcMs: 0, hevcQueueMs: 0, controlQueueMs: 0, muxCapacityMs: 0 };
     for (const [start, end, blockers] of read.readStalls) {
       const elapsed = overlap(start, end);
       row.pendingFullMs += elapsed;
@@ -35,6 +35,7 @@ function summarizeReadSchedule(reads) {
       if (blockers === 3) row.workerAndHevcMs += elapsed;
       if (blockers & 2) row.hevcQueueMs += elapsed;
       if (blockers & 4) row.controlQueueMs += elapsed;
+      if (blockers & 8) row.muxCapacityMs += elapsed;
     }
     row.unattributedMs = Math.max(0, delayMs - row.previousReadMs - row.pendingFullMs);
     return [row];
@@ -261,6 +262,11 @@ async function runStats(dir) {
   const transport = profile.transport.filter(row => row.first && row.pts >= fromPts * 1000 && row.pts < untilPts * 1000);
   const packets = new Map(transport.map(row => [row.packetId, row]));
   const sends = profile.serverSends.filter(row => packets.has(row[0]));
+  const encodeTimings = {};
+  for (const stage of ['bitstreamRecovery', 'bitstreamDelivery', 'encodeWait', 'encodeSubmit', 'encodeCompletion']) {
+    const values = tail(sends.map(row => row[10]?.[`${stage}Ms`]));
+    if (values.p95 !== null) encodeTimings[stage] = values;
+  }
   const downlinkStages = sends.flatMap(row => {
     const packet = packets.get(row[0]);
     if (!Number.isFinite(packet?.wsToChromeMs)) return [];
@@ -311,10 +317,13 @@ async function runStats(dir) {
       socketToBackendReceived: metric(transport, row => row.socketToBackendMs),
       captureToBackendReceived: p95(transport.map(row => row.captureToBackendMs)),
       receivedToAdmission: p95(ingress.map(row => row[2] - row[1])),
+      admissionToProcessing: p95(ingress.map(row => row[3])),
       hostSendToPage: metric(transport, hostToPage),
       hostWrite: metric(sends, row => row[1]),
       hostInputQueue: metric(sends, row => row[3]),
       sharedInputCopy: metric(sends, row => row[8]),
+      muxQueue: metric(sends, row => row[10]?.muxQueueMs),
+      mux: metric(sends, row => row[10]?.muxMs),
       hostOutputQueue: metric(transport, row => row.backendQueueMs),
       vfg: p95(transport.map(row => row.vfgMs)), backendToPage: p95(transport.map(row => row.backendToPageMs)),
       captureToMseExpectedDisplay: p95(mse.map(row => row.captureToDisplayMs)),
@@ -336,6 +345,7 @@ async function runStats(dir) {
       hostInputQueue: tail(sends.map(row => row[3])),
       hostGroupWork: tail(transport.map(row => row.nativeMs)),
       groupEncodeSpans: tail(transport.map(row => row.encodeMs?.reduce((sum, ms) => sum + ms, 0))),
+      ...encodeTimings,
       hostWrite: tail(sends.map(row => row[1])),
       hostSendToPage: tail(transport.map(hostToPage)),
       captureToMseExpectedDisplay: tail(sourceWindowMse.map(row => row.captureToDisplayMs)),

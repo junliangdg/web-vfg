@@ -152,7 +152,8 @@ FrameMp4::FrameMp4(unsigned width, unsigned height, std::span<const std::uint8_t
     initialization = std::move(mp4.data);
 }
 
-FrameBytes FrameMp4::fragment(std::span<const FrameBytes> frames, std::uint32_t duration, std::size_t prefixBytes) {
+FrameBytes FrameMp4::fragment(std::span<const std::span<const std::uint8_t>> frames, std::uint32_t duration,
+                              std::size_t prefixBytes) {
     Boxes mp4;
     auto capacity = prefixBytes + 96 + frames.size() * 12;
     for (const auto& frame : frames) capacity += frame.size();
