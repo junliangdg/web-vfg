@@ -73,8 +73,14 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
     send(data) { this.sent.push(typeof data === 'string' ? data : data.slice(0)); }
     receive(data) { this.onmessage?.({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) }); }
   }
-  const video = Object.assign(new Video(), { videoWidth: width, videoHeight: height, readyState: 2, playbackRate: 1 });
-  document.querySelectorAll = () => [video];
+  const videos = [];
+  function addVideo(videoWidth = width, videoHeight = height) {
+    const video = Object.assign(new Video(), { videoWidth, videoHeight, readyState: 2, playbackRate: 1 });
+    videos.push(video);
+    return video;
+  }
+  const video = addVideo();
+  document.querySelectorAll = () => videos.filter(element => element.isConnected);
   class Buffer extends EventTarget {
     buffered = { length: 0 };
     appended = [];
@@ -101,22 +107,23 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
       static createObjectURL(source) { queueMicrotask(() => source.dispatchEvent(new Event('sourceopen'))); return 'blob:test'; }
       static revokeObjectURL() {}
     },
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
     MediaSource: class extends EventTarget {
       static isTypeSupported() { return true; }
       addSourceBuffer() { return sourceBuffer = new Buffer(); }
     },
     getComputedStyle: () => ({ objectFit: 'contain', position: 'relative' }),
-    HTMLVideoElement: Video,
+    HTMLMediaElement: { HAVE_CURRENT_DATA: 2 }, HTMLVideoElement: Video,
     VideoFrame: class {
       format = 'NV12';
       colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
-      visibleRect = { x: 0, y: 0, width: video.videoWidth, height: video.videoHeight };
+      constructor(element) {
+        this.visibleRect = { x: 0, y: 0, width: element.videoWidth, height: element.videoHeight };
+      }
       copyTo(destination) {
         copyTargets.push(destination);
         return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
       }
-      clone() { return new this.constructor(); }
       close() {}
     },
     location: { hostname: 'video.example' }, performance: { timeOrigin: 1000, now: () => now },
@@ -132,7 +139,7 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
   };
   vm.runInContext(script.replace('  chrome.runtime.onMessage.addListener',
     '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples, mseOutput };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
-  return { ...context.pipeline, sockets, requests, copies, copyTargets, video, document,
+  return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document,
     get panel() { return panel; },
     get outputVideo() { return outputVideo; },
     get sourceBuffer() { return sourceBuffer; },
@@ -147,9 +154,9 @@ function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secu
       timers.delete(id);
       callback();
     },
-    frame(index) {
-      now = index * 1000 / fps;
-      present(video, { mediaTime: index / fps, presentedFrames: index + 1 });
+    frame(index, element = video, at = index * 1000 / fps) {
+      now = at;
+      present(element, { mediaTime: index / fps, presentedFrames: index + 1 });
     },
   };
 }
@@ -539,6 +546,112 @@ replacementBuffer.finish();
 assert.deepEqual(replacementBuffer.appended, [undefined]);
 assert.ok(slow.sockets.every(socket => socket.readyState === 3));
 
+{
+  const page = fixture('granted', { fps: 30, slowMse: true });
+  const { connected } = startPage(page);
+  const { upload, output } = configurePage(page);
+  await connected;
+  await flush();
+  const buffer = page.sourceBuffer;
+  const player = page.outputVideo;
+  player.paused = true;
+  player.play = async () => { player.paused = false; };
+  player.pause = () => { player.paused = true; };
+  buffer.finish();
+
+  function finishThrough(tick) {
+    buffer.buffered = { length: 1, start: () => 0, end: () => tick / 90000 };
+    buffer.finish();
+  }
+  async function capture(index, video, at) {
+    const sent = uploaded(upload).length;
+    page.frame(index, video, at);
+    page.copies.at(-1)();
+    await flush();
+    assert.equal(uploaded(upload).length, sent + 1);
+    return uploaded(upload).at(-1);
+  }
+  function reply(packet, tick, marker) {
+    upload.receive({ accepted: timestamp(packet) });
+    output.receive(fragmentFor(packet, tick, marker));
+  }
+
+  reply(await capture(10), 0, 10);
+  finishThrough(1500);
+  reply(await capture(11), 1500, 11);
+  finishThrough(4500);
+  page.render(370);
+  page.presentOutput(3000, 371);
+  assert.ok('webVfgHidden' in page.video.dataset);
+  reply(await capture(12), 4500, 12);
+  reply(await capture(13), 7500, 13);
+  const latePacket = await capture(14);
+
+  page.video.isConnected = false;
+  const replacement = page.addVideo();
+  page.render(520);
+  assert.ok(!('webVfgHidden' in page.video.dataset));
+  assert.equal(player.paused, true);
+  for (let index = 0; index < 10; index++) page.frame(index, replacement, 530 + index * 1000 / 30);
+  page.render(1100);
+  assert.equal(player.nextElementSibling, replacement);
+  assert.equal(upload.sent.filter(packet => typeof packet === 'string').length, 1);
+  assert.equal(page.sourceBuffer, buffer);
+  assert.deepEqual(page.sockets, [upload, output]);
+
+  page.render(1101);
+  const first = await capture(10, replacement, 1101);
+  assert.ok(timestamp(first) < timestamp(latePacket));
+  assert.equal(new DataView(first).getUint32(0, true) & 1, 1);
+  reply(latePacket, 10500, 14);
+  reply(first, 13500, 20);
+  finishThrough(7500);
+  assert.deepEqual(buffer.appended, [undefined, 10, 11, 12, 20]);
+  finishThrough(15000);
+  reply(await capture(11, replacement, 1134), 15000, 21);
+  finishThrough(18000);
+  assert.equal(player.currentTime, 13500 / 90000);
+  page.presentOutput(6000, 1135);
+  assert.ok(!('webVfgHidden' in replacement.dataset));
+  page.presentOutput(15000, 1136);
+  assert.ok('webVfgHidden' in replacement.dataset);
+
+  replacement.dispatchEvent(new Event('waiting'));
+  assert.ok(!('webVfgHidden' in replacement.dataset));
+  assert.ok(page.sockets.every(socket => socket.readyState === 1));
+  replacement.dispatchEvent(new Event('playing'));
+  const resumed = await capture(12, replacement, 1167);
+  assert.equal(new DataView(resumed).getUint32(0, true) & 1, 1);
+  reply(resumed, 18000, 22);
+  replacement.paused = true;
+  replacement.dispatchEvent(new Event('pause'));
+  const resized = page.addVideo(3, 4);
+  page.render(1700);
+  for (let index = 0; index < 10; index++) page.frame(index, resized, 1701 + index * 1000 / 30);
+  page.render(2250);
+  assert.equal(player.nextElementSibling, resized);
+  assert.deepEqual(JSON.parse(upload.sent.at(-1)), { type: 'configure', width: 4, height: 4, generation: 2 });
+  replyConfiguration(upload, output);
+  await flush();
+  assert.notEqual(page.sourceBuffer, buffer);
+  output.onclose({ code: 1006 });
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  assert.ok(!('webVfgHidden' in resized.dataset));
+}
+
+{
+  const page = fixture();
+  const { connected } = startPage(page);
+  configurePage(page);
+  await connected;
+  page.video.isConnected = false;
+  page.render(520);
+  page.render(10520);
+  assert.ok(page.sockets.every(socket => socket.readyState === 1));
+  page.render(10521);
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+}
+
 const stalled = fixture();
 const stalledSession = startPage(stalled);
 const stalledSockets = configurePage(stalled);
@@ -789,4 +902,4 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.stop();
 }
 
-console.log('Dual WebSocket handshake, loopback gating, ordered NV12 readback, slow MSE, reconfiguration, video stats, seek, and shutdown passed.');
+console.log('Dual WebSocket handshake, loopback gating, ordered NV12 readback, slow MSE, player replacement, reconfiguration, video stats, seek, and shutdown passed.');

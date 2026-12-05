@@ -31,7 +31,7 @@ flowchart LR
 
 - 普通读回、共享读回后的像素复制、Mojo 续写、WebSocket 消息回调和 MSE 调度共用页面线程。历史 1440p30 追踪观察到部分续写等待与 GPU 同步读回重叠，当前仍在上一帧积压至少 128 KiB 时给续写约 5 ms 的调度机会。4K30 共享 NV12 路径的深度追踪中，已匹配的续写排队多与读回完成后的同步组包重叠。 [历史追踪](implementation-plan.md#mojo-续写排队与读回避让) · [4K 追踪](#chrome-4k-上行续写追踪) · [避让条件](../chrome-extension/frame-player.js#L1094)
 - Host 的 `accepted` 走 `/frames`，已与 `/output` 的大视频包分流。下行积压仍会通过应用层传播。下行达到高水位时暂停派发，共享槽和收包 FIFO 填满后停读。Chrome 侧 `updateend` 变慢时，待追加片段占用八组总额度，也会压低上行接纳率。 [Host 派发](../src/native_host.cpp#L572) · [Chrome 发送额度](../chrome-extension/frame-player.js#L1052)
-- 普通 seek 增加页面 `epoch`，清除未发的等待帧、已完成读回的待发帧和还未开始追加的旧片段。已发请求仍按 FIFO 结算，旧结果在页面丢弃。尺寸重配才推进配置消息的 `generation` 并重建 MSE。端到端媒体序号和代标识属于协议演进。
+- 普通 seek 和播放器重绑增加页面 `epoch`，清除未发的等待帧、已完成读回的待发帧和还未开始追加的旧片段。已发请求仍按 FIFO 结算，旧结果在页面丢弃，在途追加完成后归还其额度。重绑清空本地帧间隔样本。会话已配置且替代播放器的原始宽高相同时，沿用当前连接、Worker、fMP4 时间线和 MSE 起播策略，新源首帧设置不连续标志，重置 Worker 帧对并编码 IDR。原始尺寸变化或配置尚未就绪时发送 `configure`，推进 `generation` 并重建 MSE。等待新增强帧时显示原画面，连接失败时结束会话。
 
 ### 开启时的 Worker 预热
 

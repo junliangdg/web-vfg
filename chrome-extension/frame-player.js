@@ -1696,6 +1696,10 @@
       copiedStyle = originalStyle?.map(([name, value, priority]) =>
         [name, value, priority, video.style.getPropertyValue(name), video.style.getPropertyPriority(name)]);
       reset();
+      intervals.length = 0;
+      geometry = '';
+      checkGeometry = true;
+      usable = false;
       videoListeners.abort();
       resizeObserver.unobserve(video);
       video.cancelVideoFrameCallback(frameTicket);
@@ -1709,6 +1713,8 @@
       missingSince = undefined;
       bindVideo();
       syncPresentation();
+      if (stream.readyState === WebSocket.OPEN && output && !configuring &&
+          sourceWidth === video.videoWidth && sourceHeight === video.videoHeight) return;
       configure();
     }
     bindVideo();
