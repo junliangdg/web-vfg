@@ -33,6 +33,25 @@ flowchart LR
 - Host 的 `accepted` 走 `/frames`，已与 `/output` 的大视频包分流。下行积压仍会通过应用层传播。下行达到高水位时暂停派发，共享槽和收包 FIFO 填满后停读。Chrome 侧 `updateend` 变慢时，待追加片段占用八组总额度，也会压低上行接纳率。 [Host 派发](../src/native_host.cpp#L572) · [Chrome 发送额度](../chrome-extension/frame-player.js#L1052)
 - 普通 seek 增加页面 `epoch`，清除未发的等待帧、已完成读回的待发帧和还未开始追加的旧片段。已发请求仍按 FIFO 结算，旧结果在页面丢弃。尺寸重配才推进配置消息的 `generation` 并重建 MSE。端到端媒体序号和代标识属于协议演进。
 
+### 开启时的 Worker 预热
+
+扩展通过 Native Messaging 请求 `prepare`，携带现有会话所有者、文档 Origin 和偶数尺寸。Host 空闲时在现有 GPU 工作线程启动 `vfg-frames.exe`，初始化 D3D11、NVIDIA VFG、NVENC 和共享槽，等待 HEVC 序列头。重复的同一请求共享四秒有效期；新的候选或 `cancel-prepare` 可终止未取用的 Worker。超时由 Host 定时器释放，从弹窗退出后也生效。
+
+`start` 携带候选尺寸，Host 在 `/frames` 握手通过后将匹配的预热 Worker 交给该会话。配置处理与预热在同一执行队列，点击过快时可以接着等待正在进行的初始化；配置尺寸不匹配、初始化失败或预热已失效时使用正常冷初始化。`configure` 回包中的 `prewarmed` 记录实际命中。两条连接均就绪后 Host 才读取输入，帧序、`accepted`、额度归还和 MSE 缓冲策略沿用现有流程。断线关闭所属 Worker 并恢复原画面。
+
+`node tools/check-mvp-policy.mjs` 验证第 10 个样本通知、超限门槛、后台文档通知、弹窗预热去重、授权和旧 Host 回退。`node tools/check-frame-pipeline.mjs` 验证握手、慢 MSE、seek、重配、额度和恢复。独立 Release Host 实测了正在初始化时取用、尺寸/文档/Origin 不符、取消、四秒过期、`accepted`、首组单帧和次组双帧、重配及断线清理。标准位置的 Host 正被现有 Chrome 使用，`windows-release` 的通过结果来自指向 `build/startup-ab-hosts/candidate` 的独立输出。
+
+实播使用 Chrome 158.0.8127.89 和 RTX 4070 Ti（621.14），基线为 `497acd3`。两组各自加载独立扩展副本，使用相同的 GPU Worker、样片、预授予的回环权限和严格 CSP。测试面板在后台运行实际弹窗代码并定位样片标签页，样片留在前台。控制消息通过调试桥送给真实 C++ Host，帧数据走正式双 WebSocket 和 MSE。每次从样片 5 秒处开始播放，约 0.85 秒的开面板至点击间隔模拟用户停留，以 Chrome `requestVideoFrameCallback` 的 `expectedDisplayTime` 记录首张可见插值帧。两秒窗口从首张可见增强帧开始，统计 `waiting`、超 50.1 ms 的回调间隔和恢复原画面的次数。
+
+1440p30 使用 `build/direct-ws-1440p30.mp4`，4K30 使用 `build/4K30FPS.mp4`。每档按 A/B/B/A 执行，每轮 10 次，每版共 20 次，分位数取排序后的最近秩。4K 每次重载文档并先确认帧率样本收齐，再打开测试面板。1440p30 和 4K30 两版点击时的源媒体时钟中位数分别约 6.34 秒和 6.69 秒。两档预热版均命中 20/20，发配置至就绪的 P50 分别由 589.1 ms 和 630.5 ms 降至 0.4 ms。
+
+| 样片 | 点击至首张插值帧 P50，基线 → 预热 | P95，基线 → 预热 | 两秒内 `waiting` | 超 50.1 ms 的回调间隔 | 原画面回退 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1440p30 | 749.5 → 160.5 ms | 778.8 → 176.0 ms | 2 → 3 | 0 → 0 | 0 → 0 |
+| 4K30 | 833.8 → 179.4 ms | 944.5 → 241.4 ms | 78 → 65 | 13 → 5 | 0 → 0 |
+
+自动跟随另用同一 1440p30 样片，在新文档开始播放并主动进行首次检测。各一次对照中，第 10 个帧率样本到内容脚本创建会话由 1247.8 ms 降至 6.2 ms。该测试保留 GPU 冷初始化，从源视频播放到首张插值帧由 2390.4 ms 降至 1180.4 ms。报告在 `build/startup-cadence-baseline` 和 `build/startup-cadence-candidate`。手动开启的汇总在 `build/startup-ab-summary.json`，逐次数据在 `build/startup-ab-1440-*-panel` 和 `build/startup-ab-2160-*-stable`。本轮使用 Chrome 预计呈现时间，Windows 实显和当前已安装 Host 的标准 Native Messaging 启动未复测。
+
 ## WebSocket 持续吞吐实测
 
 已有的严格 CSP 合成对照使用 Intel Core Ultra 5 135U 和 headless Chrome，三轮各测 10 秒。上行为 5,529,600 字节的 1440p NV12 等量包，下行为 2,000,000 字节的合成包。双直连组上行 **103.4–134.4 MB/s**、下行 **110.4–157.0 MB/s**，单 WebSocket 的 Port 中继组上行 **75.2–99.0 MB/s**、下行 **80.6–105.6 MB/s**。该对照同时改变了连接拓扑和转发路径。下行按收到完整 `Blob` 计量，未计完整字节物化、读回、VFG 或 MSE。数据来自本地构建报告 `build/stage0-transport/port-compare-pHzSz9/report.json`。

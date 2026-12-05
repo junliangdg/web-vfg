@@ -21,6 +21,7 @@ public:
     FrameWorker& operator=(const FrameWorker&) = delete;
 
     FrameBytes start(const std::filesystem::path& root, unsigned width, unsigned height);
+    bool running();
     void cancel();
     void copyPixels(std::uint32_t slot, std::span<const std::uint8_t> pixels);
     std::span<const std::uint8_t> pixels(std::uint32_t slot, std::size_t length) const {

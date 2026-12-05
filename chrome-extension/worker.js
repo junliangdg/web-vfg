@@ -15,6 +15,7 @@ let nativePort;
 let requestId = 0;
 let lifecycle = Promise.resolve();
 let following;
+let preparation;
 const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], statsMode: 'off', sourceLimits: null }).then(preferences => {
   const { resolution, frameRate } = preferences.sourceLimits ?? {};
   preferences.sourceLimits = {
@@ -140,6 +141,7 @@ function connect() {
     if (nativePort !== port) return;
     if (detail) console.warn('Web VFG native messaging disconnected:', detail);
     nativePort = undefined;
+    preparation = undefined;
     for (const request of pending.values()) {
       clearTimeout(request.timer);
       request.reject(new LocalizedError(t('hostConnectFailed')));
@@ -193,7 +195,8 @@ async function findEmbeddedSite(tabId, tree, frames, withheld) {
   return ranked.filter(Boolean).sort((first, second) => second.score - first.score)[0]?.site;
 }
 
-async function inspectTab(tabId, limits, { playingOnly, retryFailed = false, findEmbedded = false }, tree) {
+async function inspectTab(tabId, limits,
+  { playingOnly, retryFailed = false, findEmbedded = false, watchCadence = false, watchPreparation = false }, tree) {
   tree ??= await chrome.webNavigation.getAllFrames({ tabId });
   const top = tree?.find(frame => frame.frameId === 0);
   if (!top || !/^https?:/.test(top.url)) throw new LocalizedError(t('pageUnavailable'));
@@ -216,7 +219,8 @@ async function inspectTab(tabId, limits, { playingOnly, retryFailed = false, fin
     const injected = await chrome.scripting.executeScript({ files: ['i18n.js', 'media-cors.js', 'frame-player.js'], world: 'ISOLATED',
       target: { tabId, documentIds: [documentId] } }).catch(() => null);
     if (!injected?.length) return null;
-    const info = await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-inspect', playingOnly, limits, retryFailed }, target).catch(() => null);
+    const info = await chrome.tabs.sendMessage(tabId,
+      { type: 'webvfg-frame-inspect', playingOnly, limits, retryFailed, watchCadence, watchPreparation }, target).catch(() => null);
     return info && { ...info, origin: frameUrl.origin, documentId, frameId };
   }));
   const selected = frames.filter(Boolean).sort((first, second) => Number(second.canStop) - Number(first.canStop) ||
@@ -620,11 +624,42 @@ async function verifyFailedEndpoint(tabId, target, origin, endpoint, port) {
   }[result];
 }
 
-async function start(tabId, { documentId, origin }, replaceSessionId, statsMode, limits, retryFailed) {
-  const target = { documentId };
-  const response = await nativeRequest({
-    action: 'start', owner: `${tabId}:${documentId}`, origin, replaceSessionId,
+function cancelPreparation() {
+  if (!preparation) return;
+  const { owner } = preparation;
+  preparation = undefined;
+  void nativeRequest({ action: 'cancel-prepare', owner }).catch(() => {});
+}
+
+async function prepareFromPopup(tabId, selection, limits, popupId) {
+  const { documentId, origin, frameId, playing, canStart, loopback, width, height } = selection;
+  const owner = `${tabId}:${documentId}`;
+  const eligible = playing && canStart && !loopback && width > 0 && height > 0;
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (tab?.id !== tabId || limits !== (await preferencesReady).sourceLimits) return;
+  if (eligible) {
+    const frame = await chrome.webNavigation.getFrame({ tabId, documentId });
+    if (frame?.documentId !== documentId || new URL(frame.url).origin !== origin ||
+        (frame.documentLifecycle && frame.documentLifecycle !== 'active')) return;
+    if (preparation?.owner === owner && preparation.width === width && preparation.height === height &&
+        (preparation.popupId === popupId || performance.now() < preparation.expires)) return;
+  } else if (preparation?.tabId !== tabId) return;
+  cancelPreparation();
+  if (!eligible) return;
+  const queued = { owner, tabId, frameId, documentId, width, height, popupId, expires: performance.now() + 4000 };
+  preparation = queued;
+  void nativeRequest({ action: 'prepare', owner, origin, width, height }).catch(() => {
+    if (preparation === queued) preparation = undefined;
   });
+}
+
+async function start(tabId, { documentId, origin, width, height }, replaceSessionId, statsMode, limits, retryFailed) {
+  const target = { documentId };
+  const owner = `${tabId}:${documentId}`;
+  const response = await nativeRequest({
+    action: 'start', owner, origin, width, height, replaceSessionId,
+  });
+  if (preparation?.owner === owner) preparation = undefined;
   if (response.busy) return { busy: true };
   const direct = { port: response.port, ticket: response.directTicket,
     outputPort: response.outputPort, outputTicket: response.outputTicket };
@@ -726,7 +761,7 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
       const usable = await chrome.tabs.sendMessage(tab.id, { type: 'webvfg-frame-following' }, { documentId: current.documentId }).catch(() => false);
       if (usable) return;
     }
-    const candidate = await inspectTab(tab.id, limits, { playingOnly: true, retryFailed: canAsk }, tree);
+    const candidate = await inspectTab(tab.id, limits, { playingOnly: true, retryFailed: canAsk, watchCadence: true }, tree);
     tracker.status = candidate.status || t('followWaiting');
     const attemptedPatch = tracker.autoMediaAttempts.get(tab.id);
     const autoPatch = candidate.autoPatch && attemptedPatch?.video !== candidate.patchVideo &&
@@ -841,7 +876,14 @@ function wakeFollow() {
 async function handle(message) {
   const preferences = await preferencesReady;
   if (message.type === 'preferences') return { enabled: preferences.enabled, statsMode: preferences.statsMode, sourceLimits: preferences.sourceLimits };
-  if (message.type === 'inspect') return inspectTab(message.tabId, frameLimits(preferences.sourceLimits), { ...message, findEmbedded: true });
+  if (message.type === 'inspect') {
+    const limits = preferences.sourceLimits;
+    const watchPreparation = typeof message.popupId === 'string';
+    const result = await inspectTab(message.tabId, frameLimits(limits),
+      { ...message, findEmbedded: true, watchCadence: true, watchPreparation });
+    if (watchPreparation) await prepareFromPopup(message.tabId, result, limits, message.popupId).catch(() => {});
+    return result;
+  }
   if (message.type === 'status') {
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
     const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: userMessage(error, 'hostConnectFailed') }));
@@ -855,6 +897,7 @@ async function handle(message) {
     const sourceLimits = { resolution, frameRate };
     await chrome.storage.local.set({ sourceLimits });
     preferences.sourceLimits = sourceLimits;
+    cancelPreparation();
     const active = nativePort && await nativeRequest({ action: 'status' }).catch(() => null);
     if (active?.owner) {
       const [tabId, documentId] = active.owner.split(':');
@@ -915,6 +958,7 @@ async function handle(message) {
     preferences.enabled = false;
     clearTimeout(following?.timer);
     following = undefined;
+    cancelPreparation();
     const active = await nativeRequest({ action: 'status' }).catch(() => null);
     if (active?.owner) {
       const [tabId, documentId] = active.owner.split(':');
@@ -930,6 +974,7 @@ async function handle(message) {
 }
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  if (preparation?.tabId === tabId) cancelPreparation();
   following?.tabs.delete(tabId);
   following?.loopbackIntent.delete(tabId);
   following?.loopbackFailures.delete(tabId);
@@ -939,17 +984,30 @@ chrome.tabs.onRemoved.addListener(tabId => {
 });
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentId, documentLifecycle }) => {
   if (documentLifecycle && documentLifecycle !== 'active') return;
+  if (preparation?.tabId === tabId && (frameId === 0 || frameId === preparation.frameId) &&
+      documentId !== preparation.documentId) cancelPreparation();
   void enqueue(() => {
     const rule = mediaRules.get(tabId);
     if (rule && (frameId === 0 || frameId === rule.frameId) && documentId !== rule.documentId) return removeMediaRule(tabId, true);
   }).catch(() => {});
 });
-chrome.tabs.onActivated.addListener(wakeFollow);
+chrome.tabs.onActivated.addListener(({ tabId } = {}) => {
+  if (preparation && tabId !== preparation.tabId) cancelPreparation();
+  wakeFollow();
+});
 chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
   if (tab.active && change.status === 'complete') wakeFollow();
 });
 chrome.windows.onFocusChanged.addListener(windowId => {
-  if (windowId !== chrome.windows.WINDOW_ID_NONE) wakeFollow();
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+    if (preparation) {
+      const queued = preparation;
+      void chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(([tab]) => {
+        if (preparation === queued && tab?.id !== queued.tabId) cancelPreparation();
+      }).catch(() => {});
+    }
+    wakeFollow();
+  }
 });
 chrome.runtime.onStartup.addListener(wakeFollow);
 chrome.runtime.onInstalled.addListener(() => {
@@ -964,6 +1022,7 @@ chrome.permissions.onAdded.addListener(() => {
   wakeFollow();
 });
 chrome.permissions.onRemoved.addListener(() => {
+  cancelPreparation();
   void enqueue(async () => {
     for (const tabId of mediaRules.keys()) await removeMediaRule(tabId, true);
   }).catch(() => {});
@@ -972,6 +1031,15 @@ chrome.permissions.onRemoved.addListener(() => {
 wakeFollow();
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message.type === 'webvfg-source-cadence-ready' || message.type === 'webvfg-source-preparation-invalidated') {
+    if (sender.tab?.active && sender.documentId && (!sender.documentLifecycle || sender.documentLifecycle === 'active')) {
+      const cadenceReady = message.type === 'webvfg-source-cadence-ready';
+      if (!cadenceReady && preparation?.owner === `${sender.tab.id}:${sender.documentId}`) cancelPreparation();
+      void chrome.runtime.sendMessage({ type: 'webvfg-refresh-popup', tabId: sender.tab.id }).catch(() => {});
+      if (cadenceReady) wakeFollow();
+    }
+    return;
+  }
   if (message.type === 'webvfg-media-probe-result') {
     enqueue(() => mediaProbeResult(message, sender)).then(reply, () => reply({}));
     return true;

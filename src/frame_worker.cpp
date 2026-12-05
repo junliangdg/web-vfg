@@ -64,6 +64,13 @@ FrameWorker::~FrameWorker() {
     reset();
 }
 
+bool FrameWorker::running() {
+    const std::lock_guard guard(mutex_);
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+    return job_ && !cancelled_ && QueryInformationJobObject(job_, JobObjectBasicAccountingInformation,
+        &info, sizeof(info), nullptr) && info.ActiveProcesses > 0;
+}
+
 void FrameWorker::cancel() {
     const std::lock_guard guard(mutex_);
     cancelled_ = true;
@@ -79,7 +86,7 @@ void FrameWorker::reset() {
     if (response_) CloseHandle(std::exchange(response_, nullptr));
 }
 
-FrameBytes FrameWorker::start(const std::filesystem::path& root, unsigned width, unsigned height) {
+FrameBytes FrameWorker::start(const std::filesystem::path& root, unsigned width, unsigned height) try {
     reset();
     const auto worker = root / L"build/native-player/Release/vfg-frames.exe";
     const auto runtime = root / L"build/sdk-cache/nvvfx/libs";
@@ -157,6 +164,9 @@ FrameBytes FrameWorker::start(const std::filesystem::path& root, unsigned width,
             sharedOutputSlots * sharedOutputSlotBytes));
     if (!bitstream_) throw std::runtime_error("Unable to open the NVIDIA bitstream mapping.");
     return sequence;
+} catch (...) {
+    reset();
+    throw;
 }
 
 void FrameWorker::read(std::span<std::uint8_t> bytes) {

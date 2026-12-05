@@ -89,6 +89,18 @@ std::int64_t integer(const json::object& object, std::string_view key) {
     return value && value->is_int64() ? value->as_int64() : 0;
 }
 
+struct FrameSize {
+    unsigned width{}, height{};
+    bool operator==(const FrameSize&) const = default;
+};
+
+std::optional<FrameSize> frameSize(const json::object& message) {
+    const auto width = integer(message, "width"), height = integer(message, "height");
+    if (width < 2 || height < 2 || width % 2 || height % 2 ||
+        std::max(width, height) > maxLongEdge || std::min(width, height) > maxShortEdge) return {};
+    return FrameSize{static_cast<unsigned>(width), static_cast<unsigned>(height)};
+}
+
 bool pageOrigin(std::string_view origin) {
     if (origin.starts_with("https://")) origin.remove_prefix(8);
     else if (origin.starts_with("http://")) origin.remove_prefix(7);
@@ -190,9 +202,19 @@ struct Output {
     json::array ingress;
 };
 
+struct PreparedWorker {
+    explicit PreparedWorker(FrameSize dimensions = {}) : size(dimensions) {}
+
+    FrameSize size;
+    FrameWorker worker;
+    // Initialization and later configuration both run on the same worker executor.
+    FrameBytes sequence;
+};
+
 class FrameProcessor {
 public:
-    explicit FrameProcessor(const std::filesystem::path& root) : root_(root) {
+    FrameProcessor(const std::filesystem::path& root, std::shared_ptr<PreparedWorker> prepared)
+        : root_(root), startup_(prepared ? std::move(prepared) : std::make_shared<PreparedWorker>()), worker_(startup_->worker) {
         wchar_t* trace{};
         if (_wdupenv_s(&trace, nullptr, L"WEBVFG_INGRESS_TRACE") == 0 && trace) {
             trace_ = std::filesystem::path(trace) / ("ingress-" + randomHex() + ".json");
@@ -313,15 +335,15 @@ public:
             profiling_ = enabled->as_bool();
             return {};
         }
-        const auto width = integer(config, "width");
-        const auto height = integer(config, "height");
+        const auto size = frameSize(config);
         const auto generation = integer(config, "generation");
-        if (string(config, "type") != "configure" || width < 2 || height < 2 ||
-            std::max(width, height) > maxLongEdge || std::min(width, height) > maxShortEdge ||
-            width % 2 || height % 2 || generation < 1 || generation > INT32_MAX)
+        if (string(config, "type") != "configure" || !size || generation < 1 || generation > INT32_MAX)
             throw HostError("invalid_configuration", "Invalid VFG frame configuration or unsupported dimensions.");
-        auto sequence = worker_.start(root_, static_cast<unsigned>(width), static_cast<unsigned>(height));
-        muxer_.emplace(static_cast<unsigned>(width), static_cast<unsigned>(height), sequence);
+        const auto [width, height] = *size;
+        auto sequence = std::exchange(startup_->sequence, {});
+        const bool prewarmed = !sequence.empty() && startup_->size == *size && worker_.running();
+        if (!prewarmed) sequence = worker_.start(root_, width, height);
+        muxer_.emplace(width, height, sequence);
         pixelCount_ = static_cast<std::size_t>(width * height);
         previousPts_.reset();
         Output output;
@@ -329,7 +351,7 @@ public:
             {"inputWidth", width}, {"inputHeight", height}, {"width", width}, {"height", height},
             {"generation", generation}, {"pixelFormat", "hevc-lossless"}, {"nv12", true},
             {"i420Input", true}, {"timedPackets", true}, {"uploadTiming", true},
-            {"returnDiagnostics", true}, {"asyncUplink", true},
+            {"returnDiagnostics", true}, {"asyncUplink", true}, {"prewarmed", prewarmed},
             {"mime", muxer_->mime}, {"init", base64(muxer_->initialization)}
         });
         return output;
@@ -338,7 +360,8 @@ public:
 private:
     const std::filesystem::path root_;
     std::filesystem::path trace_;
-    FrameWorker worker_;
+    const std::shared_ptr<PreparedWorker> startup_;
+    FrameWorker& worker_;
     std::optional<FrameMp4> muxer_;
     std::optional<double> previousPts_;
     std::size_t pixelCount_{};
@@ -350,10 +373,10 @@ private:
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
     Connection(beast::tcp_stream stream, asio::thread_pool& workers, asio::thread_pool& muxers,
-               const std::filesystem::path& root, std::function<void()> closed)
+               const std::filesystem::path& root, std::shared_ptr<PreparedWorker> prepared, std::function<void()> closed)
         : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), muxDeadline_(network_),
           workers_(workers), muxers_(muxers),
-          processor_(root), closed_(std::move(closed)) {}
+          processor_(root, std::move(prepared)), closed_(std::move(closed)) {}
 
     void start(http::request<http::empty_body> request) {
         setup(socket_, maxPacket);
@@ -843,6 +866,7 @@ public:
     ~Host() {
         onNetwork([this] {
             listener_.close();
+            cancelPreparation();
             stopSession();
         });
         workers_.join();
@@ -884,7 +908,13 @@ private:
     struct Session {
         std::string id, directTicket, outputTicket, owner, origin;
         Clock::time_point expiry;
+        std::optional<FrameSize> size;
         std::shared_ptr<Connection> connection;
+    };
+
+    struct Preparation {
+        std::string owner, origin;
+        std::shared_ptr<PreparedWorker> worker;
     };
 
     struct PermissionProbe {
@@ -905,6 +935,7 @@ private:
 
     void stopSession() {
         if (!session_) return;
+        if (preparation_ && preparation_->owner == session_->owner) cancelPreparation();
         auto connection = std::move(session_->connection);
         session_.reset();
         if (connection) connection->close();
@@ -922,6 +953,35 @@ private:
         reply["outputPort"] = outputPort_;
         reply["outputTicket"] = session_->outputTicket;
         return reply;
+    }
+
+    void cancelPreparation() {
+        preparationTimer_.cancel();
+        if (preparation_) preparation_->worker->worker.cancel();
+        preparation_.reset();
+    }
+
+    bool matchesPreparation(std::string_view owner, std::string_view origin, std::optional<FrameSize> size) const {
+        return preparation_ && preparation_->owner == owner && preparation_->origin == origin &&
+            size == preparation_->worker->size && Clock::now() < preparationTimer_.expiry();
+    }
+
+    void prepare(std::string_view owner, std::string_view origin, FrameSize size) {
+        if (session_ || matchesPreparation(owner, origin, size)) return;
+        cancelPreparation();
+        auto worker = std::make_shared<PreparedWorker>(size);
+        preparation_ = Preparation{std::string(owner), std::string(origin), worker};
+        preparationTimer_.expires_after(4s);
+        preparationTimer_.async_wait([this](beast::error_code error) {
+            if (!error && Clock::now() >= preparationTimer_.expiry()) cancelPreparation();
+        });
+        asio::post(workers_, [this, worker = std::move(worker)] {
+            try {
+                worker->sequence = worker->worker.start(root_, worker->size.width, worker->size.height);
+            } catch (const std::exception&) {
+                // No sequence means the session will configure a fresh worker.
+            }
+        });
     }
 
     json::object control(const json::object& message) {
@@ -946,11 +1006,21 @@ private:
                 receiveOnly);
             return {{"ticket", probe.ticket}, {"proof", probe.proof}, {"probePort", receiveOnly ? outputPort_ : port_}};
         }
-        if (action != "start") throw HostError("invalid_request", "Invalid native command.");
         const auto origin = string(message, "origin");
         const auto owner = string(message, "owner");
+        if (action == "cancel-prepare") {
+            if (preparation_ && preparation_->owner == owner) cancelPreparation();
+            return {};
+        }
+        if (action != "start" && action != "prepare") throw HostError("invalid_request", "Invalid native command.");
         if (!pageOrigin(origin) || owner.empty() || owner.size() > 128)
             throw HostError("invalid_request", "Invalid video document.");
+        const auto size = frameSize(message);
+        if (action == "prepare") {
+            if (!size) throw HostError("invalid_request", "Invalid GPU worker dimensions.");
+            prepare(owner, origin, *size);
+            return {};
+        }
         if (session_) {
             if (!session_->connection && session_->owner == owner && session_->origin == origin)
                 return connectionDetails();
@@ -961,7 +1031,8 @@ private:
             }
             stopSession();
         }
-        session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin), Clock::now() + 12s, {}};
+        if (!matchesPreparation(owner, origin, size)) cancelPreparation();
+        session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin), Clock::now() + 12s, size, {}};
         handshake_ = HandshakeStatus{session_->id};
         return connectionDetails();
     }
@@ -1049,8 +1120,14 @@ private:
                     recordHandshake(false, "validated");
                     session_->directTicket.clear();
                     const auto id = session_->id;
+                    std::shared_ptr<PreparedWorker> prepared;
+                    if (matchesPreparation(session_->owner, session_->origin, session_->size)) {
+                        prepared = std::move(preparation_->worker);
+                        preparation_.reset();
+                        preparationTimer_.cancel();
+                    }
                     session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, muxers_, root_,
-                        [this, id] {
+                        std::move(prepared), [this, id] {
                             if (session_ && session_->id == id) session_.reset();
                         });
                     session_->connection->start(std::move(request));
@@ -1084,9 +1161,11 @@ private:
     asio::executor_work_guard<asio::io_context::executor_type> outputWork_{asio::make_work_guard(outputIo_)};
     asio::thread_pool workers_{1};
     asio::thread_pool muxers_{1};
+    asio::steady_timer preparationTimer_{io_};
     tcp::acceptor listener_, outputListener_;
     const unsigned port_, outputPort_;
     std::optional<Session> session_;
+    std::optional<Preparation> preparation_;
     std::optional<HandshakeStatus> handshake_;
     std::vector<PermissionProbe> permissionProbes_;
     unsigned handshakes_{}, outputHandshakes_{};

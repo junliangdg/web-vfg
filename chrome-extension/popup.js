@@ -19,6 +19,7 @@ let statsMode;
 let busy = false;
 let refreshId = 0;
 let actionError;
+const popupId = crypto.randomUUID();
 
 async function request(message) {
   const result = await chrome.runtime.sendMessage(message);
@@ -59,9 +60,10 @@ function render() {
 }
 
 async function refresh() {
+  if (busy) return;
   const id = ++refreshId;
   const [page, backend] = await Promise.allSettled([
-    request({ type: 'inspect', tabId: tab.id }),
+    request({ type: 'inspect', tabId: tab.id, popupId }),
     request({ type: 'status', tabId: tab.id }),
   ]);
   if (id !== refreshId || busy) return;
@@ -78,6 +80,10 @@ async function refresh() {
       (backend.status === 'rejected' ? userMessage(backend.reason, 'popupWorkerUnavailable') : t('popupPageRestricted'));
   }
 }
+
+chrome.runtime.onMessage.addListener(message => {
+  if (message.type === 'webvfg-refresh-popup' && message.tabId === tab?.id) void refresh();
+});
 
 async function run(action) {
   if (busy) return;

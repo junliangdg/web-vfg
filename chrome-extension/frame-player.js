@@ -19,6 +19,8 @@
   const i420InputFlag = 8;
   let session;
   let status = '';
+  let cadenceWatch;
+  let preparationWatch;
 
   const even = extent => extent + extent % 2;
   function sourceCadence(video) {
@@ -38,6 +40,10 @@
       if (last && (mediaTime <= last.mediaTime || presentedFrames <= last.presentedFrames)) reset();
       samples.push({ at: now, mediaTime, presentedFrames });
       if (samples.length > cadenceSampleCount) samples.shift();
+      if (samples.length === cadenceSampleCount && cadenceWatch === video) {
+        cadenceWatch = undefined;
+        if (!document.hidden && video.isConnected) void chrome.runtime.sendMessage({ type: 'webvfg-source-cadence-ready' }).catch(() => {});
+      }
     }
     video.requestVideoFrameCallback(sample);
     return samples;
@@ -50,7 +56,7 @@
       return { reason: t('sourceResolutionExceeded', longSide, shortSide) };
     }
     const samples = sourceCadence(video);
-    if (samples.length < cadenceSampleCount) return { waiting: true, reason: t('sourceCadencePending') };
+    if (samples.length < cadenceSampleCount) return { waiting: true, reason: t('sourceCadencePending'), cadenceVideo: video };
     const first = samples[0], last = samples.at(-1);
     const elapsed = last.mediaTime - first.mediaTime;
     const frames = last.presentedFrames - first.presentedFrames;
@@ -59,6 +65,24 @@
     const minimumElapsedUs = Math.floor(frames * 1e6 / frameRate);
     return elapsedUs < minimumElapsedUs ?
       { reason: t('sourceFrameRateExceeded', frameRate) } : {};
+  }
+
+  function watchPreparation(video) {
+    if (preparationWatch?.video === video) return;
+    preparationWatch?.listeners.abort();
+    preparationWatch = undefined;
+    if (!video) return;
+    const listeners = new AbortController();
+    preparationWatch = { video, listeners };
+    const timer = setTimeout(() => watchPreparation(), 4000);
+    listeners.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    const invalidate = () => {
+      watchPreparation();
+      void chrome.runtime.sendMessage({ type: 'webvfg-source-preparation-invalidated' }).catch(() => {});
+    };
+    for (const type of ['resize', 'pause', 'ended', 'emptied', 'seeking', 'ratechange', 'encrypted']) {
+      video.addEventListener(type, invalidate, { signal: listeners.signal });
+    }
   }
 
   const parentOf = element => element.parentElement || element.getRootNode().host;
@@ -132,7 +156,7 @@
       const score = area * (video.paused || video.ended ? 1 : 4);
       return { video, score };
     }).filter(entry => entry.score > 0).sort((first, second) => second.score - first.score);
-    let unavailable;
+    let unavailable, cadenceVideo;
     for (const entry of entries) {
       const { video } = entry;
       let blocked, waiting;
@@ -140,7 +164,11 @@
         blocked = cors?.previousFailure?.(video) || (video.error ? t('sourceLoadFailed') : t('sourceWaitingPlayback'));
         waiting = true;
       } else if (video.mediaKeys) blocked = t('sourceProtected');
-      else ({ reason: blocked, waiting } = sourceEligibility(video, limits));
+      else {
+        const eligibility = sourceEligibility(video, limits);
+        ({ reason: blocked, waiting } = eligibility);
+        cadenceVideo ??= eligibility.cadenceVideo;
+      }
       if (!blocked) {
         const issue = readabilityIssue(video, retryFailed);
         if (issue) {
@@ -158,7 +186,7 @@
       if (!blocked) return entry;
       unavailable ??= { score: entry.score, reason: blocked, waiting };
     }
-    return unavailable ?? { reason: t('sourceNoVisibleVideo') };
+    return { ...(unavailable ?? { reason: t('sourceNoVisibleVideo') }), cadenceVideo };
   }
 
   const nativeHdr = frame => ['pq', 'hlg'].includes(frame.colorSpace.transfer);
@@ -1710,9 +1738,15 @@
     if (message.type === 'webvfg-frame-inspect') {
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
       if (cors?.pending()) return reply({ canStart: false, canStop: false, status: t('sourceCorsChecking') });
-      const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting } = inspectVideos(message.limits, message.playingOnly, message.retryFailed);
+      const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting, cadenceVideo } =
+        inspectVideos(message.limits, message.playingOnly, message.retryFailed);
+      if (message.watchCadence) cadenceWatch = cadenceVideo;
+      const playing = !!video && !video.paused && !video.ended && video.playbackRate === 1 && !document.hidden;
+      if (message.watchPreparation) watchPreparation(playing ? video : undefined);
       return reply({ canStart: !!video && !reason, canStop: false,
         score, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting,
+        playing,
+        width: video && even(video.videoWidth), height: video && even(video.videoHeight),
         status: reason || t('sourceVideoFound', video.videoWidth, video.videoHeight) });
     }
     if (message.type === 'webvfg-frame-loopback') {
@@ -1759,6 +1793,7 @@
     }
     if (message.type === 'webvfg-frame-stop' && session) session.stop();
     if (message.type === 'webvfg-frame-start' && !session) {
+      watchPreparation();
       const { video, reason } = inspectVideos(message.limits, message.playingOnly, message.retryFailed);
       if (!video || reason) return reply({ error: reason });
       try {

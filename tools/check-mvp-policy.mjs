@@ -12,6 +12,7 @@ const defaultLimits = { longSide: 2560, shortSide: 1440, frameRate: 45 };
 function videoPage(width, height, takingFramesFails = false, cors, locale) {
   let onMessage;
   const videos = [];
+  const notifications = [];
   const document = { querySelectorAll: () => videos };
   const window = { innerWidth: 1920, innerHeight: 1080 };
   document.defaultView = window;
@@ -23,6 +24,7 @@ function videoPage(width, height, takingFramesFails = false, cors, locale) {
     }
     ownerDocument = document;
     readyState = 2;
+    isConnected = true;
     dataset = {};
     events = new Map();
     playbackRate = 1;
@@ -41,13 +43,15 @@ function videoPage(width, height, takingFramesFails = false, cors, locale) {
   }
   const video = new Video(width, height, takingFramesFails);
   videos.push(video);
-  vm.runInContext(frameScript, extensionContext({ chrome: { runtime: { onMessage: { addListener: listener => { onMessage = listener; } } } },
+  vm.runInContext(frameScript, extensionContext({ chrome: { runtime: { onMessage: { addListener: listener => { onMessage = listener; } },
+    sendMessage: async message => { notifications.push(structuredClone(message)); } } },
     location: { origin: domain }, document, window, VideoFrame, HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
     HTMLVideoElement: Video, webVfgMediaCors: cors }, locale));
   return {
     addVideo(width, height) { videos.push(new Video(width, height, false)); },
-    inspect(limits = defaultLimits) {
-      return new Promise(resolve => onMessage({ type: 'webvfg-frame-inspect', playingOnly: true, limits }, {}, resolve));
+    notifications,
+    inspect(limits = defaultLimits, watchCadence = false) {
+      return new Promise(resolve => onMessage({ type: 'webvfg-frame-inspect', playingOnly: true, limits, watchCadence }, {}, resolve));
     },
     frames(fps, count = 10, stride = 1, precision = 3) {
       for (let i = 0; i < count; i++) {
@@ -70,6 +74,14 @@ for (const locale of ['en-US', 'fr-FR']) {
   page.frames(30);
   assert.equal((await page.inspect()).status, 'Found a 1920×1080 video.');
 }
+
+const cadenceWatched = videoPage(1920, 1080);
+assert.equal((await cadenceWatched.inspect(defaultLimits, true)).canStart, false);
+cadenceWatched.frames(60, 9);
+assert.deepEqual(cadenceWatched.notifications, []);
+cadenceWatched.frames(60, 12);
+assert.deepEqual(cadenceWatched.notifications, [{ type: 'webvfg-source-cadence-ready' }]);
+assert.equal((await cadenceWatched.inspect()).canStart, false);
 
 const fullHd = videoPage(1920, 1080);
 assert.match((await fullHd.inspect()).status, /检测源视频帧率/);
@@ -163,14 +175,14 @@ assert.match(cors.inspect({ ...media(firstMedia, firstMedia), crossOrigin: 'use-
 
 const workerScript = await extensionFile('worker.js');
 const state = {};
-const tab = { id: 1, url: domain + '/watch' };
+const tab = { id: 1, url: domain + '/watch', active: true };
 const popup = 'chrome-extension://example/popup.html';
 const probeHost = { state: 'idle', port: 14200, permissionProbe: true, ticket: 'permission-ticket', proof: 'permission-proof' };
 function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbeds = [], nativeStatus = { state: 'idle' },
   loopback = 'granted', probe = async () => 'failed', browserError, locale) {
   let onMessage, onNativeMessage, onSocketError, inspections = 0, wake;
   const frames = [{ frameId: 0, documentId: 'document', url: tab.url }, ...embeddedFrames];
-  const messages = [], nativeActions = [];
+  const messages = [], nativeActions = [], broadcasts = [];
   const chrome = {
     runtime: {
       getURL: file => 'chrome-extension://example/' + file,
@@ -179,10 +191,12 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
         onDisconnect: event(),
         postMessage: packet => {
           nativeActions.push(packet.action);
-          queueMicrotask(() => onNativeMessage({ requestId: packet.requestId, ...nativeStatus }));
+          const result = typeof nativeStatus === 'function' ? nativeStatus(packet) : nativeStatus;
+          queueMicrotask(() => onNativeMessage({ requestId: packet.requestId, ...result }));
         },
       }),
       onStartup: event(), onInstalled: event(),
+      sendMessage: async message => { broadcasts.push(structuredClone(message)); },
       onMessage: { addListener: listener => { onMessage = listener; } },
     },
     storage: { local: { get: async defaults => structuredClone({ ...defaults, ...state }),
@@ -208,7 +222,8 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
         return inspectedVideos[documentId];
       } },
     windows: { onFocusChanged: event() },
-    webNavigation: { getAllFrames: async () => frames, onCommitted: event() },
+    webNavigation: { getAllFrames: async () => frames, getFrame: async ({ documentId }) => frames.find(frame => frame.documentId === documentId),
+      onCommitted: event() },
     declarativeNetRequest: { getSessionRules: async () => [] },
     webRequest: { onBeforeRedirect: event(), onHeadersReceived: event(), onResponseStarted: event(), onErrorOccurred: { addListener: (listener, filter) => {
       if (filter.types.includes('websocket')) onSocketError = listener;
@@ -218,11 +233,16 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
     permissions: { contains: async ({ origins }) => origins.every(origin => allowed === true || allowed?.has?.(origin)),
       onAdded: event(), onRemoved: event() },
   };
-  vm.runInContext(workerScript, extensionContext({ chrome, URL, clearTimeout() {}, setTimeout() {} }, locale));
+  vm.runInContext(workerScript, extensionContext({ chrome, URL, performance, clearTimeout() {}, setTimeout() {} }, locale));
   return {
     messages,
     nativeActions,
+    broadcasts,
     frames,
+    async sourceMessage(type, sender = { tab, documentId: 'document', documentLifecycle: 'active' }) {
+      onMessage({ type }, sender, () => {});
+      await new Promise(setImmediate);
+    },
     async detectAgain() { wake(); await new Promise(setImmediate); },
     get inspections() { return inspections; },
     send: type => data => new Promise((resolve, reject) => onMessage({ type, tabId: tab.id, ...data }, { url: popup },
@@ -257,6 +277,35 @@ const disabledRestart = worker(true);
 await new Promise(setImmediate);
 assert.equal((await disabledRestart.send('preferences')()).enabled, false);
 assert.equal(disabledRestart.inspections, 0);
+
+const playingVideo = { canStart: true, playing: true, width: 1920, height: 1080 };
+const preparationWorker = worker(true, [], { document: playingVideo });
+await preparationWorker.send('inspect')({ popupId: 'popup-one' });
+await preparationWorker.send('inspect')({ popupId: 'popup-one' });
+assert.deepEqual(preparationWorker.nativeActions, ['prepare']);
+await preparationWorker.sourceMessage('webvfg-source-preparation-invalidated');
+assert.deepEqual(preparationWorker.nativeActions, ['prepare', 'cancel-prepare']);
+const unapprovedPreparation = worker(true, [], { document: playingVideo }, [], { state: 'idle' }, 'prompt');
+await unapprovedPreparation.send('inspect')({ popupId: 'popup-two' });
+assert.deepEqual(unapprovedPreparation.nativeActions, []);
+const oldPreparationHost = worker(true, [], { document: playingVideo }, [], packet => packet.action === 'prepare' ?
+  { errorCode: 'invalid_request', error: 'Invalid native command.' } : { state: 'idle' });
+await oldPreparationHost.send('inspect')({ popupId: 'popup-three' });
+await oldPreparationHost.send('follow')();
+assert.deepEqual(oldPreparationHost.nativeActions, ['prepare', 'status', 'start']);
+await oldPreparationHost.send('stop')();
+
+const cadenceResults = { document: { waiting: true, score: 1 } };
+const cadenceWorker = worker(true, [], cadenceResults);
+await cadenceWorker.send('follow')();
+assert.ok(!cadenceWorker.nativeActions.includes('start'));
+cadenceResults.document = playingVideo;
+await cadenceWorker.sourceMessage('webvfg-source-cadence-ready', { tab: { ...tab, active: false }, documentId: 'document' });
+assert.ok(!cadenceWorker.nativeActions.includes('start'));
+await cadenceWorker.sourceMessage('webvfg-source-cadence-ready');
+assert.ok(cadenceWorker.nativeActions.includes('start'));
+assert.deepEqual(cadenceWorker.broadcasts, [{ type: 'webvfg-refresh-popup', tabId: tab.id }]);
+await cadenceWorker.send('stop')();
 assert.equal(state.statsMode, 'compact');
 
 const running = worker(true, [], {}, [], { state: 'running', owner: '1:document' });
