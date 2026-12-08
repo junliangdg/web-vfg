@@ -1,6 +1,8 @@
+cmake_minimum_required(VERSION 3.24)
+
 function(webvfg_find_nvenc output)
     set(NVENC_ROOT "" CACHE PATH "Optional NVIDIA Video Codec SDK root")
-    set(cache_root "${CMAKE_SOURCE_DIR}/build/sdk-cache/nvenc")
+    get_filename_component(cache_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../build/sdk-cache/nvenc" ABSOLUTE)
     if(NVENC_ROOT AND NOT NVENC_ROOT STREQUAL cache_root)
         find_path(local_include nvEncodeAPI.h PATHS "${NVENC_ROOT}/include" "${NVENC_ROOT}/Interface"
             NO_DEFAULT_PATH NO_CACHE)
@@ -42,3 +44,7 @@ function(webvfg_find_nvenc output)
     file(RENAME "${header}.part" "${header}")
     set(${output} "${header_dir}" PARENT_SCOPE)
 endfunction()
+
+if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
+    webvfg_find_nvenc(NVENC_INCLUDE)
+endif()

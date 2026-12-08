@@ -26,7 +26,9 @@ pwsh -NoProfile -File tools/install-native-host.ps1
 
 Windows 发行 ZIP 根目录包含与仓库相同的 Web VFG MIT [许可证](../LICENSE)。随附的第三方组件适用各自的许可条款。打包脚本发现项目许可证缺失或为空时会停止生成发行包，补齐许可证后重新运行打包。
 
-可在 GitHub Actions 的 **Windows MVP** 页面选择默认分支，手动预热 Boost 源码归档和 NVIDIA VFX wheel 缓存。这个入口只准备依赖，供后续标签构建恢复。首次启用缓存、依赖更新或缓存被清理后可重新预热。缓存未命中时，标签构建会从官方来源下载并校验 SHA-256。
+默认分支 `main` 上的依赖准备脚本或 Windows 工作流有改动时，GitHub Actions 使用开发构建的 CMake 脚本预热 `build/sdk-cache` 中的 Boost 源码归档、固定版本的 NVENC 头文件和获准再分发的 NVIDIA VFX wheel。也可在 **Windows MVP** 页面选择默认分支手动预热，例如启用 wheel 缓存或缓存被清理后。预热只查询已有缓存并准备缺少的依赖，供后续标签构建按各自脚本的哈希恢复。
+
+标签构建在打包前恢复缓存。已恢复的文件经 CMake 校验 SHA-256 后直接使用。缓存缺失或文件校验失败时，CMake 从官方来源重新下载并校验。在禁用 wheel 缓存的仓库中，标签构建从 NVIDIA 获取 wheel 以验证打包流程。
 
 当前 ZIP 通过开发者模式加载扩展，安装入口为当前用户注册本机后台。商店分发仍需为扩展 ID 注册本机组件。[安装指南](windows-package/README.zh-CN.md) · [Chrome 扩展分发](https://developer.chrome.com/docs/extensions/how-to/distribute) · [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 
