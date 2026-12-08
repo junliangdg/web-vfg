@@ -2,21 +2,14 @@ name: Windows MVP
 
 on:
   push:
-    branches: ['main']
     tags: ['v*']
-    paths:
-      - '.github/workflows/windows.yml'
-      - 'cmake/*.cmake'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: >-
-      (github.event_name == 'push' && github.ref_type == 'tag') ||
-      (github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch)
+    if: github.event.created
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -24,11 +17,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@v6
-        if: github.ref_type == 'tag'
         with:
           node-version: '24'
       - name: Validate extension and scripts
-        if: github.ref_type == 'tag'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -40,65 +31,27 @@ jobs:
           if ($LASTEXITCODE) { throw 'MVP source policy or saved settings regression.' }
           node tools/check-frame-pipeline.mjs
           if ($LASTEXITCODE) { throw 'Frame transport or readback queue regression.' }
-      # Tag runs can restore the default branch's caches, but cannot share caches with other tags.
-      - name: Restore Boost archive
-        id: boost-cache
-        uses: actions/cache/restore@v5
+      # Each tag can reuse its own cache on reruns.
+      - name: Cache Boost archive
+        uses: actions/cache@v5
         with:
           path: build/sdk-cache/boost_*.tar.bz2
           key: windows-x64-boost-${{ hashFiles('cmake/Boost.cmake') }}
-          lookup-only: ${{ github.ref_type == 'branch' }}
-      - name: Prepare Boost archive
-        if: github.ref_type == 'branch' && steps.boost-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: cmake -P cmake/Boost.cmake
-      - name: Save Boost archive
-        if: github.ref_type == 'branch' && steps.boost-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: build/sdk-cache/boost_*.tar.bz2
-          key: ${{ steps.boost-cache.outputs.cache-primary-key }}
-      - name: Restore NVENC header
-        id: nvenc-cache
-        uses: actions/cache/restore@v5
+      - name: Cache NVENC header
+        uses: actions/cache@v5
         with:
           path: build/sdk-cache/nvenc/include/nvEncodeAPI.h
           key: nvenc-header-${{ runner.os }}-${{ hashFiles('cmake/Nvenc.cmake') }}
-          lookup-only: ${{ github.ref_type == 'branch' }}
-      - name: Prepare NVENC header
-        if: github.ref_type == 'branch' && steps.nvenc-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: cmake -P cmake/Nvenc.cmake
-      - name: Save NVENC header
-        if: github.ref_type == 'branch' && steps.nvenc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: build/sdk-cache/nvenc/include/nvEncodeAPI.h
-          key: ${{ steps.nvenc-cache.outputs.cache-primary-key }}
-      - name: Restore NVIDIA VFX wheel
+      - name: Cache NVIDIA VFX wheel
         if: vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
-        id: vfx-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache@v5
         with:
           path: build/sdk-cache/nvidia_vfx-*-win_amd64.whl
           key: windows-x64-vfx-${{ hashFiles('cmake/PrepareVfx.cmake') }}
-          lookup-only: ${{ github.ref_type == 'branch' }}
-      - name: Prepare NVIDIA VFX wheel
-        if: github.ref_type == 'branch' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true' && steps.vfx-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: cmake -D VFX_CACHE_ONLY=ON -P cmake/PrepareVfx.cmake
-      - name: Save NVIDIA VFX wheel
-        if: github.ref_type == 'branch' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true' && steps.vfx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: build/sdk-cache/nvidia_vfx-*-win_amd64.whl
-          key: ${{ steps.vfx-cache.outputs.cache-primary-key }}
       - name: Build offline Windows package with VFG runtime
-        if: github.ref_type == 'tag'
         shell: pwsh
         run: ./tools/package-windows.ps1
       - name: Verify native-only offline package
-        if: github.ref_type == 'tag'
         shell: pwsh
         run: |
           $version = (Get-Content build/release-windows/chrome-extension/manifest.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
@@ -134,19 +87,23 @@ jobs:
             $archive.Dispose()
           }
       - uses: actions/upload-artifact@v4
-        if: github.ref_type == 'tag' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
+        if: vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
         with:
           name: web-vfg-windows-x64
           path: build/releases/web-vfg-*-windows-x64.zip*
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.WEBVFG_VFX_REDISTRIBUTION == 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Check NVIDIA VFX redistribution setting
+        if: vars.WEBVFG_VFX_REDISTRIBUTION != 'true'
+        run: |
+          echo '::error::After confirming NVIDIA VFX redistribution rights, set the repository Actions variable WEBVFG_VFX_REDISTRIBUTION to true and rerun all jobs.'
+          exit 1
       - uses: actions/download-artifact@v4
         with:
           name: web-vfg-windows-x64

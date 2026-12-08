@@ -22,16 +22,14 @@ pwsh -NoProfile -File tools/install-native-host.ps1
 
 产品版本只在 [CMakeLists.txt](../CMakeLists.txt) 的 `project(web_vfg VERSION …)` 中定义。发布补丁版时将第三段加 1。CMake 生成扩展清单和两个原生可执行文件的 Windows 版本信息。打包脚本核对两者并用同一版本命名 ZIP，CI 要求发布标签为 `v` 加该版本。
 
-推送 `v*` 标签时，Windows CI 构建并检查两个本机可执行文件和 Chrome 扩展。打包与开发构建使用同一个 CMake 脚本准备固定版本的 NVIDIA 官方 wheel。发行 ZIP 包含 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll`、许可文件和两套扩展语言资源。安装入口离线注册本机后台。[打包回归](verification.md#验收与回归)
+Windows CI 仅由 `v*` 标签推送触发。推送新标签时，CI 构建并检查两个本机可执行文件和 Chrome 扩展，校验通过后上传 ZIP 与 SHA-256 并发布 GitHub Release。打包与开发构建使用同一个 CMake 脚本准备固定版本的 NVIDIA 官方 wheel。发行 ZIP 包含 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll`、许可文件和两套扩展语言资源。安装入口离线注册本机后台。[打包回归](verification.md#验收与回归)
 
 Windows 发行 ZIP 根目录包含与仓库相同的 Web VFG MIT [许可证](../LICENSE)。随附的第三方组件适用各自的许可条款。打包脚本发现项目许可证缺失或为空时会停止生成发行包，补齐许可证后重新运行打包。
 
-默认分支 `main` 上的依赖准备脚本或 Windows 工作流有改动时，GitHub Actions 使用开发构建的 CMake 脚本预热 `build/sdk-cache` 中的 Boost 源码归档、固定版本的 NVENC 头文件和获准再分发的 NVIDIA VFX wheel。也可在 **Windows MVP** 页面选择默认分支手动预热，例如启用 wheel 缓存或缓存被清理后。预热只查询已有缓存并准备缺少的依赖，供后续标签构建按各自脚本的哈希恢复。
-
-标签构建在打包前恢复缓存。已恢复的文件经 CMake 校验 SHA-256 后直接使用。缓存缺失或文件校验失败时，CMake 从官方来源重新下载并校验。在禁用 wheel 缓存的仓库中，标签构建从 NVIDIA 获取 wheel 以验证打包流程。
+标签构建在打包前查找 Boost 源码归档、NVENC 头文件和获准再分发的 NVIDIA VFX wheel 缓存。GitHub Actions 的标签缓存可以在同一标签重跑时复用，各标签分别保存缓存。遇到缓存缺失或文件校验失败时，CMake 从官方来源下载并校验 SHA-256。[GitHub Actions 缓存范围](https://docs.github.com/en/actions/writing-workflows/choosing-what-your-workflow-does/caching-dependencies-to-speed-up-workflows#restrictions-for-accessing-a-cache)
 
 当前 ZIP 通过开发者模式加载扩展，安装入口为当前用户注册本机后台。商店分发仍需为扩展 ID 注册本机组件。[安装指南](windows-package/README.zh-CN.md) · [Chrome 扩展分发](https://developer.chrome.com/docs/extensions/how-to/distribute) · [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 
-确认发行方对具体版本的 NVIDIA VFG 运行库具备再分发权限后，将 GitHub Actions 仓库变量 `WEBVFG_VFX_REDISTRIBUTION` 设为 `true`。该变量启用 NVIDIA wheel 的 Actions 缓存，并允许 Windows CI 上传 ZIP 和 SHA-256，将产物发布到版本标签对应的 Release。固定版本 wheel 内附的协议可参阅下列条款。[Windows CI](../.github/workflows/windows.yml) · [NVIDIA 软件许可协议](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/NVIDIA-Software-License-Agreement-2025.05.05.pdf) · [NVIDIA AI 产品专用条款](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf)
+确认发行方对具体版本的 NVIDIA VFG 运行库具备再分发权限后，在推送标签前将 GitHub Actions 仓库变量 `WEBVFG_VFX_REDISTRIBUTION` 设为 `true`。该变量启用 NVIDIA wheel 的 Actions 缓存，并允许 Windows CI 上传 ZIP 和 SHA-256。缺少该设置时，标签构建仍可执行，发布任务会报错并提示所需设置。设置变量后重新运行该标签的所有任务，让构建任务上传产物。固定版本 wheel 内附的协议可参阅下列条款。[Windows CI](../.github/workflows/windows.yml) · [NVIDIA 软件许可协议](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/NVIDIA-Software-License-Agreement-2025.05.05.pdf) · [NVIDIA AI 产品专用条款](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf)
 
 用 x64 MSVC、CMake 和 PowerShell 可在本地执行 `pwsh -NoProfile -File tools/package-windows.ps1`，输出到 `build/releases`。
