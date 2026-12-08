@@ -36,6 +36,8 @@ try {
     Run 'cmake' "-DVFX_RUNTIME_DIR=$(Join-Path $stage 'build/sdk-cache/nvvfx')" '-P' (Join-Path $root 'cmake/PrepareVfx.cmake')
     $installer = Join-Path $stage 'Install-Web-VFG.cmd'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Web-VFG.cmd') -Destination $installer
+    $projectLicense = Join-Path $stage 'LICENSE'
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $projectLicense
     $guideLinks = @{ 'README.md' = 'README.zh-CN.md'; 'README.zh-CN.md' = 'README.md' }
     $guides = foreach ($guide in $guideLinks.Keys) {
         Copy-Item -LiteralPath (Join-Path $root "docs/windows-package/$guide") -Destination $stage
@@ -45,10 +47,12 @@ try {
     $name = "web-vfg-$version-windows-x64.zip"
     $package = Join-Path $Output $name
     $archive = Join-Path $stage $name
-    $packagePaths = @($installer, $extension, $runtime, (Join-Path $stage 'build')) + $guides
+    $packagePaths = @($installer, $extension, $runtime, (Join-Path $stage 'build'), $projectLicense) + $guides
     Compress-Archive -LiteralPath $packagePaths -DestinationPath $archive
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
+        $licenseEntry = $zip.GetEntry('LICENSE')
+        if (!$licenseEntry -or !$licenseEntry.Length) { throw 'Missing or empty packaged Web VFG LICENSE.' }
         foreach ($locale in 'en', 'zh_CN') {
             $entry = $zip.GetEntry("chrome-extension/_locales/$locale/messages.json")
             if (!$entry -or !$entry.Length) { throw "Missing packaged Chrome locale: $locale" }

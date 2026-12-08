@@ -24,6 +24,8 @@ pwsh -NoProfile -File tools/install-native-host.ps1
 
 推送 `v*` 标签时，Windows CI 构建并检查两个本机可执行文件和 Chrome 扩展。打包与开发构建使用同一个 CMake 脚本准备固定版本的 NVIDIA 官方 wheel。发行 ZIP 包含 VFG 原生接口、VFG 功能、CUDA 运行时、图像库、`nvngxruntime.dll`、许可文件和两套扩展语言资源。安装入口离线注册本机后台。[打包回归](verification.md#验收与回归)
 
+Windows 发行 ZIP 根目录包含与仓库相同的 Web VFG MIT [许可证](../LICENSE)。随附的第三方组件适用各自的许可条款。打包脚本发现项目许可证缺失或为空时会停止生成发行包，补齐许可证后重新运行打包。
+
 可在 GitHub Actions 的 **Windows MVP** 页面选择默认分支，手动预热 Boost 源码归档和 NVIDIA VFX wheel 缓存。这个入口只准备依赖，供后续标签构建恢复。首次启用缓存、依赖更新或缓存被清理后可重新预热。缓存未命中时，标签构建会从官方来源下载并校验 SHA-256。
 
 当前 ZIP 通过开发者模式加载扩展，安装入口为当前用户注册本机后台。商店分发仍需为扩展 ID 注册本机组件。[安装指南](windows-package/README.zh-CN.md) · [Chrome 扩展分发](https://developer.chrome.com/docs/extensions/how-to/distribute) · [Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
