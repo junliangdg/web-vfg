@@ -1,12 +1,14 @@
 #pragma once
 
+#include "frame_input.h"
 #include "frame_limits.h"
 
 #include <array>
 #include <cstdint>
 
-inline constexpr std::uint32_t frameIpcSignature = 0x34474656; // VFG4
+inline constexpr std::uint32_t frameIpcSignature = 0x37474656; // VFG7
 inline constexpr std::uint32_t frameProfileFlag = 16;
+inline constexpr std::uint32_t frameBoostFlag = 512;
 inline constexpr unsigned maxEncodedFrames = 2;
 inline constexpr unsigned sharedInputSlots = 2;
 inline constexpr unsigned sharedOutputSlots = 2;
@@ -26,8 +28,9 @@ struct FrameNotice {
 struct BitstreamDescriptor {
     std::int64_t startedAt, lockedAt, copiedAt;
     std::array<float, 5> timings;
+    float runMs, syncMs;
     float encodeMs, waitMs;
-    std::uint32_t count, index, size;
+    std::uint32_t count, index, size, boostRequested;
 };
 
-static_assert(sizeof(FrameRequest) == 16 && sizeof(FrameNotice) == 12 && sizeof(BitstreamDescriptor) == 64);
+static_assert(sizeof(FrameRequest) == 16 && sizeof(FrameNotice) == 12 && sizeof(BitstreamDescriptor) == 80);

@@ -211,6 +211,9 @@ FrameWorker::Result FrameWorker::enhance(const FrameRequest& request, const std:
         if (!index) {
             result.count = descriptor.count;
             result.timings = descriptor.timings;
+            result.runMs = descriptor.runMs;
+            result.syncMs = descriptor.syncMs;
+            result.boostRequested = descriptor.boostRequested != 0;
             result.startedAt = descriptor.startedAt;
         }
         MemoryBarrier();

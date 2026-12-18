@@ -570,6 +570,9 @@
   },
   "popupStatsCompact": { "message": "简洁帧率" },
   "popupStatsDetailed": { "message": "详细调试" },
+  "popupGpuBoost": { "message": "GPU Boost" },
+  "popupGpuBoostHint": { "message": "仅接通电源时，在插帧期间请求提高 GPU 频率，可能增加功耗。" },
+  "popupGpuBoostPending": { "message": "设置已保存。当前会话未能更新，请重新开启增强。" },
   "popupStatsInvalid": { "message": "请选择有效的视频统计档位。" },
   "popupStatsOff": { "message": "关闭" },
   "popupSwitchVideo": {
@@ -977,6 +980,51 @@
     }
   },
   "statsRegularNv12": { "message": "NV12（普通缓冲）" },
+  "statsSourceSubmitted": { "message": "源合成提交 $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsSourceDrops": { "message": "原视频丢帧 $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsDuplicatePts": { "message": "重复时间戳 $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsGateFiltered": { "message": "门槛过滤 $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsCoverage": { "message": "近 $seconds$ 秒 · 源回调均值 $rate$ FPS · 取帧覆盖率 $coverage$",
+    "placeholders": { "seconds": { "content": "$1" }, "rate": { "content": "$2" }, "coverage": { "content": "$3" } } },
+  "statsDispatch": { "message": "源回调调度延迟" },
+  "statsCaptureSync": { "message": "取帧同步耗时" },
+  "statsCopyCall": { "message": "已发送帧 copyTo 同步耗时" },
+  "rgba_geometry": { "message": "尺寸或裁剪不兼容" },
+  "rgba_format": { "message": "源格式不支持" },
+  "rgba_hostLayout": { "message": "Host 不支持源格式" },
+  "rgba_hostColor": { "message": "Host 不支持源色彩" },
+  "rgba_missingColor": { "message": "色彩标注不全" },
+  "rgba_transfer": { "message": "传递函数不支持" },
+  "rgba_matrix": { "message": "色彩矩阵不支持" },
+  "rgba_primaries": { "message": "原色不支持" },
+  "statsSourceCallbacks": {
+    "message": "源回调 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsReceived": {
+    "message": "生成回包 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsAppended": {
+    "message": "MSE 已追加 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsCompositor": {
+    "message": "合成提交 $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
   "statsSent": {
     "message": "提交上行 $value$",
     "placeholders": {

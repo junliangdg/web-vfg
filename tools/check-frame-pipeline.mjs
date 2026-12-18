@@ -1,173 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { isSharedArrayBuffer } from 'node:util/types';
-import vm from 'node:vm';
-import { extensionContext } from './extension-i18n-fixture.mjs';
+import { connection, direct, fixture, flush, script, startPage } from './frame-player-fixture.mjs';
 
-const script = await readFile(new URL('../chrome-extension/frame-player.js', import.meta.url), 'utf8');
-const flush = () => new Promise(setImmediate);
-const direct = { port: 14200, ticket: 'direct-ticket', outputPort: 14201, outputTicket: 'output-ticket' };
-const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
-
-function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true,
-  locale, slowMse = false } = {}) {
-  const sockets = [], requests = [], copies = [], copyTargets = [];
-  const timers = new Map();
-  let now = 0, nextTimer = 0, animation, outputVideo, panel, sourceBuffer;
-  const document = new EventTarget();
-  document.visibilityState = 'visible';
-  document.documentElement = { dataset: {} };
-  document.defaultView = { innerWidth: 1920, innerHeight: 1080 };
-  document.featurePolicy = { features: () => ['loopback-network'], allowsFeature: () => policyAllowed };
-  const style = () => new Map();
-  class Video extends EventTarget {
-    callbacks = new Set();
-    dataset = {};
-    styles = style();
-    style = { setProperty: (name, value) => this.styles.set(name, value), removeProperty: name => this.styles.delete(name),
-      getPropertyValue: name => this.styles.get(name) ?? '', getPropertyPriority: () => '' };
-    isConnected = true;
-    ownerDocument = document;
-    currentTime = 0;
-    checkVisibility() { return true; }
-    getBoundingClientRect() {
-      const left = parseFloat(this.styles.get('left')) || 0;
-      const top = parseFloat(this.styles.get('top')) || 0;
-      const width = parseFloat(this.styles.get('width')) || 640;
-      const height = parseFloat(this.styles.get('height')) || 360;
-      return { left, top, right: left + width, bottom: top + height, width, height };
-    }
-    requestVideoFrameCallback(callback) { this.callbacks.add(callback); return callback; }
-    cancelVideoFrameCallback(callback) { this.callbacks.delete(callback); }
-    getRootNode() { return document; }
-    droppedVideoFrames = 0;
-    getVideoPlaybackQuality() { return { droppedVideoFrames: this.droppedVideoFrames }; }
-    before(node) { node.nextElementSibling = this; }
-    pause() {}
-    load() {}
-    setAttribute() {}
-    removeAttribute() {}
-    remove() {}
-  }
-  document.createElement = tag => {
-    if (tag === 'video') return outputVideo = new Video();
-    assert.equal(tag, 'div');
-    const styles = style();
-    const children = [];
-    let text = '';
-    const node = { dataset: {}, styles, children, style: { setProperty: (name, value) => styles.set(name, value) },
-      set textContent(value) { children.length = 0; text = value; },
-      get textContent() { return children.length ? children.map(child => child.textContent).join('\n') : text; },
-      get innerText() { return styles.get('display') === 'none' ? '' :
-        children.length ? children.map(child => child.innerText).filter(Boolean).join('\n') : text; },
-      append(child) { children.push(child); },
-      setAttribute() {}, removeAttribute() {}, remove() { panel = undefined; } };
-    panel ??= node;
-    return node;
-  };
-  class Socket {
-    static CONNECTING = 0;
-    static OPEN = 1;
-    static CLOSED = 3;
-    sent = [];
-    readyState = Socket.CONNECTING;
-    bufferedAmount = 0;
-    constructor(url) { this.url = url; sockets.push(this); }
-    close() { this.readyState = Socket.CLOSED; }
-    open() { this.readyState = Socket.OPEN; this.onopen?.(); }
-    send(data) { this.sent.push(typeof data === 'string' ? data : data.slice(0)); }
-    receive(data) { this.onmessage?.({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) }); }
-  }
-  const videos = [];
-  function addVideo(videoWidth = width, videoHeight = height) {
-    const video = Object.assign(new Video(), { videoWidth, videoHeight, readyState: 2, playbackRate: 1 });
-    videos.push(video);
-    return video;
-  }
-  const video = addVideo();
-  document.querySelectorAll = () => videos.filter(element => element.isConnected);
-  class Buffer extends EventTarget {
-    buffered = { length: 0 };
-    appended = [];
-    appendBuffer(bytes) {
-      assert.ok(!this.updating);
-      this.appended.push(bytes.at(-1));
-      this.updating = true;
-      if (!slowMse) queueMicrotask(() => this.finish());
-    }
-    finish() {
-      this.updating = false;
-      this.dispatchEvent(new Event('updateend'));
-    }
-  }
-  function present(element, metadata) {
-    const callbacks = [...element.callbacks];
-    element.callbacks.clear();
-    for (const callback of callbacks) callback(now, metadata);
-  }
-  const window = new EventTarget();
-  const context = {
-    ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window, isSecureContext: secure,
-    fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
-    URL: class extends URL {
-      static createObjectURL(source) { queueMicrotask(() => source.dispatchEvent(new Event('sourceopen'))); return 'blob:test'; }
-      static revokeObjectURL() {}
-    },
-    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
-    MediaSource: class extends EventTarget {
-      static isTypeSupported() { return true; }
-      addSourceBuffer() { return sourceBuffer = new Buffer(); }
-    },
-    getComputedStyle: () => ({ objectFit: 'contain', position: 'relative' }),
-    HTMLMediaElement: { HAVE_CURRENT_DATA: 2 }, HTMLVideoElement: Video,
-    VideoFrame: class {
-      format = 'NV12';
-      colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
-      constructor(element) {
-        this.visibleRect = { x: 0, y: 0, width: element.videoWidth, height: element.videoHeight };
-      }
-      copyTo(destination) {
-        copyTargets.push(destination);
-        return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
-      }
-      close() {}
-    },
-    location: { hostname: 'video.example' }, performance: { timeOrigin: 1000, now: () => now },
-    navigator: { permissions: { query: async ({ name }) => {
-      assert.equal(name, 'loopback-network');
-      if (permission === 'unavailable') throw new TypeError('Unsupported permission');
-      return Object.assign(new EventTarget(), { state: await permission });
-    } } },
-    setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
-    clearTimeout(id) { timers.delete(id); }, requestAnimationFrame(callback) { animation = callback; return 1; },
-    cancelAnimationFrame() { animation = undefined; },
-    chrome: { runtime: { onMessage: { addListener() {} } } },
-  };
-  vm.runInContext(script.replace('  chrome.runtime.onMessage.addListener',
-    '  globalThis.pipeline = { frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples, mseOutput };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
-  return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document, window,
-    get panel() { return panel; },
-    get outputVideo() { return outputVideo; },
-    get sourceBuffer() { return sourceBuffer; },
-    render(at = now) { now = at; animation?.(now); },
-    presentOutput(tick, at) {
-      now = at;
-      present(outputVideo, { mediaTime: tick / 90000, expectedDisplayTime: now, processingDuration: 0 });
-    },
-    advance: ms => { now += ms; },
-    timeout() {
-      const [id, { callback }] = [...timers].sort(([, a], [, b]) => a.delay - b.delay)[0];
-      timers.delete(id);
-      callback();
-    },
-    frame(index, element = video, at = index * 1000 / fps) {
-      now = at;
-      present(element, { mediaTime: index / fps, presentedFrames: index + 1 });
-    },
-  };
-}
-
 const fast = fixture();
 const fragment = new Uint8Array(64);
 const trun = new DataView(fragment.buffer);
@@ -260,23 +96,18 @@ assert.equal(stream.transport, 'direct');
 stream.close();
 assert.ok(fast.sockets.every(socket => socket.readyState === 3));
 
-function startPage(page, limits = connection.limits, statsMode) {
-  page.sourceCadence(page.video);
-  for (let index = 0; index < 10; index++) page.frame(index);
-  const session = page.start(page.video, { ...connection, limits, statsMode });
-  return { session, connected: session.connect() };
-}
-function configurePage(page) {
+function configurePage(page, capabilities) {
   const [upload] = page.sockets;
   upload.open();
   const [, output] = page.sockets;
   output.open();
-  replyConfiguration(upload, output);
+  replyConfiguration(upload, output, capabilities);
   return { upload, output };
 }
-function replyConfiguration(upload, output) {
+function replyConfiguration(upload, output, capabilities) {
   const { width, height, generation } = JSON.parse(upload.sent.findLast(packet => typeof packet === 'string'));
-  output.receive({ inputWidth: width, inputHeight: height, generation, pixelFormat: 'hevc-lossless', asyncUplink: true, init: '', returnDiagnostics: true });
+  output.receive({ inputWidth: width, inputHeight: height, generation, pixelFormat: 'hevc-lossless',
+    asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, init: '', returnDiagnostics: true, ...capabilities });
 }
 function uploaded(socket) {
   return socket.sent.filter(packet => packet instanceof ArrayBuffer);
@@ -330,6 +161,63 @@ for (const [locale, errorCode, expected] of [
   assert.match(status, expected);
   assert.doesNotMatch(status, /Private Host diagnostic|future_code/);
   assert.ok(page.sockets.every(socket => socket.readyState === 3));
+}
+
+const color601 = { transfer: 'smpte170m', primaries: 'smpte170m', matrix: 'smpte170m', fullRange: false };
+for (const [frame, capabilities, flags, reason] of [
+  [{ color: color601, crop: { x: 2, y: 4 } }, {}, 2 | 32 | 128],
+  [{ format: 'I420', color: { ...color601, fullRange: true } }, {}, 8 | 32 | 64 | 128],
+  [{ format: 'I420', color: { primaries: 'bt470bg', matrix: 'bt470bg' } }, {}, 8 | 32 | 256],
+  [{ color: { fullRange: true } }, {}, 2 | 64],
+  [{ color: { matrix: 'smpte170m' } }, {}, 2 | 32],
+  [{ color: { ...color601, primaries: null } }, {}, 0, 'missingColor'],
+  [{ color: { fullRange: null } }, {}, 0, 'missingColor'],
+  [{ color: { matrix: 'bt2020-ncl' } }, {}, 0, 'matrix'],
+  [{ color: { transfer: null } }, {}, 0, 'missingColor'],
+  [{ color: { transfer: 'linear' } }, {}, 0, 'transfer'],
+  [{ color: { primaries: 'bt2020' } }, {}, 0, 'primaries'],
+  [{ format: 'I422' }, {}, 0, 'format'],
+  [{ color: color601, crop: { x: 1 } }, {}, 0, 'geometry'],
+  [{ color: color601 }, { yuvColorV1: undefined }, 0, 'hostColor'],
+  [{}, { yuvColorV1: undefined }, 2],
+  [{ format: 'I420' }, { yuvColorV1: undefined }, 8],
+  [{ format: 'I420' }, { i420Input: false }, 0, 'hostLayout'],
+  [{}, { nv12: false }, 0, 'hostLayout'],
+]) {
+  const page = fixture('granted', { frame });
+  const { connected, session } = startPage(page, undefined, 'detailed');
+  const { upload } = configurePage(page, capabilities);
+  await connected;
+  assert.equal(page.video.callbacks.size, 1);
+  page.frame(10);
+  assert.equal(page.openFrames, 1);
+  assert.equal(page.copyOptions[0]?.format, flags ? undefined : 'RGBA');
+  assert.equal(page.copyTargets[0].length, flags ? 24 : 64);
+  assert.equal(isSharedArrayBuffer(page.copyTargets[0].buffer), !!(flags & 2));
+  page.copyTargets[0].fill(42);
+  page.copies[0]();
+  await flush();
+  const [packet] = uploaded(upload);
+  assert.equal(new DataView(packet).getUint32(0, true), flags | 1);
+  assert.deepEqual([...new Uint8Array(packet, 12)], Array(flags ? 24 : 64).fill(42));
+  upload.receive({ accepted: timestamp(packet) });
+  const { counters, profile } = page.report();
+  assert.equal(counters[flags & 8 ? 'i420Inputs' : flags & 2 ? 'nv12Inputs' : 'rgbaInputs'], 1);
+  assert.equal(profile.capture[0].formatFlags, flags);
+  assert.equal(profile.capture[0].rgbaReason, reason);
+  assert.equal(profile.rgbaFallbacks.length, Number(!flags));
+  if (!flags) {
+    assert.equal(profile.rgbaFallbacks[0].reason, reason);
+    assert.equal(profile.rgbaFallbacks[0].sourceFormat, frame.format ?? 'NV12');
+    assert.equal(profile.rgbaFallbacks[0].copyCallMs, 0);
+    page.render(1300);
+    assert.match(page.panel.innerText, /RGBA [(].+[)]/);
+  }
+  session.stop();
+  page.frame(11);
+  assert.equal(page.video.callbacks.size, 1);
+  assert.equal(page.copies.length, 1);
+  assert.equal(page.openFrames, 0);
 }
 
 const page = fixture();
@@ -500,7 +388,7 @@ assert.equal(qhdCounters.queueDrops, 0);
 }
 
 const slow = fixture('granted', { fps: 30, slowMse: true });
-const slowSession = startPage(slow);
+const slowSession = startPage(slow, undefined, 'detailed');
 const slowSockets = configurePage(slow);
 await slowSession.connected;
 await flush();
@@ -522,15 +410,24 @@ assert.deepEqual(stalledBuffer.appended, [undefined, 10]);
 stalledBuffer.finish();
 assert.equal(Math.round(timestamp(uploaded(slowSockets.upload).at(-1)) * 30), 19);
 assert.deepEqual([...new Uint8Array(uploaded(slowSockets.upload).at(-1), 12)], Array(24).fill(19));
-assert.equal(new DataView(uploaded(slowSockets.upload).at(-1)).getUint32(0, true) & 1, 1);
+// One dropped input between frames 17 and 19, with stable cadence and matching scene.
+assert.equal(new DataView(uploaded(slowSockets.upload).at(-1)).getUint32(0, true) & 1, 0);
+assert.equal(slow.report().counters.bridgedGaps, 1);
+assert.equal(slow.report().counters.appended, 1);
+assert.ok(slow.report().profile.blocking.replyCreditDrops.totalMs > 30);
 slow.video.dispatchEvent(new Event('seeking'));
 slowSockets.upload.receive({ accepted: 19 / 30 });
 slowSockets.output.receive(fragmentFor(uploaded(slowSockets.upload).at(-1), 19 * 3000, 19));
 stalledBuffer.finish();
 assert.deepEqual(stalledBuffer.appended, [undefined, 10, 11]);
+assert.equal(slow.report().recent.counts.appended, 0);
+assert.equal(slow.report().recent.counts.accepted, 0);
+assert.equal(slow.report().recent.counts.received, 0);
+assert.deepEqual(slow.report().profile.blocking, {});
 
 for (let index = 20; index < 30; index++) slow.frame(index);
 assert.equal(slow.copies.length, 11);
+assert.equal(slow.openFrames, 1);
 const obsoleteCopy = slow.copies.at(-1);
 slow.video.videoWidth = 6;
 slow.frame(30);
@@ -551,6 +448,7 @@ slowSockets.output.receive(fragmentFor(resizedPacket, 0, 31));
 slowSockets.output.onclose({ code: 1006 });
 replacementBuffer.finish();
 assert.deepEqual(replacementBuffer.appended, [undefined]);
+assert.equal(slow.openFrames, 0);
 assert.ok(slow.sockets.every(socket => socket.readyState === 3));
 
 {
@@ -602,6 +500,10 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
   for (let index = 0; index < 10; index++) page.frame(index, replacement, 530 + index * 1000 / 30);
   page.render(1100);
   assert.equal(player.nextElementSibling, replacement);
+  assert.equal(replacement.callbacks.size, 1);
+  const beforeOldFrame = page.copies.length;
+  page.frame(25, page.video);
+  assert.equal(page.copies.length, beforeOldFrame);
   assert.equal(upload.sent.filter(packet => typeof packet === 'string').length, 1);
   assert.equal(page.sourceBuffer, buffer);
   assert.deepEqual(page.sockets, [upload, output]);
@@ -883,6 +785,9 @@ for (const locale of ['zh-CN', 'en-US']) {
   assert.match(page.panel.innerText, zh ? /^增强画面/ : /^Enhanced video/);
   assert.ok(page.panel.innerText.includes(outputRate));
   assert.match(page.panel.innerText, zh ? /Chrome 回显丢帧 0/ : /Chrome output drops 0/);
+  assert.match(page.panel.innerText, zh ? /生成回包 3\.0/ : /Generated frames received 3\.0/);
+  assert.match(page.panel.innerText, zh ? /MSE 已追加 3\.0/ : /MSE appended 3\.0/);
+  assert.match(page.panel.innerText, zh ? /合成提交 —/ : /Compositor submissions —/);
   assert.match(page.panel.innerText, zh ? /\* 样本 <20/ : /\* <20 samples/);
   assert.match(page.panel.innerText, zh ? /NV12（共享缓冲）/ : /NV12 \(shared buffer\)/);
   assert.equal(page.panel.innerText.match(/\bms\b/g)?.length, 1);
@@ -937,4 +842,489 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.stop();
 }
 
-console.log('Dual WebSocket handshake, loopback gating, ordered NV12 readback, slow MSE, player replacement, reconfiguration, video stats, seek, and shutdown passed.');
+// Each gap must be decided from previously sent pixels, even if buffers were recycled.
+for (const fps of [30, 60]) {
+  for (const cut of [false, true]) {
+    const page = fixture('granted', { fps });
+    const { session, connected } = startPage(page, undefined, 'detailed');
+    const { upload, output } = configurePage(page);
+    await connected;
+    page.render();
+    let tick = 0;
+    for (const index of [10, 11, 12, 13, 14, 15, 17, 19, 22]) {
+      page.frame(index);
+      page.copyTargets.at(-1).fill(index >= 17 && cut ? 200 : 40);
+      page.copies.at(-1)();
+      await flush();
+      const packet = uploaded(upload).at(-1);
+      const reset = index === 10 || index === 19 || index === 22 || (index === 17 && cut);
+      assert.equal(new DataView(packet).getUint32(0, true), reset ? 3 : 2);
+      assert.ok(Math.abs(timestamp(packet) - index / fps) < 1e-8);
+      upload.receive({ accepted: timestamp(packet) });
+      const fragment = fragmentFor(packet, tick, index);
+      const duration = reset ? 1500 : (index === 17 ? 90000 : 45000) / fps;
+      new DataView(fragment).setUint32(52, duration, true);
+      output.receive(fragment);
+      await flush();
+      for (let i = 0; i < (reset ? 1 : 2); i++, tick += duration) page.presentOutput(tick, index * 1000 / fps);
+    }
+    const { counters, profile, recent } = page.report();
+    assert.equal(counters.captureGaps, 3);
+    assert.equal(counters.bridgedGaps, cut ? 0 : 1);
+    assert.equal(counters.callbackMisses, 4);
+    assert.equal(counters.sourcePtsGaps, 3);
+    assert.equal(counters.singleGroups, cut ? 4 : 3);
+    assert.equal(counters.doubleGroups, cut ? 5 : 6);
+    assert.equal(counters.received, counters.appended);
+    assert.equal(counters.appended, counters.drawn);
+    assert.equal(counters.outputPtsGaps, 0);
+    assert.equal(recent.pendingFragments + recent.pendingAdmissions + recent.pendingReplies, 0);
+    const gap = profile.capture[6];
+    assert.equal(gap.bridged, !cut);
+    assert.ok(gap.acceptedAt >= gap.sentAt);
+    for (const rows of [profile.transport, profile.appends, profile.mse]) {
+      assert.ok(rows.every(row => row.generation === gap.generation && row.epoch === gap.epoch));
+    }
+    const pts = profile.mse.filter(row => row.sourceId === gap.sourceId).map(row => Math.round(row.pts * fps / 1000));
+    assert.deepEqual(pts, cut ? [17] : [16, 17]);
+    assert.equal(profile.transport[6].count, cut ? 1 : 2);
+    assert.equal(profile.appends[6].count, cut ? 1 : 2);
+    session.stop();
+  }
+}
+
+// A reset must invalidate even a mature scene signature. A malformed reply still restores the original video.
+for (const pause of [false, true]) {
+  const page = fixture('granted', { fps: 30 });
+  const { connected } = startPage(page);
+  const { upload, output } = configurePage(page);
+  await connected;
+  page.render();
+  for (let index = 10; index <= 15; index++) {
+    page.frame(index);
+    page.copies.at(-1)();
+    await flush();
+    const input = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(input) });
+    output.receive(fragmentFor(input, (index - 10) * 3000, 0));
+    await flush();
+  }
+  page.presentOutput(15000, 510, 11);
+  assert.ok('webVfgHidden' in page.video.dataset);
+  if (pause) {
+    page.video.paused = true;
+    page.video.dispatchEvent(new Event('pause'));
+    page.video.paused = false;
+    page.video.dispatchEvent(new Event('playing'));
+  }
+  page.frame(17);
+  page.copies.at(-1)();
+  await flush();
+  const packet = uploaded(upload).at(-1);
+  assert.equal(new DataView(packet).getUint32(0, true) & 1, Number(pause));
+  assert.equal(page.report().profile, undefined);
+  const invalid = fragmentFor(packet, 18000, 0);
+  new DataView(invalid).setUint32(32, pause ? 2 : 1, true);
+  output.receive(invalid);
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  assert.ok(!('webVfgHidden' in page.video.dataset));
+}
+
+{
+  const page = fixture();
+  function gap({ flags = 2, fps = 60, steps = 5, jitter = 0, distance = 2, periods = 2,
+    nextFlags = flags, chromaCut = false } = {}) {
+    const pair = page.framePairing();
+    const data = new Uint8Array(12 + 64);
+    const period = 1000 / fps;
+    let previous;
+    for (let i = 0; i <= steps; i++) {
+      const input = { presented: i, pts: (i + (i === 3 ? jitter : 0)) * period };
+      previous = pair(previous, input, period, data.buffer, 12, flags, 4, 4);
+    }
+    const next = { presented: steps + distance, pts: (steps + periods) * period };
+    if (chromaCut) data.fill(255, 12 + 16);
+    pair(previous, next, period, data.buffer, 12, nextFlags, 4, 4);
+    return next;
+  }
+  for (const flags of [0, 2, 8, 2 | 32 | 128, 8 | 32 | 64 | 256]) assert.ok(gap({ flags }).bridged);
+  for (const fps of [29.97, 59.94]) assert.ok(gap({ fps }).bridged);
+  for (const options of [{ steps: 4 }, { jitter: .15 }, { fps: 25 }, { fps: 50 }, { distance: 3 },
+    { distance: 1 }, { periods: 1.89 }, { periods: 2.11 }, { nextFlags: 0 }, { nextFlags: 2 | 64 },
+    { chromaCut: true }, { flags: 8, chromaCut: true }, { flags: 8 | 32 | 128, chromaCut: true }]) {
+    assert.equal(gap(options).previous, undefined, JSON.stringify(options));
+  }
+}
+
+{
+  const page = fixture('granted', { fps: 60 });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload, output } = configurePage(page);
+  await connected;
+  page.render();
+  let tick = 0, ordinal = 0;
+  for (let index = 10; index <= 70; index++) {
+    const at = 1200 + (index - 10) * 1000 / 60;
+    page.frame(index, page.video, at);
+    page.copies.at(-1)();
+    await flush();
+    const packet = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(packet) });
+    const fragment = fragmentFor(packet, tick, index);
+    const duration = index === 10 ? 1500 : 750;
+    new DataView(fragment).setUint32(52, duration, true);
+    output.receive(fragment);
+    await flush();
+    for (let i = 0; i < (index === 10 ? 1 : 2); i++, tick += duration) {
+      if (++ordinal % 6 !== 2) page.presentOutput(tick, at + i, ordinal);
+    }
+    if (index === 10) page.render(at + 1);
+  }
+  page.render(2201);
+  for (const label of ['源回调 60.0', '提交上行 60.0', 'Host 接纳 60.0', '生成回包 120.0',
+    'MSE 已追加 120.0', '合成提交 120.0', 'Chrome 回显帧回调 100.0']) assert.ok(page.panel.innerText.includes(label), label);
+  const { counters } = page.report();
+  assert.equal(counters.outputCallbackMisses, 20);
+  assert.equal(counters.outputPtsGaps, 20);
+  assert.equal(counters.appendedSynthetic, 60);
+  assert.equal(counters.drawnSynthetic, 40);
+  page.presentOutput(tick + 5, 2210, ++ordinal);
+  assert.equal(page.report().counters.outputUnmatched, 1);
+  page.outputVideo.droppedVideoFrames = 2;
+  assert.equal(page.report().recent.counts.droppedVideoFrames, 2);
+  for (let second = 1; second <= 11; second++) page.render(2201 + second * 1000);
+  const { recent } = page.report();
+  assert.equal(recent.until - recent.from, 10000);
+  assert.equal(recent.counts.received, 0);
+  session.setStatsMode('compact');
+  assert.equal(page.report().recent, undefined);
+  session.stop();
+}
+
+{
+  const page = fixture('granted', { fps: 30 });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload, output } = configurePage(page);
+  await connected;
+  page.render();
+  page.frame(10);
+  page.copies[0]();
+  await flush();
+  const first = uploaded(upload)[0];
+  output.receive(fragmentFor(first, 0, 10));
+  upload.receive({ accepted: timestamp(first) });
+  page.outputVideo.paused = true;
+  page.presentOutput(0, 340, 1);
+  page.frame(11);
+  upload.bufferedAmount = 100;
+  page.copies[1]();
+  await flush();
+  page.advance(50);
+  page.frame(13, page.video, 420, 13);
+  const { counters, profile } = page.report();
+  assert.equal(counters.outputFiltered, 1);
+  assert.equal(counters.sourcePtsGaps, 1);
+  assert.equal(counters.callbackMisses, 0);
+  assert.equal(counters.expiredDrops, 1);
+  const stats = profile.blocking.socketBackpressureDrops;
+  assert.equal(stats.expired, 1);
+  assert.ok(stats.maxMs >= 50 && stats.totalMs === stats.maxMs);
+  session.stop();
+  page.copies[2]();
+  await flush();
+}
+
+// The ordinal is measured before filtering, even when a frame cannot be read.
+for (const locale of ['zh-CN', 'en-US']) {
+  const page = fixture('granted', { locale, fps: 30, onWrap: () => page.advance(2) });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload } = configurePage(page);
+  await connected;
+  page.frame(10, page.video, 340, 11, 3);
+  page.video.readyState = 1;
+  page.frame(11);
+  page.video.readyState = 2;
+  page.frame(13);
+  page.copies[1]();
+  page.copies[0]();
+  await flush();
+  assert.equal(uploaded(upload).length, 2);
+  page.video.droppedVideoFrames = 3;
+  page.outputVideo.droppedVideoFrames = 1;
+  page.render(1300);
+  const { counters, recent, profile } = page.report();
+  assert.equal(counters.callbackMisses, 1);
+  assert.equal(counters.sourceFiltered, 1);
+  assert.equal(recent.counts.sourceDroppedVideoFrames, 3);
+  assert.equal(recent.counts.droppedVideoFrames, 1);
+  assert.equal(recent.counts.sourceSubmitted, 4);
+  assert.equal(recent.captureCoverage, .5);
+  assert.equal(recent.sourceCallbackFps, 3);
+  assert.equal(profile.source.length, 3);
+  assert.equal(profile.source[0].dispatchMs, 3);
+  assert.equal(profile.source[0].syncMs, 2);
+  assert.match(page.panel.innerText, /原视频丢帧 3|Source drops 3/);
+  assert.match(page.panel.innerText, /取帧覆盖率 50.0%|Capture coverage 50.0%/);
+  assert.match(page.panel.innerText, /源合成提交 4.0|Source submissions 4.0/);
+  assert.match(page.panel.innerText, /(?:源回调调度延迟|Source callback delay)\n3.0/);
+  page.video.dispatchEvent(new Event('seeking'));
+  page.frame(900, page.video, 1350);
+  assert.equal(page.report().counters.callbackMisses, 1);
+  assert.equal(page.report().recent.counts.sourceGateFiltered, 1);
+  page.frame(901, page.video, 1400, NaN);
+  page.render(2300);
+  assert.equal(page.report().recent.captureCoverage, null);
+  assert.doesNotMatch(page.panel.innerText, /NaN/);
+  assert.match(page.panel.innerText, /源合成提交 —|Source submissions —/);
+  session.stop();
+}
+
+// Full and stalled shared probes cannot race with a second slot or poison a new epoch.
+for (const result of ['success', 'failure', 'seek']) {
+  const page = fixture('granted', { fps: 30 });
+  const { session, connected } = startPage(page);
+  const { upload, output } = configurePage(page);
+  await connected;
+  const shared = i => isSharedArrayBuffer(page.copyTargets[i].buffer);
+  page.frame(10, page.video, 400);
+  page.frame(11, page.video, 401);
+  page.copies[0](new Error('transient'));
+  await flush();
+  assert.ok(!shared(2));
+  page.copies[2]();
+  page.copies[1]();
+  await flush();
+  page.frame(12, page.video, 2400);
+  assert.ok(!shared(3));
+  page.copies[3]();
+  await flush();
+  for (const packet of uploaded(upload)) upload.receive({ accepted: timestamp(packet) });
+  page.frame(13, page.video, 2401);
+  page.frame(14, page.video, 2402);
+  assert.ok(shared(4) && !shared(5));
+  if (result === 'seek') page.video.dispatchEvent(new Event('seeking'));
+  page.copies[5]();
+  page.copies[4](result === 'success' ? undefined : new Error('no shared buffer'));
+  await flush();
+  if (result === 'failure') {
+    assert.ok(!shared(6));
+    page.copies[6]();
+    await flush();
+  }
+  if (result === 'seek') {
+    assert.equal(uploaded(upload).length, 3);
+    for (let i = 15; i < 24; i++) page.frame(i, page.video, 2500 + i);
+  }
+  page.frame(24, page.video, 5500);
+  assert.equal(shared(page.copies.length - 1), result !== 'failure');
+  page.copies.at(-1)();
+  await flush();
+  assert.equal(page.report().counters.asyncNv12Probes, result === 'seek' ? 2 : 1);
+  if (result === 'failure') {
+    page.video.videoWidth = 6;
+    page.frame(25, page.video, 5600);
+    replyConfiguration(upload, output);
+    page.frame(26, page.video, 5700);
+    assert.ok(shared(page.copies.length - 1));
+    page.copies.at(-1)();
+    await flush();
+  }
+  session.stop();
+  assert.equal(page.openFrames, 0);
+}
+
+// A duplicate while both copies are busy must split the pair at acquisition, not at send.
+for (const fps of [30, 60]) {
+  const page = fixture('granted', { fps });
+  const { session, connected } = startPage(page, { ...connection.limits, frameRate: fps }, 'detailed');
+  const { upload, output } = configurePage(page);
+  await connected;
+  let tick = 0;
+  for (let i = 10; i <= 15; i++) {
+    page.frame(i);
+    page.copies.at(-1)();
+    await flush();
+    const packet = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(packet) });
+    output.receive(fragmentFor(packet, tick, i));
+    tick += i === 10 ? 1500 : 3000;
+    await flush();
+  }
+  page.frame(16);
+  page.frame(17);
+  page.frame(17, page.video, 18 * 1000 / fps, 19);
+  page.frame(19);
+  page.copies[7]();
+  page.copies[6]();
+  await flush();
+  page.copies[8]();
+  await flush();
+  assert.deepEqual(uploaded(upload).slice(-3).map(p => new DataView(p).getUint32(0, true)), [2, 2, 3]);
+  const { counters } = page.report();
+  assert.equal(counters.sourceDuplicatePts, 1);
+  assert.equal(counters.callbackMisses, 0);
+  assert.equal(counters.bridgedGaps, 0);
+  assert.equal(counters.sourceGateFiltered, 0);
+  page.frame(19, page.video, 20 * 1000 / fps, 20);
+  page.frame(19, page.video, 21 * 1000 / fps, 21);
+  assert.equal(page.report().counters.sourceGateFiltered, 1);
+  const epoch = page.report().epoch;
+  page.frame(0, page.video, 22 * 1000 / fps, 1);
+  assert.ok(page.report().epoch > epoch);
+  for (let i = 1; i < 10; i++) page.frame(i, page.video, (22 + i) * 1000 / fps);
+  assert.equal(page.copies.length, 10);
+  page.copies.at(-1)();
+  await flush();
+  assert.equal(new DataView(uploaded(upload).at(-1)).getUint32(0, true), 3);
+  session.stop();
+  assert.equal(page.openFrames, 0);
+}
+
+// Compare the rolling upper median against a full sort, including a backlog and a resize.
+{
+  const page = fixture('granted', { fps: 30 });
+  const { session, connected } = startPage(page);
+  const { upload, output } = configurePage(page);
+  await connected;
+  const deltas = [];
+  let index = 10;
+  for (let i = 0; i < 48; i++) {
+    const step = 1 + (i * 7 % 5);
+    index += step;
+    page.frame(index, page.video, index * 1000 / 30, 11 + i);
+    if (i) deltas.push(step * 1000 / 30);
+    if (deltas.length > 17) deltas.shift();
+    if (i % 4 === 3) {
+      const median = [...deltas].sort((a, b) => a - b)[deltas.length >> 1];
+      assert.ok(Math.abs(page.report().nominalSourceFps - 1000 / median) < 1e-6);
+    }
+  }
+  assert.equal(page.openFrames, 3);
+  page.video.videoWidth = 6;
+  page.frame(index + 1, page.video, (index + 1) * 1000 / 30, 59);
+  replyConfiguration(upload, output);
+  assert.equal(page.report().nominalSourceFps, null);
+  session.stop();
+  for (const finish of page.copies) finish();
+  await flush();
+  assert.equal(page.openFrames, 0);
+}
+
+// Replay the same ten seconds through the production capture and packet paths.
+async function sourceRecovery(player, scenario) {
+  const fps = 30;
+  const page = fixture('granted', { width: 1280, height: 720, fps, player });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload, output } = configurePage(page);
+  await connected;
+  await flush();
+  let tick = 0, last = -1, packet;
+  upload.send = data => { if (typeof data !== 'string') packet = data; };
+  for (let i = 0; i < 300; i++) {
+    const inject = i % fps === 15;
+    if (scenario === 'lost' && inject) continue;
+    const index = i + 10 - Number(scenario === 'duplicate' && inject);
+    page.frame(index, page.video, (i + 10) * 1000 / fps, i + 11);
+    page.render();
+    while (page.copies.length) {
+      const shared = isSharedArrayBuffer(page.copyTargets.pop().buffer);
+      const fail = shared && (scenario === 'unsupported' || (i === 15 && scenario === 'once'));
+      page.copyOptions.pop();
+      page.copies.pop()(fail ? new Error('Simulated shared copy failure') : undefined);
+      await flush();
+    }
+    if (!packet) continue;
+    assert.ok(timestamp(packet) > last);
+    assert.equal(timestamp(packet), index / fps);
+    last = timestamp(packet);
+    upload.receive({ accepted: last });
+    const fragment = fragmentFor(packet, tick, i);
+    tick += new DataView(fragment).getUint32(32, true) * 1500;
+    output.receive(fragment);
+    packet = undefined;
+    await flush();
+  }
+  const { counters: c, recent } = page.report();
+  assert.equal(recent.pendingAdmissions + recent.pendingReplies + recent.pendingFragments, 0);
+  assert.equal(c.accepted, c.sent);
+  assert.equal(c.queueDrops, 0);
+  assert.equal(c.received, c.appended);
+  assert.equal(page.openFrames, 0);
+  session.stop();
+  return { callbacks: c.sourceCallbacks, misses: c.callbackMisses, sent: c.sent, pictures: c.received,
+    shared: c.asyncNv12Readbacks, failures: c.asyncNv12Fallbacks, bridged: c.bridgedGaps };
+}
+
+if (process.argv[2] === '--source-ab') {
+  const baseline = await readFile(process.argv[3], 'utf8');
+  for (const scenario of ['duplicate', 'lost', 'once', 'unsupported']) {
+    const before = await sourceRecovery(baseline, scenario);
+    const after = await sourceRecovery(script, scenario);
+    console.log(JSON.stringify({ scenario, before, after }));
+    assert.equal(after.callbacks, scenario === 'lost' ? 290 : 300);
+    assert.equal(after.misses, scenario === 'lost' ? 10 : 0);
+    assert.equal(after.sent, ['duplicate', 'lost'].includes(scenario) ? 290 : 300);
+    if (scenario === 'duplicate') {
+      assert.equal(after.bridged, 0);
+      assert.equal(after.pictures, 569);
+    }
+    if (scenario === 'once') assert.equal(after.shared, 240);
+    if (scenario === 'unsupported') assert.equal(after.failures, 2);
+  }
+}
+
+// Optional offline A/B. Time the synchronous source callbacks only, outside the simulated clock.
+if (process.argv[2] === '--capture-ab') {
+  const baseline = await readFile(process.argv[3], 'utf8');
+  const quantiles = values => {
+    values.sort((a, b) => a - b);
+    return [.5, .95, .99].map(p => +values[Math.ceil(p * values.length) - 1].toFixed(2));
+  };
+  for (const fps of [30, 60]) {
+    for (const variant of ['A', 'B', 'B', 'A']) {
+      let wrapAt, packet, tick = 0, ordinal = 0;
+      const page = fixture('granted', { width: 1280, height: 720, fps, player: variant === 'A' ? baseline : script,
+        onWrap: () => { wrapAt = performance.now(); } });
+      const { session, connected } = startPage(page);
+      const { upload, output } = configurePage(page);
+      await connected;
+      page.render();
+      upload.send = data => { if (typeof data !== 'string') packet = data; };
+      const sync = [], wrap = [];
+      for (let i = 0; i < 6000; i++) {
+        const start = performance.now();
+        page.frame(i + 10);
+        const elapsed = performance.now() - start;
+        if (i >= 1000) {
+          sync.push(elapsed * 1000);
+          wrap.push((wrapAt - start) * 1000);
+        }
+        page.copies.pop()();
+        page.copyTargets.pop();
+        page.copyOptions.pop();
+        await flush();
+        assert.equal(packet.byteLength, 12 + 1280 * 720 * 1.5);
+        assert.ok(Math.abs(timestamp(packet) - (i + 10) / fps) < 1e-6);
+        upload.receive({ accepted: timestamp(packet) });
+        const fragment = fragmentFor(packet, tick, i);
+        const duration = i === 0 ? 1500 : 45000 / fps;
+        new DataView(fragment).setUint32(52, duration, true);
+        output.receive(fragment);
+        await flush();
+        for (let j = 0; j < (i === 0 ? 1 : 2); j++, tick += duration) {
+          page.presentOutput(tick, (i + 10 + j / 2) * 1000 / fps, ++ordinal);
+        }
+      }
+      const { counters } = page.report();
+      assert.equal(counters.accepted, 6000);
+      assert.equal(counters.queueDrops, 0);
+      assert.equal(counters.drawn, 11999);
+      assert.equal(page.openFrames, 0);
+      console.log(JSON.stringify({ fps, variant, callbacks: page.video.callbacks.size,
+        untilWrapUs: quantiles(wrap), syncUs: quantiles(sync), accepted: counters.accepted, drawn: counters.drawn }));
+      session.stop();
+    }
+  }
+}
+
+console.log('Dual WebSocket handshake, loopback gating, single source callback, YUV capabilities, stage counters, gap pairing, ordered NV12 readback, slow MSE, player replacement, reconfiguration, video stats, seek, and shutdown passed.');

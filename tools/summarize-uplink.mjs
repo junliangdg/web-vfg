@@ -258,10 +258,15 @@ async function runStats(dir) {
     current = slots.has(slot) ? current + 1 : 0;
     longest = Math.max(longest, current);
   }
+  const source = profile.source?.filter(row => row.at >= start.now && row.at < finish.now);
+  const fallbacks = (profile.rgbaFallbacks ?? []).filter(row => row.at >= start.now && row.at < finish.now);
+  const rgbaReasons = Object.fromEntries(Object.entries(Object.groupBy(fallbacks, row => row.reason)).map(([reason, rows]) =>
+    [reason, { attempts: rows.length, formats: [...new Set(rows.map(row => row.sourceFormat))], copyCallMs: tail(rows.map(row => row.copyCallMs)) }]));
   const capture = profile.capture.filter(row => row.pts >= fromPts * 1000 && row.pts < untilPts * 1000);
   const transport = profile.transport.filter(row => row.first && row.pts >= fromPts * 1000 && row.pts < untilPts * 1000);
   const packets = new Map(transport.map(row => [row.packetId, row]));
   const sends = profile.serverSends.filter(row => packets.has(row[0]));
+  const pairs = sends.filter(row => Number.isFinite(row[10]?.vfgRunMs));
   const encodeTimings = {};
   for (const stage of ['bitstreamRecovery', 'bitstreamDelivery', 'encodeWait', 'encodeSubmit', 'encodeCompletion']) {
     const values = tail(sends.map(row => row[10]?.[`${stage}Ms`]));
@@ -296,11 +301,35 @@ async function runStats(dir) {
     .map(([key, value]) => [key, value - before[key]]));
   const csv = await readFile(join(dir, 'present.csv'), 'utf8');
   const chains = displayChains(csv, run);
+  const delta = changes(counters, start.report.counters);
+  const stageFps = Object.fromEntries(['sourceCallbacks', 'sourceSubmitted', 'captured', 'sent', 'accepted', 'received', 'appended',
+    'compositorSubmitted', 'outputCallbacks', 'drawn'].filter(key => key in delta)
+    .map(key => [key, round(delta[key] * 1000 / (finish.now - start.now))]));
+  // Compare identical groups on the Host mux clock and on the page, independent of each clock's origin.
+  const outputGroups = transport.filter(row => Number.isFinite(row.hostSendAt - row.backendQueueMs) && row.count);
+  const outputRate = clock => {
+    if (outputGroups.length < 2 || outputGroups.length !== transport.length) return null;
+    const elapsed = clock(outputGroups.at(-1)) - clock(outputGroups[0]);
+    const frames = outputGroups.slice(1).reduce((total, row) => total + row.count, 0);
+    return elapsed > 0 ? round(frames * 1000 / elapsed) : null;
+  };
+  const outputFps = { groups: outputGroups.length, generated: outputRate(row => row.hostSendAt - row.backendQueueMs),
+    received: outputRate(row => row.at) };
+  const inputFormats = Object.fromEntries(['NV12', 'I420', 'RGBA'].map(format => {
+    const matches = capture.filter(row => row.format === format);
+    return [format, { sent: matches.length, readbackMs: tail(matches.map(row => row.copyMs)) }];
+  }));
   return {
     dir, transport: finish.report.transport, sourceFps, size: finish.size,
     targetLeadMs: run.leadOverride ?? finish.report.media.targetLeadMs,
     startupLeadMs: finish.report.media.startupLeadMs,
-    captureCounters: changes(counters, start.report.counters),
+    captureCounters: delta, stageFps, outputFps, inputFormats, recent: finish.report.recent, epochBlocking: profile.blocking,
+    sourceDiagnostics: source && { samples: source.length, dispatchMs: tail(source.map(row => row.dispatchMs)),
+      submissionToCallbackMs: tail(source.map(row => row.submissionToCallbackMs)), syncMs: tail(source.map(row => row.syncMs)),
+      captureCoverage: delta.sourceSubmitted && !delta.sourceUnknownOrdinals ? round(delta.captured / delta.sourceSubmitted) : null,
+      rgbaReasons },
+    vfgPairs: { measured: pairs.length, boostRequested: pairs.filter(row => row[10].vfgBoostRequested).length,
+      overSourceInterval: pairs.filter(row => row[2] > 1000 / sourceFps).length },
     sourceQuality: changes(finish.sourceQuality, start.sourceQuality),
     payloadMBps: { uplink: payloadRate('inputPayloadBytes'), downlink: payloadRate('payloadBytes') },
     ingress: { clipSeconds, accepted: slots.size, expected: Math.round(untilPts * sourceFps) - Math.round(fromPts * sourceFps), missed, ratePerSourceSecond: round(slots.size / clipSeconds),
@@ -316,6 +345,7 @@ async function runStats(dir) {
       socketSendCall: metric(transport, row => row.socketSendMs),
       socketToBackendReceived: metric(transport, row => row.socketToBackendMs),
       captureToBackendReceived: p95(transport.map(row => row.captureToBackendMs)),
+      sentToAck: metric(capture, row => row.acceptedAt - row.sentAt),
       receivedToAdmission: p95(ingress.map(row => row[2] - row[1])),
       admissionToProcessing: p95(ingress.map(row => row[3])),
       hostSendToPage: metric(transport, hostToPage),
@@ -345,11 +375,17 @@ async function runStats(dir) {
       hostInputQueue: tail(sends.map(row => row[3])),
       hostGroupWork: tail(transport.map(row => row.nativeMs)),
       groupEncodeSpans: tail(transport.map(row => row.encodeMs?.reduce((sum, ms) => sum + ms, 0))),
+      vfg: tail(sends.map(row => row[2])),
+      vfgInputInterop: tail(sends.map(row => row[5])),
+      vfgCudaInterval: tail(sends.map(row => row[6])),
+      vfgRun: tail(sends.map(row => row[10]?.vfgRunMs)),
+      vfgOutputInteropAndSync: tail(sends.map(row => row[7])),
+      vfgSync: tail(sends.map(row => row[10]?.vfgSyncMs)),
       ...encodeTimings,
       hostWrite: tail(sends.map(row => row[1])),
       hostSendToPage: tail(transport.map(hostToPage)),
       captureToMseExpectedDisplay: tail(sourceWindowMse.map(row => row.captureToDisplayMs)),
-      sourceCallbackGap: tail(intervals(capture.map(row => row.at))),
+      sourceCallbackGap: tail(intervals((source ?? capture).map(row => row.at))),
       replyGap: tail(intervals(transport.map(row => row.at))),
     },
     downlinkStages: downlinkStages.length ? { samples: downlinkStages.length,

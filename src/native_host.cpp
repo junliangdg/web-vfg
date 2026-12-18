@@ -148,13 +148,13 @@ std::string base64(const FrameBytes& bytes) {
 std::string pixelDigest(std::span<const std::uint8_t> pixels) {
     BCRYPT_ALG_HANDLE algorithm{};
     if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-        throw std::runtime_error("Unable to initialize the NV12 diagnostic hash.");
+        throw std::runtime_error("Unable to initialize the YUV diagnostic hash.");
     std::array<unsigned char, 32> digest;
     const auto status = BCryptHash(algorithm, nullptr, 0,
         const_cast<PUCHAR>(pixels.data()), static_cast<ULONG>(pixels.size()),
         digest.data(), static_cast<ULONG>(digest.size()));
     BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (status < 0) throw std::runtime_error("Unable to hash the NV12 diagnostic frame.");
+    if (status < 0) throw std::runtime_error("Unable to hash the YUV diagnostic frame.");
     constexpr std::string_view hex = "0123456789abcdef";
     std::string result;
     result.reserve(digest.size() * 2);
@@ -244,10 +244,10 @@ public:
         const std::span packet{data, buffer.size()};
         const auto flags = load<std::uint32_t>(packet, 0);
         const auto pts = load<double>(packet, 4);
-        const bool nv12 = (flags & 2) != 0;
-        const bool i420 = (flags & 8) != 0;
+        const bool nv12 = (flags & nv12Input) != 0;
+        const bool i420 = (flags & i420Input) != 0;
         const auto pixels = packet.subspan(inputHeaderSize);
-        if ((flags & ~11U) || (nv12 && i420) || !std::isfinite(pts) || std::abs(pts) > 1e9 ||
+        if (!validInputFlags(flags) || !std::isfinite(pts) || std::abs(pts) > 1e9 ||
             pixels.size() != pixelCount_ * (nv12 || i420 ? 3 : 8) / 2)
             throw HostError("invalid_frame", "Invalid video frame format or size.");
 
@@ -259,7 +259,7 @@ public:
     EncodedFrame encode(const Input& input, std::uint32_t outputSlot, std::uint32_t group,
                         const std::function<void()>& inputConsumed) {
         const auto& frame = *input.frame;
-        if (hashPixels_ && (frame.flags & 2) && hashes_.size() < 24)
+        if (hashPixels_ && (frame.flags & (nv12Input | i420Input)) && hashes_.size() < 24)
             hashes_.push_back(json::array{std::llround(frame.pts * 1e6),
                 pixelDigest(worker_.pixels(frame.slot, frame.pixelBytes))});
         const FrameRequest request{group, frame.slot, frame.flags | (profiling_ ? frameProfileFlag : 0), outputSlot};
@@ -314,6 +314,12 @@ public:
                 {"muxMs", muxMs},
                 {"bitstreamRecoveryMs", result.bitstreamRecoveryMs}, {"bitstreamDeliveryMs", result.bitstreamDeliveryMs},
                 {"encodeWaitMs", result.encodeWaitMs}});
+            auto& details = output.stages.back().as_object();
+            if (result.runMs >= 0) {
+                details["vfgRunMs"] = result.runMs;
+                details["vfgBoostRequested"] = result.boostRequested;
+            }
+            if (result.syncMs >= 0) details["vfgSyncMs"] = result.syncMs;
             output.ingress = {frame.pts, input.arrived, frame.admitted, milliseconds(started - frame.copiedAt)};
         }
         return output;
@@ -350,7 +356,7 @@ public:
         output.text = json::serialize(json::object{
             {"inputWidth", width}, {"inputHeight", height}, {"width", width}, {"height", height},
             {"generation", generation}, {"pixelFormat", "hevc-lossless"}, {"nv12", true},
-            {"i420Input", true}, {"timedPackets", true}, {"uploadTiming", true},
+            {"i420Input", true}, {"yuvColorV1", true}, {"timedPackets", true}, {"uploadTiming", true},
             {"returnDiagnostics", true}, {"asyncUplink", true}, {"prewarmed", prewarmed},
             {"mime", muxer_->mime}, {"init", base64(muxer_->initialization)}
         });
@@ -395,6 +401,8 @@ public:
             }
         });
     }
+
+    void setGpuBoost(bool enabled) { gpuBoost_ = enabled; }
 
     bool canAttachOutput() const { return !closedFlag_ && !downlink_; }
 
@@ -646,6 +654,8 @@ private:
         outputSlots_[outputSlot] = true;
         auto input = std::move(ready_.front());
         ready_.pop();
+        // Only Native Messaging can authorize Boost. Page flags were validated before admission.
+        if (gpuBoost_) input->frame->flags |= frameBoostFlag;
         const auto group = ++groupId_;
         processingFrame_ = true;
         workerDeadline(Clock::now() + 3s);
@@ -832,6 +842,7 @@ private:
     std::uint32_t packetId_{}, groupId_{};
     bool closedFlag_{};
     bool failing_{};
+    bool gpuBoost_{};
     bool processingControl_{};
     bool processingFrame_{};
     bool muxing_{};
@@ -910,6 +921,7 @@ private:
         Clock::time_point expiry;
         std::optional<FrameSize> size;
         std::shared_ptr<Connection> connection;
+        bool gpuBoost{};
     };
 
     struct Preparation {
@@ -984,10 +996,20 @@ private:
         });
     }
 
+    void setGpuBoost(const json::object& message) {
+        const auto value = message.if_contains("gpuBoost");
+        session_->gpuBoost = value && value->is_bool() && value->as_bool();
+        if (session_->connection) session_->connection->setGpuBoost(session_->gpuBoost);
+    }
+
     json::object control(const json::object& message) {
         expire();
         const auto action = string(message, "action");
         if (action == "status") return status();
+        if (action == "gpu-boost") {
+            if (session_ && session_->id == string(message, "sessionId")) setGpuBoost(message);
+            return status();
+        }
         if (action == "handshake-status") {
             if (handshake_ && handshake_->sessionId == string(message, "sessionId"))
                 return {{"upload", handshake_->upload}, {"output", handshake_->output}};
@@ -1022,8 +1044,10 @@ private:
             return {};
         }
         if (session_) {
-            if (!session_->connection && session_->owner == owner && session_->origin == origin)
+            if (!session_->connection && session_->owner == owner && session_->origin == origin) {
+                setGpuBoost(message);
                 return connectionDetails();
+            }
             if (session_->id != string(message, "replaceSessionId")) {
                 auto reply = status();
                 reply["busy"] = true;
@@ -1033,6 +1057,7 @@ private:
         }
         if (!matchesPreparation(owner, origin, size)) cancelPreparation();
         session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin), Clock::now() + 12s, size, {}};
+        setGpuBoost(message);
         handshake_ = HandshakeStatus{session_->id};
         return connectionDetails();
     }
@@ -1130,6 +1155,7 @@ private:
                         std::move(prepared), [this, id] {
                             if (session_ && session_->id == id) session_.reset();
                         });
+                    session_->connection->setGpuBoost(session_->gpuBoost);
                     session_->connection->start(std::move(request));
                     return;
                 } else recordHandshake(receiveOnly, "out-of-order");

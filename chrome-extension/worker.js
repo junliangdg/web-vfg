@@ -16,12 +16,13 @@ let requestId = 0;
 let lifecycle = Promise.resolve();
 let following;
 let preparation;
-const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], statsMode: 'off', sourceLimits: null }).then(preferences => {
+const preferencesReady = chrome.storage.local.get({ enabled: false, enabledOrigins: [], gpuBoost: false, statsMode: 'off', sourceLimits: null }).then(preferences => {
   const { resolution, frameRate } = preferences.sourceLimits ?? {};
   preferences.sourceLimits = {
     resolution: resolutionWidths.has(resolution) ? resolution : defaultSourceLimits.resolution,
     frameRate: frameRates.has(frameRate) ? frameRate : defaultSourceLimits.frameRate,
   };
+  preferences.gpuBoost = preferences.gpuBoost === true;
   if (!statsModes.has(preferences.statsMode)) preferences.statsMode = 'off';
   if (preferences.enabled) following = newTracker(preferences.enabledOrigins);
   return preferences;
@@ -653,11 +654,11 @@ async function prepareFromPopup(tabId, selection, limits, popupId) {
   });
 }
 
-async function start(tabId, { documentId, origin, width, height }, replaceSessionId, statsMode, limits, retryFailed) {
+async function start(tabId, { documentId, origin, width, height }, replaceSessionId, { statsMode, gpuBoost }, limits, retryFailed) {
   const target = { documentId };
   const owner = `${tabId}:${documentId}`;
   const response = await nativeRequest({
-    action: 'start', owner, origin, width, height, replaceSessionId,
+    action: 'start', owner, origin, width, height, replaceSessionId, gpuBoost,
   });
   if (preparation?.owner === owner) preparation = undefined;
   if (response.busy) return { busy: true };
@@ -807,7 +808,7 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
       }
       return;
     }
-    const result = await start(tab.id, candidate, active.sessionId, preferences.statsMode, limits, canAsk);
+    const result = await start(tab.id, candidate, active.sessionId, preferences, limits, canAsk);
     tracker.status = result.busy ? t('hostBusy') : result.status;
   } catch (error) {
     tracker.status = userMessage(error, 'playerStartFailed');
@@ -875,7 +876,10 @@ function wakeFollow() {
 
 async function handle(message) {
   const preferences = await preferencesReady;
-  if (message.type === 'preferences') return { enabled: preferences.enabled, statsMode: preferences.statsMode, sourceLimits: preferences.sourceLimits };
+  if (message.type === 'preferences') {
+    const { enabled, statsMode, sourceLimits, gpuBoost } = preferences;
+    return { enabled, statsMode, sourceLimits, gpuBoost };
+  }
   if (message.type === 'inspect') {
     const limits = preferences.sourceLimits;
     const watchPreparation = typeof message.popupId === 'string';
@@ -887,7 +891,7 @@ async function handle(message) {
   if (message.type === 'status') {
     const tab = following && await chrome.tabs.get(message.tabId).catch(() => null);
     const active = await nativeRequest({ action: 'status' }).catch(error => ({ unavailable: userMessage(error, 'hostConnectFailed') }));
-    return { ...active, enabled: preferences.enabled, statsMode: preferences.statsMode, sourceLimits: preferences.sourceLimits,
+    return { ...active, enabled: preferences.enabled, gpuBoost: preferences.gpuBoost, statsMode: preferences.statsMode, sourceLimits: preferences.sourceLimits,
       following: !!(await followedSite(following, tab)), followStatus: following?.status,
       loopbackPending: following?.loopbackRequests.has(message.tabId) };
   }
@@ -940,6 +944,21 @@ async function handle(message) {
     following.status = t('corsPatchTesting');
     await followVideo(following, tab);
     return {};
+  }
+  if (message.type === 'gpu-boost') {
+    const { gpuBoost } = message;
+    if (typeof gpuBoost !== 'boolean') throw new LocalizedError(t('operationUnsupported'));
+    await chrome.storage.local.set({ gpuBoost });
+    preferences.gpuBoost = gpuBoost;
+    if (nativePort) {
+      try {
+        const { sessionId } = await nativeRequest({ action: 'status' });
+        if (sessionId) await nativeRequest({ action: 'gpu-boost', sessionId, gpuBoost });
+      } catch {
+        throw new LocalizedError(t('popupGpuBoostPending'));
+      }
+    }
+    return { gpuBoost };
   }
   if (message.type === 'stats') {
     const { mode } = message;

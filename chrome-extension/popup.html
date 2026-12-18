@@ -6,6 +6,9 @@
   body { width: 310px; padding: 10px; font: 14px system-ui; }
   label { display: block; }
   #options { margin-bottom: 10px; }
+  #boost-option { margin-top: 12px; }
+  #gpu-boost { margin: 0 6px 0 0; vertical-align: middle; }
+  #boost-hint { display: block; margin: 3px 0 0 19px; color: #555; }
   #source-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 10px; }
   select { display: block; width: 100%; margin-top: 4px; }
   button { margin-right: 5px; }
@@ -38,6 +41,8 @@
       <option value="detailed" data-i18n="popupStatsDetailed"></option>
     </select>
   </label>
+  <label id="boost-option"><input id="gpu-boost" type="checkbox" aria-describedby="boost-hint" disabled><span data-i18n="popupGpuBoost"></span></label>
+  <small id="boost-hint" data-i18n="popupGpuBoostHint"></small>
 </div>
 <button id="start" data-i18n="popupEnhanceVideo" disabled></button><button id="restore" data-i18n="popupRestoreVideo" disabled></button>
 <p id="status" data-i18n="popupFindingVideo" role="status"></p>

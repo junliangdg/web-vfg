@@ -1,4 +1,6 @@
 #include "nvidia.h"
+#include "frame_input.h"
+#include "playback_boost.h"
 
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
@@ -9,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <stdexcept>
 
 using Microsoft::WRL::ComPtr;
@@ -193,12 +196,18 @@ struct Vfg {
         api.check(api.setImage(effect, "SrcImage1", inputs[current]), "Bind current VFG frame");
         api.check(api.setU32(effect, "FrameIndex", 1), "Set VFG midpoint");
         const bool timing = measure && inferenceEvents[0] && inferenceEvents[1] && eventRecord(inferenceEvents[0], stream) == 0;
+        const auto runStart = measure ? Clock::now() : Clock::time_point{};
         api.check(api.run(effect, 1), "Run NVIDIA VFG");
+        if (measure) timings.runMs = elapsedMs(runStart);
         inferenceRecorded = timing && eventRecord(inferenceEvents[1], stream) == 0;
         const auto at = measure ? Clock::now() : Clock::time_point{};
         transfer(wrappedOutput, generated, wrappedOutput);
+        const auto syncStart = measure ? Clock::now() : Clock::time_point{};
         api.check(api.sync(stream), "Synchronize VFG output");
-        if (measure) timings.midpointInteropMs = elapsedMs(at);
+        if (measure) {
+            timings.syncMs = elapsedMs(syncStart);
+            timings.midpointInteropMs = elapsedMs(at);
+        }
         readInferenceTime();
     }
     void readInferenceTime() {
@@ -233,7 +242,7 @@ Texture2D<float4> source : register(t0);
 Texture2D<float2> chroma : register(t1);
 Texture2D<float> chromaV : register(t2);
 SamplerState linearClamp : register(s0);
-cbuffer VideoColor : register(b0) { float kr; float kb; float black; float range; };
+cbuffer VideoColor : register(b0) { float kr; float kb; float black; float range; float primaries; };
 struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 Vertex Fullscreen(uint index : SV_VertexID) {
     Vertex result;
@@ -248,7 +257,21 @@ float4 VideoRgb(Vertex input, float2 chromaSample) {
     float red = luma + 2 * (1 - kr) * uv.y;
     float blue = luma + 2 * (1 - kb) * uv.x;
     float green = (luma - red * kr - blue * kb) / (1 - kr - kb);
-    return float4(saturate(float3(red, green, blue)), 1);
+    float3 rgb = float3(red, green, blue);
+    if (primaries != 0) {
+        // BT.709 and SMPTE 170M share the transfer curve. Change D65 primaries in linear light.
+        float3 a = abs(rgb);
+        float3 light = sign(rgb) * (a < .081 ? a / 4.5 : pow((a + .099) / 1.099, 1 / .45));
+        const float3x3 ntsc = float3x3(.939542064, .050181357, .010276579,
+                                        .017772223, .965792862, .016434914,
+                                       -.001621600,-.004369750, 1.005991350);
+        const float3x3 pal = float3x3(1.044043209, -.044043209, 0,
+                                      0, 1, 0,
+                                      0, .011793378, .988206622);
+        light = saturate(primaries == 1 ? mul(ntsc, light) : mul(pal, light));
+        rgb = light < .018 ? 4.5 * light : 1.099 * pow(light, .45) - .099;
+    }
+    return float4(saturate(rgb), 1);
 }
 float4 Nv12(Vertex input) : SV_Target {
     return VideoRgb(input, chroma.SampleLevel(linearClamp, input.uv, 0));
@@ -312,7 +335,8 @@ struct NvidiaPipeline::State {
     }
 
     void pass(ID3D11ShaderResourceView* input, ID3D11RenderTargetView* output, ID3D11PixelShader* shader, UINT width, UINT height,
-              ID3D11ShaderResourceView* chroma = nullptr, ID3D11ShaderResourceView* chromaV = nullptr) {
+              ID3D11ShaderResourceView* chroma = nullptr, ID3D11ShaderResourceView* chromaV = nullptr,
+              ID3D11Buffer* constants = nullptr) {
         context->ClearState();
         const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
         context->RSSetViewports(1, &viewport);
@@ -322,10 +346,7 @@ struct NvidiaPipeline::State {
         std::array<ID3D11ShaderResourceView*, 3> views{input, chroma, chromaV};
         const UINT viewCount = chromaV ? 3 : 2;
         context->PSSetShaderResources(0, viewCount, views.data());
-        if (chroma) {
-            auto* buffer = videoConstants.Get();
-            context->PSSetConstantBuffers(0, 1, &buffer);
-        }
+        if (constants) context->PSSetConstantBuffers(0, 1, &constants);
         auto* state = sampler.Get();
         context->PSSetSamplers(0, 1, &state);
         context->OMSetRenderTargets(1, &output, nullptr);
@@ -341,7 +362,7 @@ struct NvidiaPipeline::State {
         return commit(next);
     }
 
-    FramePair pushNv12(ID3D11Texture2D* source) {
+    FramePair pushNv12(ID3D11Texture2D* source, unsigned color) {
         if (planeSource.Get() != source) {
             D3D11_SHADER_RESOURCE_VIEW_DESC view{};
             view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -352,31 +373,42 @@ struct NvidiaPipeline::State {
             checkHr(device->CreateShaderResourceView(source, &view, chromaPlane.ReleaseAndGetAddressOf()), "Create NV12 chroma view");
             planeSource = source;
         }
-        return pushYuvPlanes(lumaPlane.Get(), chromaPlane.Get(), nullptr);
+        return pushYuvPlanes(lumaPlane.Get(), chromaPlane.Get(), nullptr, color);
     }
 
     FramePair pushYuvPlanes(ID3D11ShaderResourceView* luma, ID3D11ShaderResourceView* chroma,
-                            ID3D11ShaderResourceView* chromaV) {
+                            ID3D11ShaderResourceView* chromaV, unsigned color) {
         auto& shader = chromaV ? i420 : nv12;
         if (!shader) createPixel(chromaV ? "I420" : "Nv12", shader);
-        if (!videoConstants) {
-            const std::array<float, 4> coefficients{0.2126f, 0.0722f, 16.0f, 219.0f};
+        const bool bt601 = (color & bt601Matrix) != 0;
+        const bool full = (color & fullRangeInput) != 0;
+        const auto primaries = (color & inputPrimaries) / smpte170mPrimaries;
+        auto& constants = videoConstants[primaries * 4 + full * 2 + bt601];
+        if (!constants) {
+            const std::array<float, 8> coefficients{bt601 ? .299f : .2126f, bt601 ? .114f : .0722f,
+                                                    full ? 0.f : 16.f, full ? 255.f : 219.f, float(primaries)};
             D3D11_BUFFER_DESC params{};
-            params.ByteWidth = 16;
+            params.ByteWidth = sizeof(coefficients);
             params.Usage = D3D11_USAGE_IMMUTABLE;
             params.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             const D3D11_SUBRESOURCE_DATA data{coefficients.data(), 0, 0};
-            checkHr(device->CreateBuffer(&params, &data, videoConstants.ReleaseAndGetAddressOf()), "Create video color constants");
+            checkHr(device->CreateBuffer(&params, &data, constants.ReleaseAndGetAddressOf()), "Create video color constants");
         }
         const unsigned next = 1 - current;
-        pass(luma, anchors[next].out.Get(), shader.Get(), options.inputWidth, options.inputHeight, chroma, chromaV);
+        pass(luma, anchors[next].out.Get(), shader.Get(), options.inputWidth, options.inputHeight, chroma, chromaV, constants.Get());
         return commit(next);
     }
 
     FramePair commit(unsigned next) {
         vfg.upload(next);
         const bool generate = havePrevious;
-        if (generate) vfg.generate(current, next);
+        if (generate) {
+            if (boostEnabled) {
+                if (!boost) boost.emplace(device);
+                vfg.timings.boostRequested = boost->onPair();
+            }
+            vfg.generate(current, next);
+        }
         current = next;
         havePrevious = true;
         return generate ? FramePair::midpointAndAnchor : FramePair::anchor;
@@ -390,12 +422,14 @@ struct NvidiaPipeline::State {
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> copy, nv12, i420;
     ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11Buffer> videoConstants;
+    std::array<ComPtr<ID3D11Buffer>, 12> videoConstants;
     ComPtr<ID3D11Texture2D> planeSource;
     ComPtr<ID3D11ShaderResourceView> lumaPlane, chromaPlane;
     unsigned current{};
     bool havePrevious{};
     Vfg vfg;
+    bool boostEnabled{};
+    std::optional<PlaybackBoost> boost;
 };
 
 NvidiaPipeline::NvidiaPipeline(ID3D11Device* device, ID3D11DeviceContext* context, const NvidiaOptions& options)
@@ -403,12 +437,16 @@ NvidiaPipeline::NvidiaPipeline(ID3D11Device* device, ID3D11DeviceContext* contex
 NvidiaPipeline::~NvidiaPipeline() = default;
 void NvidiaPipeline::reset() { state_->havePrevious = false; }
 FramePair NvidiaPipeline::pushRgb(ID3D11ShaderResourceView* source) { return state_->pushRgb(source); }
-FramePair NvidiaPipeline::pushNv12(ID3D11Texture2D* source) { return state_->pushNv12(source); }
-FramePair NvidiaPipeline::pushI420(ID3D11ShaderResourceView* y, ID3D11ShaderResourceView* u, ID3D11ShaderResourceView* v) {
-    return state_->pushYuvPlanes(y, u, v);
+FramePair NvidiaPipeline::pushNv12(ID3D11Texture2D* source, unsigned color) { return state_->pushNv12(source, color); }
+FramePair NvidiaPipeline::pushI420(ID3D11ShaderResourceView* y, ID3D11ShaderResourceView* u, ID3D11ShaderResourceView* v, unsigned color) {
+    return state_->pushYuvPlanes(y, u, v, color);
 }
 ID3D11Texture2D* NvidiaPipeline::sdrFrame(bool midpoint) const {
     return midpoint ? state_->midpoint.texture.Get() : state_->anchors[state_->current].texture.Get();
+}
+void NvidiaPipeline::setGpuBoost(bool enabled) {
+    if (!enabled && state_->boostEnabled && state_->boost) state_->boost->disable();
+    state_->boostEnabled = enabled;
 }
 void NvidiaPipeline::measureVfg(bool enabled) { state_->vfg.measure = enabled; }
 VfgTimings NvidiaPipeline::lastVfgTimings() const { return state_->vfg.timings; }

@@ -12,6 +12,8 @@ Web VFG requires Windows x64, Chrome 148 or later, and an NVIDIA Ada Lovelace or
 
 Installation and playback require no Python. Web VFG works with SDR videos that Chrome can read and that play without DRM. The default source limits are 1440p and 45 FPS, including those values. Adjust them in the popup. Enhancement plays in the original webpage with its audio and player controls. Chrome starts the native host when needed.
 
+The optional **GPU Boost** checkbox in the popup is off by default. On AC power it requests higher GPU clocks during frame generation and may increase power use. You can change it during playback. Chrome remembers your choice.
+
 Web VFG is provided as is under the MIT License. See `LICENSE` in the extracted package. Bundled third-party components are governed by their own license terms.
 
 ## Upgrade

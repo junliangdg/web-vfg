@@ -7,6 +7,7 @@ const restoreButton = document.querySelector('#restore');
 const statusText = document.querySelector('#status');
 const loopbackSettings = document.querySelector('#loopback-settings');
 const stats = document.querySelector('#stats');
+const boost = document.querySelector('#gpu-boost');
 const enabledState = document.querySelector('#enabled-state');
 const limitsFieldset = document.querySelector('#source-limits');
 const limitSelects = limitsFieldset.querySelectorAll('select');
@@ -16,6 +17,7 @@ let active;
 let enabled = false;
 let sourceLimits;
 let statsMode;
+let gpuBoost;
 let busy = false;
 let refreshId = 0;
 let actionError;
@@ -37,6 +39,8 @@ function render() {
   enabledState.textContent = enabled ? t('popupAutoEnabled') : t('popupAutoDisabled');
   limitsFieldset.disabled = busy || !sourceLimits;
   stats.disabled = busy || statsMode === undefined;
+  boost.disabled = busy || gpuBoost === undefined;
+  if (!busy) boost.checked = gpuBoost === true;
   if (!busy) stats.value = statsMode ?? 'off';
   if (sourceLimits && !busy) {
     for (const select of limitSelects) select.value = sourceLimits[select.name];
@@ -73,6 +77,7 @@ async function refresh() {
     enabled = active.enabled;
     sourceLimits = active.sourceLimits;
     statsMode = active.statsMode;
+    gpuBoost = active.gpuBoost;
   }
   render();
   if (backend.status === 'rejected' || active?.unavailable || page.status === 'rejected') {
@@ -135,6 +140,10 @@ loopbackSettings.addEventListener('click', () => {
   if (site) void run(() => chrome.tabs.create({ url: `chrome://settings/content/siteDetails?site=${encodeURIComponent(site)}` }));
 });
 
+boost.addEventListener('change', () => run(async () => {
+  ({ gpuBoost } = await request({ type: 'gpu-boost', gpuBoost: boost.checked }));
+}));
+
 stats.addEventListener('change', () => run(async () => {
   ({ statsMode } = await request({ type: 'stats', mode: stats.value }));
 }));
@@ -150,6 +159,7 @@ limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
   enabled = preferences.enabled;
   sourceLimits = preferences.sourceLimits;
   statsMode = preferences.statsMode;
+  gpuBoost = preferences.gpuBoost;
   render();
   await refresh();
   setInterval(refresh, 1600);

@@ -18,7 +18,7 @@ assert.ok(Number.isInteger(sourceFps) && sourceFps >= 1 && sourceFps <= 60, 'Use
 const watch = URL.parse(file);
 const youtube = watch?.origin === 'https://www.youtube.com' && watch.pathname === '/watch' && watch.searchParams.has('v');
 const heightTarget = Number(process.env.WEBVFG_BENCH_HEIGHT ?? 1440);
-assert.ok(!youtube || [1080, 1440, 2160].includes(heightTarget), 'Invalid YouTube resolution target.');
+assert.ok(!youtube || [720, 1080, 1440, 2160].includes(heightTarget), 'Invalid YouTube resolution target.');
 const source = youtube ? '#movie_player video.html5-main-video:not([data-web-vfg])' : 'video:not([data-web-vfg])';
 const selectSource = `document.querySelector(${JSON.stringify(source)})`;
 let extensionPath = fileURLToPath(new URL('../build/native-player/chrome-extension', import.meta.url));
@@ -88,13 +88,17 @@ chrome.stdio[3].on('error', () => {});
 const pending = new Map();
 const observers = new Map();
 const media = {};
-let id = 0, buffer = '', etw;
+let id = 0, etw;
+const messageParts = [];
 chrome.stdio[4].setEncoding('utf8');
 chrome.stdio[4].on('data', data => {
-  buffer += data;
-  for (let split; (split = buffer.indexOf('\0')) !== -1;) {
-    const message = JSON.parse(buffer.slice(0, split));
-    buffer = buffer.slice(split + 1);
+  // A detailed frame report can span many pipe reads. Scan each chunk only once.
+  let start = 0;
+  for (let split; (split = data.indexOf('\0', start)) !== -1;) {
+    messageParts.push(data.slice(start, split));
+    const message = JSON.parse(messageParts.join(''));
+    messageParts.length = 0;
+    start = split + 1;
     pending.get(message.id)?.(message);
     observers.get(message.method)?.(message.params);
     if (message.method === 'Media.playerPropertiesChanged') {
@@ -102,6 +106,7 @@ chrome.stdio[4].on('data', data => {
       for (const property of message.params.properties) player[property.name] = property.value;
     }
   }
+  if (start < data.length) messageParts.push(data.slice(start));
 });
 function command(method, params = {}, sessionId) {
   return new Promise((done, reject) => {
@@ -280,7 +285,7 @@ try {
       const append = '      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, hevcDuration / 90000);';
       assert.ok(player.includes(append));
       player = player.replace(send, `    const inputHashes = [];
-${send}`).replace(marker, `        if (formatFlags === 2 && inputHashes.length < 24) {
+${send}`).replace(marker, `        if ((formatFlags & 2) && inputHashes.length < 24) {
           inputHashes.push(crypto.subtle.digest('SHA-256', new Uint8Array(packet, inputPrefix)).then(digest =>
             [Math.round(input.pts * 1000), Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')]));
           if (inputHashes.length === 24) Promise.all(inputHashes).then(hashes => {
@@ -294,7 +299,7 @@ ${append}`);
     if (sampleNv12) {
       assert.ok(player.includes(send) && player.includes(marker));
       player = player.replace(send, `    const nv12Samples = [];
-${send}`).replace(marker, `        if (formatFlags === 2 && input.pts >= 16000 && input.pts < 24000 && nv12Samples.length < 32) {
+${send}`).replace(marker, `        if ((formatFlags & 2) && input.pts >= 16000 && input.pts < 24000 && nv12Samples.length < 32) {
           nv12Samples.push({ pts: input.pts, bytes: new Blob([new Uint8Array(packet, inputPrefix)]) });
         } else if (input.pts >= 24000 && nv12Samples.length && !outputVideo.dataset.nv12Frames) {
           outputVideo.dataset.nv12Frames = JSON.stringify(nv12Samples.map(({ pts, bytes }) => [pts, URL.createObjectURL(bytes)]));
@@ -474,7 +479,17 @@ ${marker}`);
   assert.equal(finish.src, start.src);
   assert.equal(finish.visibility, 'visible');
   assert.ok(start.visible && finish.visible && finish.controls && !finish.muted && finish.audio > start.audio);
-  assert.equal(finish.report.counters.nv12Inputs - start.report.counters.nv12Inputs, finish.report.counters.sent - start.report.counters.sent);
+  const count = key => finish.report.counters[key] - start.report.counters[key];
+  assert.equal(count('nv12Inputs') + count('i420Inputs') + count('rgbaInputs'), count('sent'));
+  if (checkPixels || sampleNv12) assert.equal(count('nv12Inputs'), count('sent'));
+  const sizes = { NV12: 1.5, I420: 1.5, RGBA: 4 };
+  const formats = new Map(finish.report.profile.capture.map(row => [row.sourceId, row.format]));
+  for (const row of finish.report.profile.transport) {
+    if (row.capturedAt < start.now || row.capturedAt >= finish.now) continue;
+    const format = formats.get(row.sourceId);
+    assert.ok(Object.hasOwn(sizes, format), 'Missing input format for group ' + row.sourceId);
+    assert.equal(row.inputPayloadBytes, sizes[format] * finish.report.settings.inputWidth * finish.report.settings.inputHeight);
+  }
   const hardwareTracks = Object.values(media).filter(player => player.kVideoDecoderName === 'D3D11VideoDecoder')
     .flatMap(player => JSON.parse(player.kVideoTracks ?? '[]'));
   assert.ok(hardwareTracks.some(track => track.codec === 'hevc'), 'HEVC must use D3D11 hardware decode');

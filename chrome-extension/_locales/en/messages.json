@@ -570,6 +570,9 @@
   },
   "popupStatsCompact": { "message": "Compact FPS" },
   "popupStatsDetailed": { "message": "Detailed diagnostics" },
+  "popupGpuBoost": { "message": "GPU Boost" },
+  "popupGpuBoostHint": { "message": "On AC power, request higher GPU clocks during frame generation. May increase power use." },
+  "popupGpuBoostPending": { "message": "Setting saved. Restart enhancement to apply it to the current video." },
   "popupStatsInvalid": { "message": "Select a valid video stats mode." },
   "popupStatsOff": { "message": "Off" },
   "popupSwitchVideo": {
@@ -977,6 +980,51 @@
     }
   },
   "statsRegularNv12": { "message": "NV12 (standard buffer)" },
+  "statsSourceSubmitted": { "message": "Source submissions $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsSourceDrops": { "message": "Source drops $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsDuplicatePts": { "message": "Duplicate timestamps $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsGateFiltered": { "message": "Limit filters $value$",
+    "placeholders": { "value": { "content": "$1" } } },
+  "statsCoverage": { "message": "Last $seconds$ s · Mean source callbacks $rate$ FPS · Capture coverage $coverage$",
+    "placeholders": { "seconds": { "content": "$1" }, "rate": { "content": "$2" }, "coverage": { "content": "$3" } } },
+  "statsDispatch": { "message": "Source callback delay" },
+  "statsCaptureSync": { "message": "Synchronous capture" },
+  "statsCopyCall": { "message": "Sent frames · synchronous copyTo" },
+  "rgba_geometry": { "message": "Size or crop mismatch" },
+  "rgba_format": { "message": "Unsupported source format" },
+  "rgba_hostLayout": { "message": "Host lacks source format" },
+  "rgba_hostColor": { "message": "Host lacks color support" },
+  "rgba_missingColor": { "message": "Missing color metadata" },
+  "rgba_transfer": { "message": "Unsupported transfer" },
+  "rgba_matrix": { "message": "Unsupported matrix" },
+  "rgba_primaries": { "message": "Unsupported primaries" },
+  "statsSourceCallbacks": {
+    "message": "Source callbacks $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsReceived": {
+    "message": "Generated frames received $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsAppended": {
+    "message": "MSE appended $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
+  "statsCompositor": {
+    "message": "Compositor submissions $value$",
+    "placeholders": {
+      "value": { "content": "$1" }
+    }
+  },
   "statsSent": {
     "message": "Upload submitted $value$",
     "placeholders": {

@@ -31,8 +31,6 @@ void check(HRESULT result, const char* operation) {
     if (FAILED(result)) throw std::runtime_error(std::format("{} failed (0x{:08X}).", operation, unsigned(result)));
 }
 
-constexpr DWORD i420Input = 8;
-
 bool transfer(HANDLE pipe, void* buffer, DWORD remaining, bool writing) {
     auto* bytes = static_cast<std::byte*>(buffer);
     while (remaining) {
@@ -195,15 +193,15 @@ void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* map
         const auto slot = request.inputSlot;
         const auto flags = request.flags;
         const auto outputSlot = request.outputSlot;
-        const bool nv12 = (flags & 2) != 0;
+        const bool nv12 = (flags & nv12Input) != 0;
         const bool i420 = (flags & i420Input) != 0;
-        const DWORD allowed = 3u | i420Input | frameProfileFlag;
-        if (slot >= sharedInputSlots || outputSlot >= sharedOutputSlots || (flags & ~allowed) || (nv12 && i420))
+        if (slot >= sharedInputSlots || outputSlot >= sharedOutputSlots || !validInputFlags(flags & ~(frameProfileFlag | frameBoostFlag)))
             throw std::runtime_error("Invalid live frame input.");
         const auto* inputPixels = shared.data + slot * slotBytes;
         const auto vfgAt = Clock::now();
         const bool measure = (flags & frameProfileFlag) != 0;
         pipeline.measureVfg(measure);
+        pipeline.setGpuBoost((flags & frameBoostFlag) != 0);
         if (flags & 1) pipeline.reset();
         if (nv12) {
             context->UpdateSubresource(yuv.Get(), 0, nullptr, inputPixels, options.inputWidth, 0);
@@ -228,8 +226,9 @@ void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* map
         FrameNotice consumed{FrameNoticeKind::inputConsumed, request.group, slot};
         if (!transfer(out, &consumed, sizeof(consumed), true)) return;
         FramePair pair;
-        if (nv12) pair = pipeline.pushNv12(yuv.Get());
-        else if (i420) pair = pipeline.pushI420(planarViews[0].Get(), planarViews[1].Get(), planarViews[2].Get());
+        const auto color = flags & inputColor;
+        if (nv12) pair = pipeline.pushNv12(yuv.Get(), color);
+        else if (i420) pair = pipeline.pushI420(planarViews[0].Get(), planarViews[1].Get(), planarViews[2].Get(), color);
         else pair = pipeline.pushRgb(view.Get());
         float vfgMs = milliseconds(vfgAt);
         uint32_t count = pair == FramePair::midpointAndAnchor ? 2 : 1;
@@ -255,6 +254,9 @@ void run(HANDLE in, HANDLE out, const NvidiaOptions& options, const wchar_t* map
             BitstreamDescriptor descriptor{};
             descriptor.startedAt = vfgAt.time_since_epoch().count();
             descriptor.timings = timings;
+            descriptor.runMs = vfg.runMs;
+            descriptor.syncMs = vfg.syncMs;
+            descriptor.boostRequested = vfg.boostRequested;
             descriptor.count = count;
             descriptor.index = index;
             descriptor.size = encoder.encode(options.inputWidth, options.inputHeight, (flags & 1) && index == 0,

@@ -6,7 +6,7 @@
 
 - 在 Windows x64 上使用原版 Chrome 148 或更新版本实时对网页视频插帧，目标是源帧率的 2 倍。扩展读取原视频元素的已解码帧，保留原播放器的音频、控件、进度条和源地址。
 - 支持以 1× 播放、Chrome 可读取的非 DRM SDR 视频。弹窗可设置源分辨率上限（720P、1080P、1440P、2160P）和源帧率上限（24、30、45、60 FPS）。默认 1440P、45 FPS。长边、短边及帧率均包含边界，横屏和竖屏使用同一规则。
-- 在当前活动标签页自动选择主视频。阈值或清晰度改变、播放器重建或切换到其他已授权站点后重新检测。超限、失败或关闭增强时恢复原画面。增强开关、已启用站点、开启阈值和统计设置跨扩展重启保存。
+- 在当前活动标签页自动选择主视频。阈值或清晰度改变、播放器重建或切换到其他已授权站点后重新检测。超限、失败或关闭增强时恢复原画面。增强开关、已启用站点、开启阈值、GPU Boost 和统计设置跨扩展重启保存。
 - 使用有界异步上行维持取帧吞吐量。增强画面通过 NVENC 无损 HEVC 返回 Chrome。安装与播放使用随包提供的 C++ 后台和 NVIDIA 运行库，无需 Python。[安装指南](windows-package/README.zh-CN.md)
 - Windows x64 上的 NVIDIA Maxine VFX 插帧（VFG）要求 Ada Lovelace 或 Blackwell 架构的 GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。驱动需支持 VFG 和 NVENC 无损 HEVC。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
@@ -14,10 +14,12 @@
 
 | 组件 | 职责 |
 | --- | --- |
-| [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。唯一帧链路是 ISOLATED 内容脚本到本机后台的双 WebSocket 直连。内容脚本用 `requestVideoFrameCallback` 记录媒体时间戳，优先将兼容的 BT.709 NV12 异步读回到两个可复用的共享缓冲。共享缓冲不可用时用普通缓冲读回，其他可读 SDR 帧沿同一链路上传 I420 或 RGBA。 |
+| [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。唯一帧链路是 ISOLATED 内容脚本到本机后台的双 WebSocket 直连。门槛采样和取帧共用一条 `requestVideoFrameCallback`。按 Host 能力原样上传标注完整的 BT.709/601 限范围或全范围 NV12 和 I420。NV12 优先使用两个共享读回槽，失败改用普通缓冲，冷却两秒后单次重试。孤立重复时间戳丢弃并断开帧对，保留帧率采样。标注不全、布局不兼容或缺少对应能力的可读 SDR 帧走 RGBA。 |
 | [C++ Host](../src/native_host.cpp) | `webvfg-native-host.exe` 在 IPv4 回环分别监听上行和 HEVC 下行 WebSocket。分配端口时排除 Chrome 默认限制的端口。两个握手各自校验当前视频文档的 Origin 和一次性短效票据。Host 收帧后写共享输入槽，经管道通知 GPU Worker，再从共享输出槽读取 HEVC 并封装成 fMP4。 |
-| [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 从共享内存取帧并上传 D3D11，用 CUDA 互操作调用 NVIDIA Maxine VFG。连续输入可输出中间帧和当前帧，画面间断时重置帧对。D3D11 在 GPU 上把结果转换为全范围 BT.709 NV12。单个 NVENC 会话按序同步编码，将无损 HEVC 码流写入共享输出槽。 |
+| [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 从共享内存取帧并上传 D3D11，按[输入色彩位](frame-pipeline.md)选择量程、矩阵和原色变换，再用 CUDA 互操作调用 NVIDIA Maxine VFG。连续输入可输出中间帧和当前帧，画面间断时重置帧对。D3D11 在 GPU 上把结果转换为全范围 BT.709 NV12。单个 NVENC 会话按序同步编码，将无损 HEVC 码流写入共享输出槽。 |
 | [网页回显](../chrome-extension/frame-player.js) | 扩展将 fMP4 片段追加到 MSE，由页面内独立静音 `<video>` 播放。显示增强画面时隐藏原视频的画面区域，原元素继续提供音频、控件和媒体时钟。 |
+
+弹窗的「GPU Boost」默认关闭，旧配置未设置时也保持关闭。用户勾选后，仅在接通交流电并开始生成中间帧时，GPU Worker 才向驱动请求当前 D3D11 设备的 Boost，降低轻负载降频时的推理延迟，代价是整卡功耗可能上升。取消勾选、暂停插帧约一至两秒、切换至电池或退出时释放。切换应用于当前和后续增强会话，无需重建视频链路。驱动不支持时继续使用原路径，设置环境变量 `WEBVFG_DISABLE_GPU_BOOST=1` 后重新启动 Host 可禁用。[触发条件与诊断](frame-pipeline.md#vfg-等待诊断与优化约束)
 
 无损指 HEVC 往返保持编码输入的 NV12 像素值。取帧格式转换、VFG 生成和 RGB 到 NV12 转换属于编码之前的处理。
 
@@ -69,6 +71,8 @@ HLS 入口已取得 CORS 响应、Chrome 仍无法完成试读时，扩展解析
 简洁帧率在视频左上角显示一行 `30 → 60 FPS`。左侧基于源视频时间戳和播放帧计数估算，右侧使用约一秒内 Chrome 增强帧回调数除以经过的时间，两侧均取整。输出计入源帧和插入帧。等待首帧或会话内暂时回到原画面时，右侧显示 `—`。暂停、后台、画中画或结束增强时隐藏。跳转、切换视频或重配后清空输出采样。简洁档复用现有计数，详细诊断仅由详细调试档或显式基准测量启用。
 
 详细调试面板先显示当前是增强画面还是原画面，并单列源分辨率和按媒体时间估算的帧率。最近一个刷新窗口显示上行提交、收到 Host `accepted`、Chrome 增强帧回调的速率，以及源回调漏采、扩展发送前丢弃、Chrome 增强视频丢帧的独立计数。面板约一秒刷新一次，并显示实际窗口时长。流水线速率在标题统一标注 FPS，按实际经过的时间计算，增强帧回调包含源帧和插入帧。链路信息置底，显示上行像素格式、NV12 读回缓冲类型、ISOLATED 双 WebSocket 和 HEVC/MSE。
+
+详细档分别显示原视频与增强视频丢帧、源提交、重复时间戳和门槛过滤，补充近十秒源回调均速与有效覆盖率（不同时间戳的有效取帧数除以源合成提交数），并显示回调调度和取帧同步耗时、RGBA 回退原因。序号不可用时不推算源提交与覆盖率。详细档还按同一时间窗显示过滤前的源回调、Host 生成并已收到的帧、MSE 追加完成帧和由 Chrome 呈现序号推算的合成提交速率。合成提交和有效回调都不能直接代表屏幕实显。单帧缺口符合[稳定帧率和画面连续条件](frame-pipeline.md#孤立漏帧)时保留帧对，无法确认时重置。
 
 面板在中英文下使用简短标签，共用单位集中标注。窄播放器内的速率和丢帧按完整指标换行，延迟数值和样本数分别右对齐。
 

@@ -59,6 +59,7 @@ function videoPage(width, height, takingFramesFails = false, cors, locale) {
           { mediaTime: Number((i * stride / fps).toFixed(precision)), presentedFrames: 1 + i * stride });
       }
     },
+    sample(mediaTime, presentedFrames) { video.onFrame(0, { mediaTime, presentedFrames }); },
     seek() { video.events.get('seeking')(); },
     resize(width, height) {
       video.videoWidth = width;
@@ -123,6 +124,24 @@ for (const [longSide, shortSide, frameRate] of [[1280, 720, 24], [1920, 1080, 30
   page.seek();
   page.frames(frameRate + 0.1, 10, 1, 6);
   assert.match((await page.inspect(limits)).status, new RegExp(`超过 ${frameRate} FPS`));
+}
+
+// A duplicate cannot satisfy the ten-sample gate or hide a source above the configured limit.
+for (const frameRate of [24, 30, 45, 60]) {
+  const limits = { ...defaultLimits, frameRate };
+  for (const fps of [frameRate, frameRate + .1]) {
+    const page = videoPage(1280, 720);
+    await page.inspect(limits);
+    for (let i = 0; i < 9; i++) page.sample(i / fps, i + 1);
+    page.sample(8 / fps, 10);
+    assert.match((await page.inspect(limits)).status, /检测源视频帧率/);
+    page.sample(10 / fps, 11);
+    assert.equal((await page.inspect(limits)).canStart, fps === frameRate);
+    page.sample(10 / fps, 11);
+    assert.equal((await page.inspect(limits)).canStart, fps === frameRate);
+    page.sample(10 / fps, 12);
+    assert.match((await page.inspect(limits)).status, /检测源视频帧率/);
+  }
 }
 
 const crossOrigin = videoPage(1920, 1080, true);
@@ -251,6 +270,16 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
 }
 
 const initial = worker(false);
+assert.equal((await initial.send('preferences')()).gpuBoost, false);
+await assert.rejects(initial.send('gpu-boost')({ gpuBoost: 'true' }));
+assert.equal((await initial.send('gpu-boost')({ gpuBoost: true })).gpuBoost, true);
+assert.equal((await worker(false).send('preferences')()).gpuBoost, true);
+assert.deepEqual(initial.nativeActions, []);
+await initial.send('gpu-boost')({ gpuBoost: false });
+assert.equal(state.gpuBoost, false);
+state.gpuBoost = 'true';
+assert.equal((await worker(false).send('preferences')()).gpuBoost, false);
+delete state.gpuBoost;
 assert.equal((await initial.send('preferences')()).enabled, false);
 assert.equal((await initial.send('preferences')()).statsMode, 'off');
 assert.deepEqual(structuredClone((await initial.send('preferences')()).sourceLimits), { resolution: 1440, frameRate: 45 });
@@ -279,6 +308,24 @@ assert.equal((await disabledRestart.send('preferences')()).enabled, false);
 assert.equal(disabledRestart.inspections, 0);
 
 const playingVideo = { canStart: true, playing: true, width: 1920, height: 1080 };
+const boostCommands = [];
+const boostWorker = worker(true, [], { document: playingVideo }, [], packet => {
+  boostCommands.push(structuredClone(packet));
+  return packet.action === 'start' ? { sessionId: 'video', directTicket: 'up', outputTicket: 'down' } : { state: 'idle' };
+});
+await boostWorker.send('gpu-boost')({ gpuBoost: true });
+await boostWorker.send('follow')();
+assert.equal(boostCommands.find(command => command.action === 'start').gpuBoost, true);
+await boostWorker.send('stop')();
+const updates = [];
+const liveBoost = worker(true, [], {}, [], packet => {
+  if (packet.action === 'gpu-boost') updates.push([packet.sessionId, packet.gpuBoost]);
+  return { state: 'running', sessionId: 'active', owner: '1:document' };
+});
+assert.equal((await liveBoost.send('status')()).gpuBoost, true);
+await liveBoost.send('gpu-boost')({ gpuBoost: false });
+assert.deepEqual(updates, [['active', false]]);
+assert.equal((await liveBoost.send('status')()).gpuBoost, false);
 const preparationWorker = worker(true, [], { document: playingVideo });
 await preparationWorker.send('inspect')({ popupId: 'popup-one' });
 await preparationWorker.send('inspect')({ popupId: 'popup-one' });
@@ -597,4 +644,34 @@ playlists.set(longPlaylist, longPlaylistBody(4999));
 assert.equal((await hlsContext.hlsResources(longPlaylist)).media.size, 4999);
 playlists.set(longPlaylist, longPlaylistBody(5000));
 await assert.rejects(hlsContext.hlsResources(longPlaylist), /超过 Chrome 会话的 4999 条附加规则上限/);
-console.log('MVP source limits, Chrome preference persistence, and readable video selection passed.');
+const popupScript = await extensionFile('popup.js');
+const markup = await extensionFile('popup.html');
+assert.match(markup, /<input id="gpu-boost" type="checkbox"[^>]* disabled>/);
+for (const locale of ['zh-CN', 'en-US']) {
+  const backend = worker(false);
+  const controls = new Map();
+  const document = {
+    documentElement: {},
+    querySelectorAll: () => [...markup.matchAll(/data-i18n="(\w+)"/g)].map(([, i18n]) => ({ dataset: { i18n } })),
+    querySelector(selector) {
+      if (!controls.has(selector)) controls.set(selector, {
+        querySelectorAll: () => [], addEventListener(name, listener) { this[name] = listener; },
+      });
+      return controls.get(selector);
+    },
+  };
+  const chrome = { tabs: { query: async () => [tab] }, runtime: { onMessage: event(),
+    sendMessage: async message => backend.send(message.type)(message) } };
+  vm.runInContext(popupScript, extensionContext({ chrome, document, crypto, setInterval() {} }, locale));
+  await new Promise(setImmediate);
+  const checkbox = controls.get('#gpu-boost');
+  assert.equal(checkbox.disabled, false);
+  assert.equal(checkbox.checked, false);
+  for (const checked of [true, false]) {
+    checkbox.checked = checked;
+    await checkbox.change();
+    assert.equal(state.gpuBoost, checked);
+    assert.equal(checkbox.checked, checked);
+  }
+}
+console.log('MVP source limits, GPU Boost opt-in and live updates, Chrome preference persistence, and readable video selection passed.');

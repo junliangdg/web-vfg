@@ -30,6 +30,8 @@ public:
 
     struct Result {
         std::array<float, 5> timings;
+        float runMs{}, syncMs{};
+        bool boostRequested{};
         std::array<float, maxEncodedFrames> encode{};
         std::array<std::span<const std::uint8_t>, maxEncodedFrames> frames;
         std::uint32_t count{};
