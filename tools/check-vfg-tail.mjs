@@ -3,20 +3,29 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as wait } from 'node:timers/promises';
-import { fixture, flush, startPage } from './frame-player-fixture.mjs';
+import { fixture, flush, script, startPage } from './frame-player-fixture.mjs';
 import { nativeFixture } from './native-host-fixture.mjs';
 
-const [file, mode, output, seconds = '30', stats = 'detailed', pause = '0'] = process.argv.slice(2);
+const [file, mode, output, seconds = '30', stats = 'detailed', pause = '0', packMode] = process.argv.slice(2);
 const fps = 60, width = 1280, height = 720, bytes = width * height * 3 / 2, count = fps * Number(seconds);
-if (!output || !['off', 'auto', 'default', 'toggle'].includes(mode) ||
+if ((packMode && !['set', 'words'].includes(packMode)) || !output || !['off', 'auto', 'default', 'toggle'].includes(mode) ||
     (mode === 'toggle' && (count < 360 || stats !== 'detailed')) || !['off', 'detailed'].includes(stats) ||
     !Number.isSafeInteger(count) || count <= 0 || count % fps || !Number.isSafeInteger(Number(pause)) || Number(pause) < 0) {
-  throw Error('Usage: node tools/check-vfg-tail.mjs <720p.nv12> off|auto|default|toggle <report.json> [seconds] [detailed|off] [pauseSeconds]');
+  throw Error('Usage: node tools/check-vfg-tail.mjs <720p.nv12> off|auto|default|toggle <report.json> [seconds] [detailed|off] [pauseSeconds] [set|words]');
 }
 const pixels = await readFile(file);
 assert.ok(pixels.length && pixels.length % bytes === 0);
+// Optionally time only the synchronous copy in an isolated player fixture.
+const packMarker = 'packSharedPixels(packet, inputPrefix, pixels);';
+const packTimes = [];
+const packCall = packMode === 'set' ? 'new Uint8Array(packet, inputPrefix).set(pixels);' : packMarker;
+const player = packMode ? script.replace(packMarker, 'timePack(() => { ' + packCall + ' });') : script;
+const page = fixture('granted', { width, height, fps, player, timePack(copy) {
+  const begin = performance.now();
+  copy();
+  packTimes.push(performance.now() - begin);
+} });
 const { host, closed, rpc, socket } = await nativeFixture();
-const page = fixture('granted', { width, height, fps });
 const { session, connected } = startPage(page, undefined, stats);
 const groups = [], trace = [];
 let up, down, configured, accepted = 0, received = 0, tick = 0, pictures = 0;
@@ -146,7 +155,9 @@ try {
     assert.ok(!trace.slice(disabled + fps).some(boosted), 'Boost remained active after disabling');
   }
   const pairs = groups.filter(group => !group.reset);
+  if (packMode) assert.equal(packTimes.length, accepted);
   const summary = { mode, stats, count, accepted, pictures, drops: counters.queueDrops,
+    packMode, packMs: packMode && tail(packTimes),
     pairs: pairs.length, overBudget: pairs.filter(group => group.vfgMs > 1000 / fps).length,
     resumeVfgMs: groups[resumeIndex]?.vfgMs,
     measuredPairs: trace.filter(row => Number.isFinite(row[10].vfgRunMs)).length,

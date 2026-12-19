@@ -2,6 +2,60 @@
 
 现行产品行为、协议和恢复规则见[规格与设计](web-vfg-design.md)。验证按改动范围选取，交付时记录实际执行的检查、结果、测试环境和未验证项。
 
+## 源帧交付与共享打包
+
+按编号视频的实际图像与媒体 PTS 核对回调、视频轨重复与乱序，独立比较长任务和原画面遮挡。严格 CSP 下共享打包对照要求同一规格、单次发送、字节一致，打包与同步提交合计 P95 稳定降低。离线验证两槽乱序、非整组尺寸、完整帧头与像素、共享失败、旧段释放、慢消费者和停止恢复。检查诊断关闭、观察器缺失或失败、有界存储和跨播放段统计。通过本地 Host 核对握手、接纳、返回顺序、tick 和额度。
+
+[2026-12-19 对照结果](frame-pipeline-experiments.md#源帧交付与共享打包)。保留原始记录时，以下两条命令只做离线统计。前者用编号还原漏图，并用与上行汇总相同的算法核对序号缺口。后者按同一媒体时刻抽样和合并两轮分位数。
+
+~~~powershell
+node tools/analyze-source-delivery.mjs build/delivery30/strict.json build/delivery60/strict.json build/delivery30/ordinary.json build/delivery60/ordinary.json build/delivery30-visibility/strict.json build/delivery60-visibility/strict.json
+node tools/replay-worker-readback.mjs build/delivery-read-retry-30/strict.json build/delivery-read-final-60/strict.json
+~~~
+
+使用本机 Release Host 和 180 帧 NV12 文件，按 A/B/B/A 做五秒离线重放。末参数仅替换测试副本的复制方法。省略时不插入计时代码。
+
+~~~powershell
+foreach ($run in 'set1','words1','words2','set2') {
+    node tools/check-vfg-tail.mjs build/vfg-tail/60.nv12 off "build/delivery-$run.json" 5 detailed 0 ($run -replace '\d$', '')
+}
+~~~
+
+仅需再测 Chrome 专有行为时运行下列命令。使用本机 720p60 样片、FFmpeg 和新目录，播放器取第 1 至 5 秒。按图像编号从低位到高位在左上角绘制十个方块。临时 MV3 扩展仅在测试服务的随机端口执行。打包测试用本机 WebSocket 接收后丢弃数据，不连接 Host。
+
+~~~powershell
+$ffmpeg = 'build/sdk-cache/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe'
+foreach ($fps in 30,60) {
+    $filter = "fps=$fps,drawbox=x=0:y=0:w=320:h=32:c=black:t=fill"
+    foreach ($bit in 0..9) {
+        $filter += ",drawbox=x=$($bit * 32):y=0:w=32:h=32:c=white:t=fill:enable='bitand(n,$(1 -shl $bit))'"
+    }
+    $file = "build/numbered-$fps.mp4"
+    & $ffmpeg -n -ss 5 -i build/diagnose-720-1218/720p60.mp4 -t 7 -vf $filter -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:v libx264 -preset ultrafast -crf 17 -an $file
+    node tools/check-source-delivery.mjs $file "build/delivery$fps" $fps
+    node tools/check-source-delivery.mjs $file "build/delivery$fps-visibility" $fps visibility
+    $out = if ($fps -eq 30) { 'build/delivery-read-retry-30' } else { 'build/delivery-read-final-60' }
+    node tools/check-worker-readback.mjs $file $out $fps 1 4 21 --pack
+}
+node tools/check-frame-pack.mjs build/numbered-60.mp4 build/delivery-pack-final
+~~~
+
+实际检查通过。打包和同步提交 P95 从 1.2 降到 0.6 ms。本机 Host 四轮分别接纳 300/300，返回并模拟追加 599 张，队列丢帧为零。两槽逆序、完整像素与帧头、非整组回退、长任务记录及生命周期、既有流水线及设置回归通过。未测目标网站或真实屏幕显示。
+
+## Worker 读回复测
+
+[2026-12-19 实验与结论](frame-pipeline-experiments.md#dedicated-worker-读回与转换复评)。以下第一条命令只读本机历史报告，无需浏览器。核对帧序、接纳与额度、回调率、像素就绪 P95/P99、相同媒体时间点的单字节抽样。仅在需要复核 Chrome 平台能力或性能时运行后四条，使用新的空路径名和独立无界面 Chrome。报告保存在各输出目录的 `strict.json`、`ordinary.json`，单独压力复测只生成后者。
+
+```powershell
+node tools/replay-worker-readback.mjs build/readback-159-30/ordinary.json build/readback-159-60/ordinary.json build/readback-159-30-load/ordinary.json build/readback-159-60-retest/ordinary.json
+node tools/check-worker-readback.mjs build/720rgba.mp4 build/repeat-readback-30 30 74 5 21
+node tools/check-worker-readback.mjs build/diagnose-720-1218/720p60.mp4 build/repeat-readback-60 60 5 5 21
+node tools/check-worker-readback.mjs build/720rgba.mp4 build/repeat-readback-30-load 30 74 5 32 --stress-only
+node tools/check-worker-readback.mjs build/diagnose-720-1218/720p60.mp4 build/repeat-readback-60-retest 60 5 5 21 --stress-only
+```
+
+四份普通页时间线离线重放通过。帧流水线和设置回归均通过。严格 CSP 没有成功启动 Worker，保留原有取帧路径。未测问题站点、实际 Host 接纳、HEVC 解码、实显或音画同步。
+
 ## 源回调与读回恢复
 
 在同一 720p30 时间线上对照改前和改后的脚本。十秒 300 次回调中每秒一次重复 PTS，应发 290 张、无误报漏采、无跨重复插值。真实漏采十次仍计十次。覆盖连续重复、倒退、上限、seek、切镜、重绑、重配、背压、断线和乱序读回。验证第 16 帧共享失败后当帧回退，两秒内不重试，到期单次探测，持续失败不再尝试，全部 300 张按序接纳。检查中英文统计、源丢帧与回显丢帧隔离、RGBA 原因和同步耗时，简洁或关闭档不额外启用诊断。30/60 FPS 连续回放比较取帧同步 P95/P99、发送、ACK 和输出，浏览器实际耗时与实显需另测。

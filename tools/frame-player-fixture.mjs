@@ -9,7 +9,7 @@ export const direct = { port: 14200, ticket: 'direct-ticket', outputPort: 14201,
 export const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 
 export function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true,
-  locale, slowMse = false, frame = {}, player = script, onWrap } = {}) {
+  locale, slowMse = false, frame = {}, player = script, onWrap, timePack, PerformanceObserver } = {}) {
   const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [];
   let openFrames = 0;
   const timers = new Map();
@@ -107,7 +107,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   }
   const window = new EventTarget();
   const context = {
-    ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window, isSecureContext: secure,
+    timePack, PerformanceObserver, ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window, isSecureContext: secure,
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
     URL: class extends URL {
       static createObjectURL(source) { queueMicrotask(() => source.dispatchEvent(new Event('sourceopen'))); return 'blob:test'; }

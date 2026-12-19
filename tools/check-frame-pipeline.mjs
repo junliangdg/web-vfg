@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { isSharedArrayBuffer } from 'node:util/types';
+import { sourceTaskOverlap } from './source-task-overlap.mjs';
 import { connection, direct, fixture, flush, script, startPage } from './frame-player-fixture.mjs';
 
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
@@ -1076,6 +1077,86 @@ for (const locale of ['zh-CN', 'en-US']) {
   assert.equal(page.report().recent.captureCoverage, null);
   assert.doesNotMatch(page.panel.innerText, /NaN/);
   assert.match(page.panel.innerText, /源合成提交 —|Source submissions —/);
+  session.stop();
+}
+
+// Validate every NV12 byte, including the UV plane, for aligned and odd word counts.
+for (const [width, height] of [[1280, 720], [854, 478], [4, 4]]) {
+  const page = fixture('granted', { width, height });
+  const { session, connected } = startPage(page);
+  const { upload } = configurePage(page);
+  await connected;
+  const size = width * height * 3 / 2;
+  const samples = [1, 2].map(seed => Uint8Array.from({ length: size }, (_, i) => (i * 37 + seed) & 255));
+  for (const [i, pixels] of samples.entries()) {
+    page.frame(10 + i);
+    assert.ok(isSharedArrayBuffer(page.copyTargets[i].buffer));
+    page.copyTargets[i].set(pixels);
+  }
+  page.copies[1]();
+  await flush();
+  assert.equal(uploaded(upload).length, 0);
+  page.copies[0]();
+  await flush();
+  assert.equal(uploaded(upload).length, 2);
+  for (const [i, packet] of uploaded(upload).entries()) {
+    assert.equal(new DataView(packet).getUint32(0, true), i ? 2 : 3);
+    assert.ok(Math.abs(timestamp(packet) - (10 + i) / 60) < 1e-6);
+    assert.deepEqual(new Uint8Array(packet, 12), samples[i]);
+  }
+  session.stop();
+  assert.equal(page.openFrames, 0);
+}
+
+{
+  const observers = [];
+  class PerformanceObserver {
+    static supportedEntryTypes = ['longtask'];
+    constructor(callback) { this.callback = callback; }
+    observe({ type }) { assert.equal(type, 'longtask'); observers.push(this); }
+    disconnect() { this.closed = true; }
+  }
+  const page = fixture('granted', { PerformanceObserver });
+  const { session, connected } = startPage(page, undefined, 'compact');
+  configurePage(page);
+  await connected;
+  assert.equal(observers.length, 0);
+  session.setStatsMode('detailed');
+  page.frame(10, page.video, 200);
+  page.frame(14, page.video, 220, 15, 100);
+  const tasks = Array.from({ length: 1201 }, (_, i) => ({ startTime: i * 60, duration: 55 }));
+  observers[0].callback({ getEntries: () => tasks });
+  const { source, longTasks } = page.report().profile;
+  assert.equal(longTasks.length, 1200);
+  assert.deepEqual(longTasks[0], [60, 55]);
+  assert.equal(sourceTaskOverlap(source, undefined), undefined);
+  assert.deepEqual(sourceTaskOverlap(source, [[240, 50], [290, 50]]),
+    { gaps: 1, misses: 3, overlappingGaps: 1, overlappingMisses: 3 });
+  assert.equal(sourceTaskOverlap(source, [[150, 50], [320, 50]]).overlappingMisses, 0);
+  for (const key of ['epoch', 'generation']) {
+    assert.equal(sourceTaskOverlap([source[0], { ...source[1], [key]: 99 }], longTasks).misses, 0);
+  }
+  session.setStatsMode('off');
+  assert.ok(observers[0].closed);
+  session.setStatsMode('detailed');
+  assert.deepEqual(page.report().profile.longTasks, []);
+  session.stop();
+  assert.ok(observers[1].closed);
+  page.copies.forEach(resolve => resolve());
+  await flush();
+  assert.equal(page.openFrames, 0);
+}
+
+{
+  class PerformanceObserver {
+    static supportedEntryTypes = ['longtask'];
+    observe() { throw Error('not available'); }
+  }
+  const page = fixture('granted', { PerformanceObserver });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  configurePage(page);
+  await connected;
+  assert.equal(page.report().profile.longTasks, undefined);
   session.stop();
 }
 

@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { sourceTaskOverlap } from './source-task-overlap.mjs';
 
 const round = value => +value.toFixed(3);
 function p95(values) {
@@ -324,7 +325,8 @@ async function runStats(dir) {
     targetLeadMs: run.leadOverride ?? finish.report.media.targetLeadMs,
     startupLeadMs: finish.report.media.startupLeadMs,
     captureCounters: delta, stageFps, outputFps, inputFormats, recent: finish.report.recent, epochBlocking: profile.blocking,
-    sourceDiagnostics: source && { samples: source.length, dispatchMs: tail(source.map(row => row.dispatchMs)),
+    sourceDiagnostics: source && { samples: source.length, taskOverlap: sourceTaskOverlap(source, profile.longTasks),
+      dispatchMs: tail(source.map(row => row.dispatchMs)),
       submissionToCallbackMs: tail(source.map(row => row.submissionToCallbackMs)), syncMs: tail(source.map(row => row.syncMs)),
       captureCoverage: delta.sourceSubmitted && !delta.sourceUnknownOrdinals ? round(delta.captured / delta.sourceSubmitted) : null,
       rgbaReasons },

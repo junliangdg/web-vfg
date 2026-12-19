@@ -21,6 +21,27 @@
   const nv12InputFlag = 2;
   const i420InputFlag = 8;
 
+  // copyTo has settled and this slot is exclusive until send returns. V8's
+  // shared-to-ordinary byte set is slower than copying eight words per loop.
+  function packSharedPixels(packet, offset, pixels) {
+    if (pixels.byteLength % 32 || pixels.byteOffset % 4 || offset % 4) {
+      new Uint8Array(packet, offset).set(pixels);
+      return;
+    }
+    const src = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / 4);
+    const dst = new Uint32Array(packet, offset, src.length);
+    for (let i = 0; i < src.length; i += 8) {
+      dst[i] = src[i];
+      dst[i + 1] = src[i + 1];
+      dst[i + 2] = src[i + 2];
+      dst[i + 3] = src[i + 3];
+      dst[i + 4] = src[i + 4];
+      dst[i + 5] = src[i + 5];
+      dst[i + 6] = src[i + 6];
+      dst[i + 7] = src[i + 7];
+    }
+  }
+
   // Mirrors frame_input.h. A reason string selects the existing sRGB RGBA conversion.
   function inputFormat(frame, rect, width, height, settings) {
     if (rect.width !== width || rect.height !== height || rect.x % 2 || rect.y % 2) return 'geometry';
@@ -923,13 +944,29 @@
       if (series.length > 1200) series.shift();
     }
 
+    let taskObserver;
+    function observeLongTasks(measure) {
+      if (!globalThis.PerformanceObserver?.supportedEntryTypes?.includes('longtask')) return;
+      try {
+        const observer = new PerformanceObserver(list => {
+          for (const entry of list.getEntries()) record(measure.longTasks, [entry.startTime, entry.duration]);
+        });
+        observer.observe({ type: 'longtask' });
+        measure.longTasks = [];
+        taskObserver = observer;
+      } catch { /* Optional timing data may be unavailable. */ }
+    }
+
     function updateProfiling() {
       const enabled = debugProfiling || statsMode === 'detailed';
       if (enabled && output && stream.enableProfiling && !profile) {
         profile = { source: [], rgbaFallbacks: [], capture: [], transport: [], serverSends: [], ingress: [], mse: [], appends: [], waitEvents: [] };
         resetPipelineWindow();
+        observeLongTasks(profile);
         stream.enableProfiling(nextDiagnosticId, settings?.returnDiagnostics === true);
       } else if (!enabled && profile) {
+        taskObserver?.disconnect();
+        taskObserver = undefined;
         profile = undefined;
         resetPipelineWindow();
         stream.disableProfiling();
@@ -1160,6 +1197,7 @@
       status = message;
       session = null;
       listeners.abort();
+      taskObserver?.disconnect();
       statsPanel?.remove();
       videoListeners?.abort();
       resizeObserver.disconnect();
@@ -1553,7 +1591,7 @@
         const packet = ready.packet ??= inputPacket(inputPrefix + pixels.byteLength);
         if (pixels) {
           const started = measure ? performance.now() : 0;
-          new Uint8Array(packet, inputPrefix).set(pixels);
+          packSharedPixels(packet, inputPrefix, pixels);
           if (measure) {
             timings.packMs = performance.now() - started;
             input.copyMs += timings.packMs;
