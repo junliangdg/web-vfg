@@ -82,10 +82,10 @@
 | `captured` 足、`sent` 少 | 按 `copyBusyDrops`、`socketBackpressureDrops`、`uplinkCreditDrops`、`replyCreditDrops`、`expiredDrops` 分流，过期时保留首次阻塞原因。前两项查读回和 WebSocket 积压，后两类额度分别查 ACK 和回包至 MSE 追加完成的时间。 |
 | 发送足、短窗 ACK 少 | [Host 写完共享输入槽才 ACK](../src/native_host.cpp#L500)。核对同 PTS 的发送、收齐、接纳和页面 ACK 到达，窗口两端扣除在途量。ACK 长期落后会占满四个额度，随后发送也会受限。 |
 | ACK 足、`received` 少 | `accepted` 按源组计，`received` 按返回图片计。按组核对返回头的 count、断帧标志和在途量。即使回包齐全，重置组也只返回一张。 |
-| 收到约 120，面板约 100 | 先看右侧标注。标注「回调」时检查呈现序号是否缺失或重置，不能推断合成提交不足。标注「合成」时按追加、`waiting`、缓冲余量、解码和增强视频丢帧分段定位。 |
+| 收到约 120，面板约 100 | 在详细档顶部确认口径。使用有效回调时核对回退原因和呈现序号。使用合成提交时按追加、`waiting`、缓冲余量、解码和增强视频丢帧分段定位。 |
 | 合成约 120，回调不足 100 | 对已匹配的增强 tick，Windows 已显示但无回调计为漏采。有回调但 PresentMon 明确丢弃计为显示损失。两者可以同时发生。多链或缺事件时保留未知，详见[独立显示核对](verification.md#720p60-独立显示核对)。 |
 
-[简洁面板](../chrome-extension/frame-player.js)优先显示增强视频 `presentedFrames` 增量对应的合成提交速率，序号不可用时标注「回调」。旧简洁档仅显示有效回调速率。有效回调须通过 tick 匹配及播放段、可见性等检查。[浏览器帧回调](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback)受绘制频率和主线程调度影响。详细档分列两项速率、Chrome 丢帧和序号跳变推算的回调漏采数。面板无法确认屏幕实显，见[同段离线对照](verification.md#面板帧率统计)。
+[简洁面板](../chrome-extension/frame-player.js)优先显示增强视频 `presentedFrames` 增量对应的合成提交速率，序号不可用时改用有效回调速率。详细档注明当前口径与回退原因，并分列两项速率、Chrome 丢帧和序号跳变推算的回调漏采数。旧简洁档仅显示有效回调速率。有效回调须通过 tick 匹配及播放段、可见性等检查。[浏览器帧回调](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback)受绘制频率和主线程调度影响。屏幕实显以[独立显示核对](verification.md#720p60-独立显示核对)为准。
 
 ## 实测与复现
 

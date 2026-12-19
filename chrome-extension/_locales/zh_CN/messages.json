@@ -506,20 +506,16 @@
     "message": "操作失败，请重新打开扩展后重试。"
   },
   "popupAnotherTab": {
-    "message": "另一个标签页正在增强。检测到当前视频后会自动接管。"
+    "message": "另一个标签页正在增强。可切换到当前视频。"
   },
   "popupAuthorizeEmbedded": {
     "message": "授权检测嵌入视频"
   },
-  "popupAutoDisabled": {
-    "message": "自动增强已关闭"
-  },
-  "popupAutoEnabled": {
-    "message": "自动增强已开启"
-  },
+  "popupAuthorizeLoopback": { "message": "允许本机连接" },
   "popupAutoEnhance": {
-    "message": "自动检测并增强"
+    "message": "自动增强"
   },
+  "popupAutoEnhanceHint": { "message": "关闭后恢复原视频" },
   "popupCdnPermissionDenied": {
     "message": "未授权访问当前视频的 CDN，原视频继续播放。"
   },
@@ -529,17 +525,12 @@
   "popupEmbeddedPermissionDenied": {
     "message": "未授权嵌入播放器站点，当前继续播放原视频。"
   },
-  "popupEnhanceVideo": {
-    "message": "增强当前视频"
-  },
+  "popupEnableSite": { "message": "在此站点启用" },
   "popupFindingVideo": {
     "message": "正在查找 HTML 视频…"
   },
   "popupFrameRateLimit": {
     "message": "源帧率上限"
-  },
-  "popupLoadingSettings": {
-    "message": "正在读取设置…"
   },
   "popupNoReadableVideo": {
     "message": "未找到可读取的网页视频。"
@@ -553,21 +544,20 @@
   "popupPageRestricted": {
     "message": "Chrome 不允许在此页面读取视频。"
   },
+  "popupPlayback": { "message": "播放状态" },
   "popupPlayerChanged": {
     "message": "检测到播放器变更，可切换到当前视频。"
   },
   "popupResolutionLimit": {
     "message": "源分辨率上限"
   },
-  "popupRestoreVideo": {
-    "message": "关闭并恢复原视频"
-  },
   "popupRetryVideo": {
     "message": "重试增强"
   },
   "popupSourceLimits": {
-    "message": "开启阈值"
+    "message": "源视频限制"
   },
+  "popupSourceLimitsHint": { "message": "超过任一上限时，继续播放原视频。" },
   "popupStatsCompact": { "message": "简洁帧率" },
   "popupStatsDetailed": { "message": "详细调试" },
   "popupGpuBoost": { "message": "GPU Boost" },
@@ -901,7 +891,7 @@
       "value": { "content": "$1" }
     }
   },
-  "statsAppend": { "message": "片段到达 → MSE 追加完成" },
+  "statsAppend": { "message": "MSE 追加" },
   "statsCallbackMisses": {
     "message": "源回调漏采 $value$",
     "placeholders": {
@@ -909,7 +899,7 @@
     }
   },
   "statsCaptureDrops": {
-    "message": "扩展发送前丢弃 $value$",
+    "message": "发送前丢弃 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -922,17 +912,9 @@
       "output": { "content": "$2" }
     }
   },
-  "statsCompactCompositor": {
-    "message": "$source$ → $output$ FPS · 合成",
-    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
-  },
-  "statsCompactCallbacks": {
-    "message": "$source$ → $output$ FPS · 回调",
-    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
-  },
   "statsDisplayLatency": { "message": "取帧 → Chrome 预计呈现" },
-  "statsDownload": { "message": "Host 开始发包 → Chrome 收齐" },
-  "statsEncode": { "message": "转色＋编码合计" },
+  "statsDownload": { "message": "下行" },
+  "statsEncode": { "message": "转色与编码" },
   "statsEnhanced": { "message": "增强画面" },
   "statsFrames": {
     "message": "$value$ 帧",
@@ -946,8 +928,8 @@
       "value": { "content": "$1" }
     }
   },
-  "statsHostInput": { "message": "Host 收齐 → 开始写入共享槽" },
-  "statsHostOutput": { "message": "封装完成 → 下行开始" },
+  "statsHostInput": { "message": "输入排队" },
+  "statsHostOutput": { "message": "下行排队" },
   "statsOneFrame": {
     "message": "$value$ 帧",
     "placeholders": {
@@ -962,17 +944,17 @@
   },
   "statsOriginal": { "message": "原画面" },
   "statsOutput": {
-    "message": "增强有效回调 $value$",
+    "message": "有效回调 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
   },
   "statsOutputMisses": {
-    "message": "回显回调漏采 $value$",
+    "message": "回调漏采 $value$",
     "placeholders": { "value": { "content": "$1" } }
   },
   "statsOutputDrops": {
-    "message": "Chrome 回显丢帧 $value$",
+    "message": "Chrome 丢帧 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -984,7 +966,7 @@
       "value": { "content": "$1" }
     }
   },
-  "statsReadback": { "message": "已发送帧读回" },
+  "statsReadback": { "message": "读回" },
   "statsRecent": {
     "message": "近 $value$ 秒 · 速率 FPS · 计数按帧",
     "placeholders": {
@@ -1020,7 +1002,7 @@
     }
   },
   "statsReceived": {
-    "message": "生成回包 $value$",
+    "message": "收到回包 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -1032,7 +1014,7 @@
     }
   },
   "statsCompositor": {
-    "message": "增强合成提交 $value$",
+    "message": "合成提交 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -1058,9 +1040,63 @@
     }
   },
   "statsSparseNote": { "message": "* 样本 <20" },
-  "statsUpload": { "message": "提交上行 → Host 收齐" },
+  "statsUpload": { "message": "上行" },
   "statsVfg": { "message": "GPU 上传与 VFG" },
   "statsWaiting": { "message": "等待原视频播放…" },
+  "statsAfterAppend": { "message": "追加至预计呈现" },
+  "statsCallbackBasis": { "message": "（有效回调）" },
+  "statsCaptureCoverage": {
+    "message": "取帧覆盖率 $coverage$ · 近 $seconds$ 秒",
+    "placeholders": { "seconds": { "content": "$1" }, "coverage": { "content": "$2" } }
+  },
+  "statsCaptureStage": { "message": "输入" },
+  "statsCompositorBasis": { "message": "（合成提交）" },
+  "statsDeliveryStage": { "message": "回显" },
+  "statsHostStage": { "message": "Host" },
+  "statsInputFallback": {
+    "message": "RGBA 回退（$reason$）",
+    "placeholders": { "reason": { "content": "$1" } }
+  },
+  "statsInputStage": { "message": "源与上行" },
+  "statsMseLead": {
+    "message": "缓冲余量 $value$ ms",
+    "placeholders": { "value": { "content": "$1" } }
+  },
+  "statsMseWaits": {
+    "message": "MSE 等待 $value$ 次",
+    "placeholders": { "value": { "content": "$1" } }
+  },
+  "statsOrdinalBaseline": { "message": "本窗口开始时缺少可靠的呈现序号基准。" },
+  "statsOrdinalInvalid": { "message": "呈现序号缺失或无效。" },
+  "statsOrdinalReset": { "message": "呈现序号重复或倒退。" },
+  "statsOriginalReason": {
+    "message": "原画面 · $reason$",
+    "placeholders": { "reason": { "content": "$1" } }
+  },
+  "statsOutputReconfiguring": { "message": "正在重新配置增强" },
+  "statsOutputSampling": { "message": "正在采集增强帧率…" },
+  "statsOutputSeeking": { "message": "等待跳转后的增强帧" },
+  "statsOutputSourceWaiting": { "message": "等待源视频恢复" },
+  "statsOutputStage": { "message": "增强回显" },
+  "statsOutputStalled": { "message": "增强帧到达中断" },
+  "statsOutputSummary": {
+    "message": "→ 增强 $rate$ FPS$basis$",
+    "placeholders": { "rate": { "content": "$1" }, "basis": { "content": "$2" } }
+  },
+  "statsSourceSummary": {
+    "message": "原视频 $width$×$height$ · $rate$ FPS",
+    "placeholders": { "width": { "content": "$1" }, "height": { "content": "$2" }, "rate": { "content": "$3" } }
+  },
+  "statsWaitingOutput": { "message": "等待增强帧" },
+  "statsWindowDuration": {
+    "message": "近 $value$ 秒 · 速率按秒",
+    "placeholders": { "value": { "content": "$1" } }
+  },
+  "statsLatencyHeading": { "message": "延迟 P95（ms）· 括号内为样本数 · 近 5 秒" },
+  "statsUploadRates": {
+    "message": "上行 $sent$ → Host 接纳 $accepted$ 组/秒",
+    "placeholders": { "sent": { "content": "$1" }, "accepted": { "content": "$2" } }
+  },
   "uploadSocketLabel": {
     "message": "源帧上传"
   },

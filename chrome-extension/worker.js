@@ -248,7 +248,7 @@ async function checkLoopback(tabId, topOrigin, { documentId, origin }, probe) {
   if (state === 'granted' || (state === 'prompt' && probe?.documentId === documentId && probe.native === nativePort)) return;
   let reason, settingsSite;
   if (state === 'prompt' || state === 'denied') {
-    reason = state === 'prompt' ? t('loopbackPrompt', t('popupEnhanceVideo'), topOrigin) :
+    reason = state === 'prompt' ? t('loopbackPrompt', t('popupAuthorizeLoopback'), topOrigin) :
       t('loopbackDenied', topOrigin);
     if (origin !== topOrigin) reason = sentences(t('loopbackEmbeddedOrigin', origin), reason);
     settingsSite = topOrigin;
@@ -911,14 +911,15 @@ async function handle(message) {
     return { sourceLimits };
   }
   if (message.type === 'follow') {
-    const tab = await chrome.tabs.get(message.tabId);
-    if (!/^https?:/.test(tab.url || '')) throw new LocalizedError(t('pageVideoUnavailable'));
-    const origin = new URL(tab.url).origin;
-    const enabledOrigins = [...new Set([...preferences.enabledOrigins, origin])];
+    const tab = message.tabId === undefined ? undefined : await chrome.tabs.get(message.tabId);
+    if (tab && !/^https?:/.test(tab.url || '')) throw new LocalizedError(t('pageVideoUnavailable'));
+    const origin = tab && new URL(tab.url).origin;
+    const enabledOrigins = origin ? [...new Set([...preferences.enabledOrigins, origin])] : preferences.enabledOrigins;
     await chrome.storage.local.set({ enabled: true, enabledOrigins });
     preferences.enabled = true;
     preferences.enabledOrigins = enabledOrigins;
     following ??= newTracker(enabledOrigins);
+    if (!tab) return {};
     following.sites.add(origin);
     following.tabs.set(tab.id, origin);
     await followVideo(following, tab, message.requestLoopback === true, message.embeddedSite);
@@ -926,7 +927,7 @@ async function handle(message) {
   }
   if (message.type === 'patch-cors') {
     const tab = await chrome.tabs.get(message.tabId);
-    if (!await followedSite(following, tab)) throw new LocalizedError(t('followEnhanceFirst', t('popupEnhanceVideo')));
+    if (!await followedSite(following, tab)) throw new LocalizedError(t('followEnhanceFirst', t('popupAutoEnhance')));
     const currentRule = mediaRules.get(tab.id);
     if (currentRule && currentRule.documentId === message.documentId && currentRule.video === message.video) return {};
     const limits = frameLimits(preferences.sourceLimits);

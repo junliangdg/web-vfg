@@ -646,24 +646,105 @@ playlists.set(longPlaylist, longPlaylistBody(5000));
 await assert.rejects(hlsContext.hlsResources(longPlaylist), /超过 Chrome 会话的 4999 条附加规则上限/);
 const popupScript = await extensionFile('popup.js');
 const markup = await extensionFile('popup.html');
-assert.match(markup, /<input id="gpu-boost" type="checkbox"[^>]* disabled>/);
+for (const name of ['auto-enhance', 'gpu-boost']) {
+  assert.match(markup, new RegExp(`<input id="${name}"[^>]* type="checkbox" role="switch"[^>]* disabled>`));
+}
 for (const locale of ['zh-CN', 'en-US']) {
-  const backend = worker(false);
+  let page = {};
+  let nativeStatus = { state: 'idle' };
+  let rejectFollow = false;
+  let poll;
+  const backend = worker(false, [], {}, [], packet => {
+    if (packet.action === 'stop') nativeStatus = { state: 'idle' };
+    return nativeStatus;
+  });
+  const messages = [];
+  const permissionRequests = [];
   const controls = new Map();
   const document = {
     documentElement: {},
     querySelectorAll: () => [...markup.matchAll(/data-i18n="(\w+)"/g)].map(([, i18n]) => ({ dataset: { i18n } })),
     querySelector(selector) {
       if (!controls.has(selector)) controls.set(selector, {
+        dataset: {},
         querySelectorAll: () => [], addEventListener(name, listener) { this[name] = listener; },
       });
       return controls.get(selector);
     },
   };
-  const chrome = { tabs: { query: async () => [tab] }, runtime: { onMessage: event(),
-    sendMessage: async message => backend.send(message.type)(message) } };
-  vm.runInContext(popupScript, extensionContext({ chrome, document, crypto, setInterval() {} }, locale));
+  const chrome = {
+    tabs: { query: async () => [tab] },
+    permissions: { request: async value => { permissionRequests.push(value); return false; } },
+    runtime: { onMessage: event(), sendMessage: async message => {
+      messages.push(message);
+      if (message.type === 'inspect') return page;
+      if (rejectFollow && message.type === 'follow') return { error: 'Failed to save automatic enhancement' };
+      return backend.send(message.type)(message);
+    } },
+  };
+  vm.runInContext(popupScript, extensionContext({ chrome, document, URL, crypto, setInterval: callback => { poll = callback; } }, locale));
   await new Promise(setImmediate);
+  const autoEnhance = controls.get('#auto-enhance');
+  const playbackAction = controls.get('#playback-action');
+  const siteSettings = controls.get('#loopback-settings');
+  const status = controls.get('#status');
+  assert.equal(autoEnhance.checked, false);
+  assert.equal(playbackAction.hidden, true);
+  rejectFollow = true;
+  autoEnhance.checked = true;
+  await autoEnhance.change();
+  assert.equal(autoEnhance.checked, false);
+  assert.equal(status.textContent, 'Failed to save automatic enhancement');
+  rejectFollow = false;
+  autoEnhance.checked = true;
+  await autoEnhance.change();
+  assert.equal(state.enabled, true);
+  assert.equal(autoEnhance.checked, true);
+  assert.equal(messages.findLast(message => message.type === 'follow').requestLoopback, undefined);
+  assert.equal(permissionRequests.length, 0);
+  assert.equal(playbackAction.hidden, true);
+
+  page = { documentId: 'document', canStart: true };
+  await poll();
+  assert.equal(playbackAction.hidden, true);
+  page.loopback = { state: 'prompt', settingsSite: domain, status: 'Waiting for local connection' };
+  await poll();
+  assert.equal(playbackAction.hidden, false);
+  assert.equal(playbackAction.dataset.action, 'loopback');
+  assert.equal(status.textContent, page.loopback.status);
+  await playbackAction.click();
+  assert.equal(messages.findLast(message => message.type === 'follow').requestLoopback, true);
+  assert.equal(permissionRequests.length, 0);
+  page.loopback.state = 'denied';
+  await poll();
+  assert.equal(playbackAction.hidden, true);
+  assert.equal(siteSettings.hidden, false);
+  page = { documentId: 'document', startFailed: true };
+  await poll();
+  assert.equal(playbackAction.dataset.action, 'retry');
+  page = { embeddedSite: embeddedPermission };
+  await poll();
+  assert.equal(playbackAction.dataset.action, 'embedded');
+  await playbackAction.click();
+  assert.equal(permissionRequests.at(-1).origins.includes(embeddedPermission), true);
+  assert.equal(autoEnhance.checked, true);
+  assert.equal(status.dataset.error, 'true');
+
+  page = { documentId: 'document', canStart: true };
+  nativeStatus = { state: 'running', sessionId: 'other', owner: '2:other' };
+  await poll();
+  assert.equal(playbackAction.dataset.action, 'switch');
+  page = { documentId: 'document', canStop: true };
+  nativeStatus = { state: 'running', sessionId: 'current', owner: `${tab.id}:document` };
+  await poll();
+  assert.equal(playbackAction.hidden, true);
+  autoEnhance.checked = false;
+  await autoEnhance.change();
+  assert.equal(state.enabled, false);
+  assert.equal(autoEnhance.checked, false);
+  assert.equal(backend.messages.some(message => message.type === 'webvfg-frame-stop'), true);
+  assert.equal(backend.nativeActions.includes('stop'), true);
+
   const checkbox = controls.get('#gpu-boost');
   assert.equal(checkbox.disabled, false);
   assert.equal(checkbox.checked, false);
@@ -674,4 +755,11 @@ for (const locale of ['zh-CN', 'en-US']) {
     assert.equal(checkbox.checked, checked);
   }
 }
-console.log('MVP source limits, GPU Boost opt-in and live updates, Chrome preference persistence, and readable video selection passed.');
+const withoutTab = worker(false);
+const savedOrigins = [...state.enabledOrigins];
+await withoutTab.send('follow')({ tabId: undefined });
+assert.equal(state.enabled, true);
+assert.deepEqual(state.enabledOrigins, savedOrigins);
+assert.equal(withoutTab.inspections, 0);
+await withoutTab.send('stop')();
+console.log('MVP source limits, popup enhancement controls, GPU Boost live updates, Chrome preference persistence, and readable video selection passed.');

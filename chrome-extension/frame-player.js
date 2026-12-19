@@ -729,6 +729,7 @@
     return {
       configuration: { output: 'MSE', mime: settings.mime },
       get pendingFragments() { return pendingFragments; },
+      get buffering() { return { waits, leadMs: lastAppended === undefined ? undefined : bufferLead() * 1000 }; },
       quality: () => {
         const quality = element.getVideoPlaybackQuality();
         return { waits, catchUps, total: quality.totalVideoFrames, dropped: quality.droppedVideoFrames,
@@ -804,6 +805,7 @@
     let profileWindow = 0;
     let statsMode = 'off';
     let profile, debugProfiling = false, nextDiagnosticId = 0, statsPanel, detailedStats, statsWindow, statsPosition, statsEpochAt = 0;
+    let statsPictureReason = 'statsWaitingOutput', outputOrdinalIssue;
     const counters = { captured: 0, sent: 0, accepted: 0, received: 0, queueDrops: 0, lateDrops: 0, drawn: 0, resets: 0,
       sourceCallbacks: 0, sourceSubmitted: 0, sourceUnknownOrdinals: 0, sourceFiltered: 0, sourceGateFiltered: 0,
       sourceDuplicatePts: 0, sourcePtsGaps: 0, bridgedGaps: 0, rgbaInputs: 0,
@@ -898,7 +900,8 @@
       delete target.dataset.webVfgHidden;
     }
 
-    function show(visible) {
+    function show(visible, reason = 'statsWaitingOutput') {
+      if (!visible) statsPictureReason = reason;
       const showOriginal = !visible;
       if (!showOriginal && !originalStyle) {
         hideOriginal();
@@ -997,9 +1000,11 @@
     }
 
     function statsSnapshot(at) {
+      const buffering = output?.buffering;
       return { at, ...counters, outputOrdinalBreaks, hasOrdinal: lastOutputNumber !== undefined,
         sourceDrops: video.getVideoPlaybackQuality().droppedVideoFrames,
-        outputDrops: outputVideo.getVideoPlaybackQuality().droppedVideoFrames };
+        outputDrops: outputVideo.getVideoPlaybackQuality().droppedVideoFrames,
+        waits: buffering?.waits, leadMs: buffering?.leadMs };
     }
 
     function createDetailedStats() {
@@ -1012,53 +1017,78 @@
         return node;
       };
       const wrap = parent => append(parent, { display: 'flex', 'flex-wrap': 'wrap', gap: '0 10px' });
-      const heading = { 'font-weight': 'bold', 'margin-top': '6px' };
+      const muted = { color: '#c5ced8' };
+      const emphasis = { 'font-weight': 'bold' };
+      const section = (parent, key) => {
+        const node = append(parent, { 'margin-top': '4px' });
+        append(node, emphasis).textContent = t(key);
+        return node;
+      };
       const header = wrap(statsPanel);
-      const picture = append(header, { 'font-weight': 'bold' });
-      const dimensions = append(header);
-      const sourceFps = append(header);
-      const windowLabel = append(statsPanel, heading);
-      const ratesRow = wrap(statsPanel);
+      const sourceSummary = append(header, emphasis);
+      const outputSummary = append(header, emphasis);
+      const pictureNote = append(statsPanel, muted);
+      const windowLabel = append(statsPanel, muted);
+      const details = append(statsPanel);
+      const flow = append(details, { display: 'grid', gap: '4px 12px',
+        'grid-template-columns': 'repeat(auto-fit, minmax(min(100%, 230px), 1fr))' });
+      const inputStage = section(flow, 'statsInputStage');
+      const sourceRow = wrap(inputStage);
+      const uploadRates = append(inputStage);
       const rates = new Map();
-      for (const [key, label] of [['sourceCallbacks', 'statsSourceCallbacks'], ['sourceSubmitted', 'statsSourceSubmitted'],
-        ['sent', 'statsSent'], ['accepted', 'statsAccepted'], ['received', 'statsReceived'], ['appended', 'statsAppended']]) {
-        rates.set(key, { label, node: append(ratesRow) });
+      const outputStage = section(flow, 'statsOutputStage');
+      const deliveryRow = wrap(outputStage);
+      for (const [row, entries] of [[sourceRow, [['sourceSubmitted', 'statsSourceSubmitted'], ['sourceCallbacks', 'statsSourceCallbacks']]],
+        [deliveryRow, [['received', 'statsReceived'], ['appended', 'statsAppended']]]]) {
+        for (const [key, label] of entries) rates.set(key, { label, node: append(row) });
       }
-      const outputRow = wrap(statsPanel);
+      const dropsRow = wrap(inputStage);
+      const drops = ['statsCallbackMisses', 'statsSourceDrops', 'statsCaptureDrops'].map(key => [key, append(dropsRow, muted)]);
+      const coverage = append(inputStage, muted);
+      const inputFallback = append(inputStage, muted);
+      const outputRow = wrap(outputStage);
       const compositor = append(outputRow);
       const outputRate = append(outputRow);
-      const outputDrops = append(outputRow);
-      const outputMisses = append(outputRow);
-      const details = append(statsPanel);
-      const dropsRow = wrap(details);
-      const drops = ['statsCallbackMisses', 'statsCaptureDrops', 'statsSourceDrops',
-        'statsDuplicatePts', 'statsGateFiltered'].map(key => [key, append(dropsRow)]);
-      const coverage = append(details);
-      const latencyHeading = append(details, heading);
-      latencyHeading.textContent = t('statsP95');
-      const latencyGrid = append(details, { display: 'grid', 'grid-template-columns': 'minmax(0, 1fr) max-content max-content',
-        'column-gap': '10px', 'align-items': 'baseline' });
-      const numeric = { 'text-align': 'right', 'white-space': 'nowrap' };
+      const outputCounts = wrap(outputStage);
+      const outputDrops = append(outputCounts, muted);
+      const outputMisses = append(outputCounts, muted);
+      const mseRow = wrap(outputStage);
+      const mseWaits = append(mseRow, muted);
+      const mseLead = append(mseRow, muted);
+
+      const latencyStage = section(details, 'statsLatencyHeading');
       const latencies = new Map();
-      for (const key of ['statsDisplayLatency', 'statsDispatch', 'statsCaptureSync', 'statsCopyCall', 'statsReadback', 'statsUpload', 'statsHostInput', 'statsVfg', 'statsEncode',
-        'statsHostOutput', 'statsDownload', 'statsAppend']) {
-        append(latencyGrid).textContent = t(key);
-        latencies.set(key, { value: append(latencyGrid, numeric), count: append(latencyGrid, numeric) });
+      const latencyItem = (row, key) => {
+        const item = append(row, { display: 'flex', gap: '4px', 'align-items': 'baseline' });
+        append(item).textContent = t(key);
+        latencies.set(key, { value: append(item, { 'white-space': 'nowrap' }),
+          count: append(item, { ...muted, 'white-space': 'nowrap' }) });
+      };
+      latencyItem(latencyStage, 'statsDisplayLatency');
+      for (const [title, keys] of [
+        ['statsCaptureStage', ['statsReadback', 'statsUpload']],
+        ['statsHostStage', ['statsHostInput', 'statsVfg', 'statsEncode', 'statsHostOutput']],
+        ['statsDeliveryStage', ['statsDownload', 'statsAppend', 'statsAfterAppend']],
+      ]) {
+        const row = wrap(latencyStage);
+        append(row, emphasis).textContent = t(title);
+        for (const key of keys) latencyItem(row, key);
       }
-      const sparseNote = append(details);
+      const sparseNote = append(latencyStage, muted);
       sparseNote.textContent = t('statsSparseNote');
-      const pipeline = append(statsPanel, { 'margin-top': '6px' });
-      return { picture, dimensions, sourceFps, windowLabel, rates, compositor, outputRate, outputDrops, outputMisses,
-        details, drops, coverage, latencies, sparseNote, pipeline };
+      return { sourceSummary, outputSummary, pictureNote, windowLabel, rates, uploadRates, compositor, outputRate,
+        outputDrops, outputMisses, mseWaits, mseLead, details, drops, coverage, inputFallback, latencies, sparseNote };
     }
 
     const sourcePlayingForStats = () => enabled() && video.isConnected && !video.ended && video.readyState >= 2;
     function updateDetailedPicture() {
-      detailedStats.picture.textContent = t(outputVisible ? 'statsEnhanced' : 'statsOriginal');
       detailedStats.pictureChanges = counters.outputVisibilityChanges;
+      detailedStats.pictureReason = statsPictureReason;
+      detailedStats.outputSummary.textContent = t('statsOutputSummary', '—', '');
+      detailedStats.pictureNote.textContent = outputVisible ? t('statsOutputSampling') :
+        t('statsOriginalReason', t(statsPictureReason));
       detailedStats.compositor.textContent = t('statsCompositor', '—');
       detailedStats.outputRate.textContent = t('statsOutput', '—');
-      detailedStats.outputDrops.textContent = t('statsOutputDrops', '—');
       detailedStats.outputMisses.textContent = t('statsOutputMisses', '—');
     }
 
@@ -1073,12 +1103,9 @@
       statsPanel.style.setProperty('display', 'block', 'important');
       statsWindow = sourcePlayingForStats() ? statsSnapshot(performance.now()) : undefined;
       updateDetailedPicture();
-      detailedStats.dimensions.textContent = t('statsSourceDimensions', sourceWidth, sourceHeight);
-      detailedStats.sourceFps.textContent = t('statsSourceFps', '—');
+      detailedStats.sourceSummary.textContent = t('statsSourceSummary', sourceWidth, sourceHeight, '—');
       detailedStats.windowLabel.textContent = t(statsWindow ? 'statsCollecting' : 'statsWaiting');
-      for (const { label, node } of detailedStats.rates.values()) node.textContent = t(label, '—');
       detailedStats.details.style.setProperty('display', 'none', 'important');
-      detailedStats.pipeline.textContent = t('statsPipeline', '—');
     }
 
     function setStatsMode(mode) {
@@ -1106,6 +1133,7 @@
         checkGeometry = true;
       }
       statsPanel.style.setProperty('padding', mode === 'compact' ? '3px 7px' : '7px 9px', 'important');
+      statsPanel.style.setProperty('width', mode === 'compact' ? 'max-content' : '520px', 'important');
       statsPanel.style.setProperty('white-space', mode === 'compact' ? 'nowrap' : 'normal', 'important');
       statsPanel.style.setProperty('font', mode === 'compact' ? '12px/1.45 ui-monospace, Consolas, monospace' : '12px/1.45 system-ui, sans-serif', 'important');
       statsPanel.style.setProperty('font-variant-numeric', 'tabular-nums', 'important');
@@ -1130,14 +1158,13 @@
       const first = cadence?.[0], last = cadence?.at(-1);
       const sourceFps = last?.mediaTime > first?.mediaTime ?
         Math.round((last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime)) : '—';
-      let key = 'statsCompactFps', outputFps = '—';
+      let outputFps = '—';
       if (outputVisible && samePicture) {
         const submitted = hasOutputOrdinals();
         const counter = submitted ? 'compositorSubmitted' : 'drawn';
         outputFps = Math.round((counters[counter] - statsWindow[counter]) * 1000 / elapsed);
-        key = submitted ? 'statsCompactCompositor' : 'statsCompactCallbacks';
       }
-      const label = t(key, sourceFps, outputFps);
+      const label = t('statsCompactFps', sourceFps, outputFps);
       if (statsPanel.textContent !== label) statsPanel.textContent = label;
       if (!statsWindow) statsPanel.style.setProperty('display', 'block', 'important');
       statsWindow = outputStatsSnapshot(now);
@@ -1148,7 +1175,8 @@
         if (statsWindow) restartStatsWindow();
         return;
       }
-      if (detailedStats.pictureChanges !== counters.outputVisibilityChanges) updateDetailedPicture();
+      if (detailedStats.pictureChanges !== counters.outputVisibilityChanges ||
+          (!outputVisible && detailedStats.pictureReason !== statsPictureReason)) updateDetailedPicture();
       if (!output || !profile) return;
       if (!statsWindow) return restartStatsWindow();
       if (now - statsWindow.at < 1000) return;
@@ -1159,7 +1187,7 @@
       const since = now - 5000;
       const recent = (rows, time = 'at') => rows.filter(row => row.epoch === epoch && row[time] >= since);
       let sparse = false;
-      const latency = (key, rows, sample, unit = 'frame', estimated = false) => {
+      const latency = (key, rows, sample, estimated = false) => {
         const values = rows.map(sample).filter(value => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
         const size = values.length;
         const p95 = values[Math.ceil(size * .95) - 1];
@@ -1167,58 +1195,62 @@
         const { value, count } = detailedStats.latencies.get(key);
         const milliseconds = !estimated && p95 > 0 && p95 < .1 ? '<0.1' : p95?.toFixed(1);
         value.textContent = size ? `${estimated ? '≈' : ''}${milliseconds}` : '—';
-        const unitKey = unit === 'frame' ? (size === 1 ? 'statsOneFrame' : 'statsFrames') : (size === 1 ? 'statsOneGroup' : 'statsGroups');
-        count.textContent = size ? `${few ? '* ' : ''}${t(unitKey, size)}` : '—';
+        count.textContent = size ? `(${size})${few ? '*' : ''}` : '';
         sparse ||= few;
       };
-      const source = recent(profile.source);
       const capture = recent(profile.capture, 'sentAt');
       const transport = recent(profile.transport).filter(row => row.first);
       const presented = recent(profile.mse);
       const ids = new Set(transport.map(row => row.packetId));
       const host = profile.serverSends.filter(([packetId]) => ids.has(packetId));
       const latest = capture.at(-1);
-      const input = latest?.format === 'NV12' ? t(latest.sharedReadback ? 'statsSharedNv12' : 'statsRegularNv12') : latest?.format;
       const cadence = sourceCadences.get(video);
       const first = cadence?.find(row => row.at >= Math.max(statsEpochAt, since)), last = cadence?.at(-1);
       const sourceFps = last?.mediaTime > first?.mediaTime ?
-        `${((last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime)).toFixed(1)} FPS` : '—';
-      detailedStats.sourceFps.textContent = t('statsSourceFps', sourceFps);
-      detailedStats.windowLabel.textContent = t('statsRecent', elapsed.toFixed(1));
+        ((last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime)).toFixed(1) : '—';
+      detailedStats.sourceSummary.textContent = t('statsSourceSummary', sourceWidth, sourceHeight, sourceFps);
+      detailedStats.windowLabel.textContent = t('statsWindowDuration', elapsed.toFixed(1));
       for (const [key, { label, node }] of detailedStats.rates) {
         const unknown = key === 'sourceSubmitted' && (lastSourceNumber === undefined || change('sourceUnknownOrdinals'));
         node.textContent = t(label, unknown ? '—' : fps(key));
       }
+      detailedStats.uploadRates.textContent = t('statsUploadRates', fps('sent'), fps('accepted'));
       const enhanced = outputVisible && !change('outputVisibilityChanges');
       const submitted = enhanced && hasOutputOrdinals();
+      if (enhanced) {
+        const basis = t(submitted ? 'statsCompositorBasis' : 'statsCallbackBasis');
+        const reason = change('outputOrdinalBreaks') ? outputOrdinalIssue : 'statsOrdinalBaseline';
+        detailedStats.outputSummary.textContent = t('statsOutputSummary', fps(submitted ? 'compositorSubmitted' : 'drawn'), basis);
+        detailedStats.pictureNote.textContent = submitted ? '' : t(reason);
+      }
       detailedStats.compositor.textContent = t('statsCompositor', submitted ? fps('compositorSubmitted') : '—');
       detailedStats.outputRate.textContent = t('statsOutput', enhanced ? fps('drawn') : '—');
       detailedStats.outputMisses.textContent = t('statsOutputMisses', submitted ? change('outputCallbackMisses') : '—');
       const outputDrops = change('outputDrops');
       detailedStats.outputDrops.textContent = t('statsOutputDrops', outputDrops >= 0 ? outputDrops : '—');
+      const waits = change('waits');
+      detailedStats.mseWaits.textContent = t('statsMseWaits', waits >= 0 ? waits : '—');
+      detailedStats.mseLead.textContent = t('statsMseLead', Number.isFinite(current.leadMs) ? current.leadMs.toFixed(0) : '—');
       const sourceDrops = change('sourceDrops');
-      const drops = [change('sourceUnknownOrdinals') ? '—' : change('callbackMisses'), change('queueDrops'),
-        sourceDrops >= 0 ? sourceDrops : '—', change('sourceDuplicatePts'), change('sourceGateFiltered')];
+      const drops = [change('sourceUnknownOrdinals') ? '—' : change('callbackMisses'),
+        sourceDrops >= 0 ? sourceDrops : '—', change('queueDrops')];
       const summary = recentPipeline(now);
-      detailedStats.coverage.textContent = t('statsCoverage', ((summary.until - summary.from) / 1000).toFixed(1),
-        summary.sourceCallbackFps?.toFixed(1) ?? '—', summary.captureCoverage === null ? '—' : (summary.captureCoverage * 100).toFixed(1) + '%');
+      detailedStats.coverage.textContent = t('statsCaptureCoverage', ((summary.until - summary.from) / 1000).toFixed(1),
+        summary.captureCoverage === null ? '—' : (summary.captureCoverage * 100).toFixed(1) + '%');
       detailedStats.drops.forEach(([key, node], index) => { node.textContent = t(key, drops[index]); });
+      detailedStats.inputFallback.textContent = latest?.rgbaReason ? t('statsInputFallback', t('rgba_' + latest.rgbaReason)) : '';
       latency('statsDisplayLatency', presented, row => row.captureToDisplayMs);
-      latency('statsDispatch', source, row => row.dispatchMs);
-      latency('statsCaptureSync', source, row => row.syncMs);
-      latency('statsCopyCall', capture, row => row.copyCallMs);
       latency('statsReadback', capture, row => row.copyMs);
-      latency('statsUpload', transport, row => row.hostReceivedAt - row.uploadSocketAt, 'frame', true);
+      latency('statsUpload', transport, row => row.hostReceivedAt - row.uploadSocketAt, true);
       latency('statsHostInput', host, row => row[3]);
       latency('statsVfg', transport, row => row.vfgMs);
-      latency('statsEncode', transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0), 'group');
-      latency('statsHostOutput', transport, row => row.backendQueueMs, 'group');
-      latency('statsDownload', transport, row => row.receiveSocketAt - row.hostSendAt, 'group', true);
-      latency('statsAppend', recent(profile.appends), row => row.at - row.receivedAt, 'group');
+      latency('statsEncode', transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0));
+      latency('statsHostOutput', transport, row => row.backendQueueMs);
+      latency('statsDownload', transport, row => row.receiveSocketAt - row.hostSendAt, true);
+      latency('statsAppend', recent(profile.appends), row => row.at - row.receivedAt);
+      latency('statsAfterAppend', presented, row => row.appendToDisplayMs);
       detailedStats.sparseNote.style.setProperty('display', sparse ? 'block' : 'none', 'important');
       detailedStats.details.style.setProperty('display', 'block', 'important');
-      const format = latest?.rgbaReason ? 'RGBA (' + t('rgba_' + latest.rgbaReason) + ')' : input;
-      detailedStats.pipeline.textContent = t('statsPipeline', format ?? '—');
       statsWindow = current;
     }
 
@@ -1265,7 +1297,7 @@
       return failure;
     }
 
-    function reset() {
+    function reset(reason) {
       epoch++;
       sharedProbe = undefined;
       clearWaitingInput();
@@ -1276,7 +1308,7 @@
       lastSourcePts = lastSourceNumber = lastOutputNumber = nextOutputTick = undefined;
       resetPipelineWindow();
       output?.reset();
-      show(false);
+      show(false, reason);
       restartStatsWindow();
     }
 
@@ -1292,7 +1324,7 @@
       generation++;
       resetSharedReadback();
       configuring = true;
-      reset();
+      reset(generation > 1 ? 'statsOutputReconfiguring' : undefined);
       clearIntervals();
       checkGeometry = true;
       delete outputVideo.dataset.ready;
@@ -1468,7 +1500,7 @@
         allowedSample = sample;
         return true;
       }
-      if (eligibility.waiting) show(false);
+      if (eligibility.waiting) show(false, 'statsOutputSourceWaiting');
       else stop(eligibility.reason);
       return false;
     }
@@ -1921,7 +1953,7 @@
           (!enabled() && !(outputVisible && video.paused && !document.hidden))) return;
       if (checkGeometry || now - lastGeometryCheck > 250) updateGeometry(now);
       if (!usable) return show(false);
-      if (outputVisible && lastDrawn !== undefined && now - lastDrawn > 120) show(false);
+      if (outputVisible && lastDrawn !== undefined && now - lastDrawn > 120) show(false, 'statsOutputStalled');
     }
 
     stream.onopen = configure;
@@ -1966,6 +1998,7 @@
             if (!valid || (lastOutputNumber !== undefined && ordinal <= lastOutputNumber)) {
               // Do not bridge an unknown interval or count a reset as a missed callback.
               outputOrdinalBreaks++;
+              outputOrdinalIssue = valid ? 'statsOrdinalReset' : 'statsOrdinalInvalid';
               lastOutputNumber = undefined;
             } else if (entry || lastOutputNumber !== undefined) {
               const distance = lastOutputNumber === undefined ? 1 : ordinal - lastOutputNumber;
@@ -2097,13 +2130,14 @@
     const events = { signal: listeners.signal };
     const invalidateGeometry = () => { checkGeometry = true; };
     const resizeObserver = new ResizeObserver(invalidateGeometry);
+    const playbackResetReasons = { seeking: 'statsOutputSeeking', seeked: 'statsOutputSeeking', waiting: 'statsOutputSourceWaiting' };
     function bindVideo() {
       allowedSample = undefined;
       resetSharedReadback();
       videoListeners = new AbortController();
       const scoped = { signal: videoListeners.signal };
       for (const event of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'emptied', 'waiting', 'ratechange', 'enterpictureinpicture', 'leavepictureinpicture']) {
-        video.addEventListener(event, reset, scoped);
+        video.addEventListener(event, () => reset(playbackResetReasons[event]), scoped);
       }
       video.addEventListener('emptied', resetSharedReadback, scoped);
       video.addEventListener('encrypted', () => stop(t('sourceProtectedStop')), scoped);
@@ -2151,7 +2185,7 @@
     outputVideo.addEventListener('webvfg-profile', () => { debugProfiling = true; updateProfiling(); }, events);
     outputVideo.addEventListener('webvfg-profile-stop', () => { debugProfiling = false; updateProfiling(); }, events);
     document.addEventListener('fullscreenchange', syncPresentation, events);
-    document.addEventListener('visibilitychange', reset, events);
+    document.addEventListener('visibilitychange', () => reset(), events);
     window.addEventListener('pagehide', () => stop(), events);
     setStatsMode(connection.statsMode);
     animationTicket = requestAnimationFrame(render);

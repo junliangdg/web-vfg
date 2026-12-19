@@ -2,26 +2,39 @@ const { t, LocalizedError, userMessage } = globalThis.webVfgI18n;
 document.documentElement.lang = t('languageTag');
 for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
 
-const startButton = document.querySelector('#start');
-const restoreButton = document.querySelector('#restore');
+const autoEnhance = document.querySelector('#auto-enhance');
+const playbackButton = document.querySelector('#playback-action');
 const statusText = document.querySelector('#status');
 const loopbackSettings = document.querySelector('#loopback-settings');
 const stats = document.querySelector('#stats');
+const statsChoices = stats.querySelectorAll('input');
 const boost = document.querySelector('#gpu-boost');
-const enabledState = document.querySelector('#enabled-state');
 const limitsFieldset = document.querySelector('#source-limits');
-const limitSelects = limitsFieldset.querySelectorAll('select');
+const limits = Array.from(limitsFieldset.querySelectorAll('.limit'), row => ({
+  slider: row.querySelector('input'),
+  output: row.querySelector('output'),
+  ticks: Array.from(row.querySelectorAll('[data-value]')),
+  previewing: false,
+}));
 let tab;
 let selection;
 let active;
-let enabled = false;
+let enabled;
 let sourceLimits;
 let statsMode;
 let gpuBoost;
 let busy = false;
 let refreshId = 0;
 let actionError;
+let refreshError;
 const popupId = crypto.randomUUID();
+const playbackLabels = {
+  embedded: 'popupAuthorizeEmbedded',
+  loopback: 'popupAuthorizeLoopback',
+  retry: 'popupRetryVideo',
+  switch: 'popupSwitchVideo',
+  site: 'popupEnableSite',
+};
 
 async function request(message) {
   const result = await chrome.runtime.sendMessage(message);
@@ -29,38 +42,73 @@ async function request(message) {
   return result;
 }
 
+function renderLimit({ slider, output, ticks }) {
+  const index = slider.valueAsNumber;
+  const label = ticks[index].textContent;
+  if (output.textContent === label) return;
+  slider.setAttribute('aria-valuetext', label);
+  slider.style.setProperty('--progress', `${100 * index / (ticks.length - 1)}%`);
+  output.textContent = label;
+  ticks.forEach((tick, step) => tick.toggleAttribute('data-current', step === index));
+}
+
+function syncLimit(limit) {
+  const index = limit.ticks.findIndex(tick => Number(tick.dataset.value) === sourceLimits[limit.slider.name]);
+  if (limit.slider.valueAsNumber !== index) limit.slider.valueAsNumber = index;
+  renderLimit(limit);
+}
+
+function canFollowTab() {
+  return /^https?:/.test(tab.url || '');
+}
+
+function playbackAction(switching) {
+  if (selection?.embeddedSite) return 'embedded';
+  if (selection?.loopback) return selection.loopback.state === 'prompt' ? 'loopback' : undefined;
+  if (selection?.corsFailed || selection?.startFailed) return 'retry';
+  if (selection?.canStart || selection?.corsRetry) {
+    if (switching) return 'switch';
+    if (!active.following) return 'site';
+  }
+}
+
 function render() {
   const currentTab = active?.owner?.startsWith(`${tab.id}:`);
   const currentDocument = active?.owner === `${tab.id}:${selection?.documentId}`;
   const switching = active?.state !== 'idle' && active?.sessionId && !currentDocument;
-  const askLoopback = selection?.loopback?.state === 'prompt';
-  const canRetry = selection?.corsFailed || selection?.startFailed;
-  const canEnhance = selection?.canStart || selection?.corsRetry || canRetry;
-  enabledState.textContent = enabled ? t('popupAutoEnabled') : t('popupAutoDisabled');
+  autoEnhance.disabled = busy || enabled === undefined;
   limitsFieldset.disabled = busy || !sourceLimits;
   stats.disabled = busy || statsMode === undefined;
   boost.disabled = busy || gpuBoost === undefined;
-  if (!busy) boost.checked = gpuBoost === true;
-  if (!busy) stats.value = statsMode ?? 'off';
-  if (sourceLimits && !busy) {
-    for (const select of limitSelects) select.value = sourceLimits[select.name];
+  if (!busy) {
+    autoEnhance.checked = enabled === true;
+    boost.checked = gpuBoost === true;
+    for (const choice of statsChoices) choice.checked = choice.value === statsMode;
+    if (sourceLimits) {
+      for (const limit of limits) {
+        if (!limit.previewing) syncLimit(limit);
+      }
+    }
   }
-  startButton.textContent = selection?.embeddedSite ? t('popupAuthorizeEmbedded') :
-    askLoopback ? t('popupEnhanceVideo') : switching && canEnhance ? t('popupSwitchVideo') :
-      canRetry ? t('popupRetryVideo') : canEnhance ? t('popupEnhanceVideo') : t('popupAutoEnhance');
-  startButton.disabled = busy || !active || !/^https?:/.test(tab.url || '') || currentDocument ||
-    (active.following && !selection?.embeddedSite && !askLoopback && !canEnhance) ||
-    active.loopbackPending || active.state === 'stopping';
-  restoreButton.disabled = busy || !(enabled || selection?.canStop || currentTab);
-  loopbackSettings.hidden = !selection?.loopback?.settingsSite;
+  const canAct = enabled && canFollowTab() && !currentDocument && active && !active.loopbackPending && active.state !== 'stopping';
+  const action = canAct ? playbackAction(switching) : undefined;
+  playbackButton.hidden = !action;
+  playbackButton.disabled = busy || !action;
+  playbackButton.dataset.action = action ?? '';
+  if (action) {
+    const label = t(playbackLabels[action]);
+    if (playbackButton.textContent !== label) playbackButton.textContent = label;
+  }
+  loopbackSettings.hidden = !(canAct && selection?.loopback?.settingsSite);
   loopbackSettings.disabled = busy;
-  statusText.textContent = actionError || (active?.loopbackPending ?
+  const followStatus = enabled && ((active?.loopbackPending ?
     t('popupWaitingLoopback') : selection?.loopback?.status) ||
     (selection?.embeddedSite && t('popupEmbeddedDetected')) ||
-    (active?.following && !currentDocument ? active.followStatus : switching ?
-    currentTab ? t('popupPlayerChanged') :
-      t('popupAnotherTab') :
-    selection?.status || t('popupNoReadableVideo'));
+    (action === 'switch' && t(currentTab ? 'popupPlayerChanged' : 'popupAnotherTab')) ||
+    (active?.following && !currentDocument && active.followStatus));
+  const status = actionError || refreshError || followStatus || selection?.status || t('popupNoReadableVideo');
+  statusText.dataset.error = String(!!(actionError || refreshError));
+  if (statusText.textContent !== status) statusText.textContent = status;
 }
 
 async function refresh() {
@@ -79,20 +127,21 @@ async function refresh() {
     statsMode = active.statsMode;
     gpuBoost = active.gpuBoost;
   }
+  refreshError = active?.unavailable || (backend.status === 'rejected' ?
+    userMessage(backend.reason, 'popupWorkerUnavailable') :
+    page.status === 'rejected' ? t('popupPageRestricted') : undefined);
   render();
-  if (backend.status === 'rejected' || active?.unavailable || page.status === 'rejected') {
-    statusText.textContent = actionError || active?.unavailable ||
-      (backend.status === 'rejected' ? userMessage(backend.reason, 'popupWorkerUnavailable') : t('popupPageRestricted'));
-  }
 }
 
 chrome.runtime.onMessage.addListener(message => {
   if (message.type === 'webvfg-refresh-popup' && message.tabId === tab?.id) void refresh();
 });
 
-async function run(action) {
+async function run(action, control) {
   if (busy) return;
+  const restoreFocus = control && document.activeElement === control;
   busy = true;
+  ++refreshId;
   actionError = undefined;
   render();
   try {
@@ -101,12 +150,25 @@ async function run(action) {
     actionError = userMessage(error, 'popupActionFailed');
   } finally {
     busy = false;
+    render();
+    if (restoreFocus && document.activeElement === document.body) control.focus();
     await refresh();
   }
 }
 
-startButton.addEventListener('click', () => run(async () => {
-  if (active?.following && selection?.mediaPatchSite && !selection.loopback) {
+autoEnhance.addEventListener('change', () => run(async () => {
+  if (autoEnhance.checked) {
+    await request({ type: 'follow', tabId: canFollowTab() ? tab.id : undefined });
+    enabled = true;
+  } else {
+    await request({ type: 'stop' });
+    enabled = false;
+  }
+}, autoEnhance));
+
+playbackButton.addEventListener('click', () => run(async () => {
+  const { action } = playbackButton.dataset;
+  if (action === 'retry' && active?.following && selection?.mediaPatchSite) {
     const { origin, documentId, mediaPatchSite, patchVideo } = selection;
     const { protocol, hostname } = new URL(origin);
     const origins = [...new Set([`${protocol}//${hostname}/*`, mediaPatchSite])];
@@ -117,9 +179,8 @@ startButton.addEventListener('click', () => run(async () => {
     return;
   }
   const { protocol, hostname } = new URL(tab.url);
-  const embedded = selection?.embeddedSite;
-  const needsSiteAccess = embedded || (!selection?.loopback &&
-    (selection?.canStart || selection?.corsRetry || selection?.corsFailed || selection?.startFailed));
+  const embedded = action === 'embedded' ? selection.embeddedSite : undefined;
+  const needsSiteAccess = action !== 'loopback';
   const follow = request({ type: 'follow', tabId: tab.id, requestLoopback: true, embeddedSite: embedded });
   if (needsSiteAccess) {
     // Chrome may close this popup while it asks for access to the site.
@@ -129,11 +190,7 @@ startButton.addEventListener('click', () => run(async () => {
     if (embedded && !allowed) throw new LocalizedError(t('popupEmbeddedPermissionDenied'));
   }
   if ((await follow).loopbackPending) window.close();
-}));
-
-restoreButton.addEventListener('click', () => run(async () => {
-  await request({ type: 'stop' });
-}));
+}, playbackButton));
 
 loopbackSettings.addEventListener('click', () => {
   const site = selection?.loopback?.settingsSite;
@@ -142,15 +199,31 @@ loopbackSettings.addEventListener('click', () => {
 
 boost.addEventListener('change', () => run(async () => {
   ({ gpuBoost } = await request({ type: 'gpu-boost', gpuBoost: boost.checked }));
-}));
+}, boost));
 
-stats.addEventListener('change', () => run(async () => {
-  ({ statsMode } = await request({ type: 'stats', mode: stats.value }));
-}));
+stats.addEventListener('change', ({ target }) => run(async () => {
+  ({ statsMode } = await request({ type: 'stats', mode: target.value }));
+}, target));
 
-limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
-  ({ sourceLimits } = await request({ type: 'source-limits', [target.name]: Number(target.value) }));
-}));
+for (const limit of limits) {
+  const { slider, ticks } = limit;
+  slider.addEventListener('input', () => {
+    limit.previewing = true;
+    renderLimit(limit);
+  });
+  slider.addEventListener('pointercancel', () => {
+    limit.previewing = false;
+    if (!busy && sourceLimits) syncLimit(limit);
+  });
+  slider.addEventListener('change', () => {
+    limit.previewing = false;
+    const value = Number(ticks[slider.valueAsNumber].dataset.value);
+    if (value === sourceLimits[slider.name]) return;
+    return run(async () => {
+      ({ sourceLimits } = await request({ type: 'source-limits', [slider.name]: value }));
+    }, slider);
+  });
+}
 
 (async () => {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -163,4 +236,7 @@ limitsFieldset.addEventListener('change', ({ target }) => run(async () => {
   render();
   await refresh();
   setInterval(refresh, 1600);
-})().catch(error => { statusText.textContent = userMessage(error, 'popupActionFailed'); });
+})().catch(error => {
+  statusText.dataset.error = 'true';
+  statusText.textContent = userMessage(error, 'popupActionFailed');
+});

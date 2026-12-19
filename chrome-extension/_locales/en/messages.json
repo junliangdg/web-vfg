@@ -506,20 +506,16 @@
     "message": "The operation failed. Reopen the extension and try again."
   },
   "popupAnotherTab": {
-    "message": "Another tab is being enhanced. Enhancement will switch when this video is detected."
+    "message": "Another tab is being enhanced. You can switch to this video."
   },
   "popupAuthorizeEmbedded": {
     "message": "Allow embedded video detection"
   },
-  "popupAutoDisabled": {
-    "message": "Automatic enhancement is off"
-  },
-  "popupAutoEnabled": {
-    "message": "Automatic enhancement is on"
-  },
+  "popupAuthorizeLoopback": { "message": "Allow local connection" },
   "popupAutoEnhance": {
-    "message": "Find and enhance video"
+    "message": "Automatic enhancement"
   },
+  "popupAutoEnhanceHint": { "message": "Turn off to restore the original video." },
   "popupCdnPermissionDenied": {
     "message": "Access to the video CDN was denied. The original video keeps playing."
   },
@@ -529,17 +525,12 @@
   "popupEmbeddedPermissionDenied": {
     "message": "Access to the embedded player’s site was denied. The original video keeps playing."
   },
-  "popupEnhanceVideo": {
-    "message": "Enhance this video"
-  },
+  "popupEnableSite": { "message": "Enable on this site" },
   "popupFindingVideo": {
     "message": "Looking for HTML video…"
   },
   "popupFrameRateLimit": {
     "message": "Max source frame rate"
-  },
-  "popupLoadingSettings": {
-    "message": "Loading settings…"
   },
   "popupNoReadableVideo": {
     "message": "No readable video was found on this page."
@@ -553,14 +544,12 @@
   "popupPageRestricted": {
     "message": "Chrome does not allow video capture on this page."
   },
+  "popupPlayback": { "message": "Playback" },
   "popupPlayerChanged": {
     "message": "The player changed. You can switch to the current video."
   },
   "popupResolutionLimit": {
     "message": "Max source resolution"
-  },
-  "popupRestoreVideo": {
-    "message": "Turn off and restore video"
   },
   "popupRetryVideo": {
     "message": "Retry enhancement"
@@ -568,6 +557,7 @@
   "popupSourceLimits": {
     "message": "Source limits"
   },
+  "popupSourceLimitsHint": { "message": "Videos above either limit play without enhancement." },
   "popupStatsCompact": { "message": "Compact FPS" },
   "popupStatsDetailed": { "message": "Detailed diagnostics" },
   "popupGpuBoost": { "message": "GPU Boost" },
@@ -901,9 +891,9 @@
       "value": { "content": "$1" }
     }
   },
-  "statsAppend": { "message": "Fragment receipt → MSE appended" },
+  "statsAppend": { "message": "MSE append" },
   "statsCallbackMisses": {
-    "message": "Missed source callbacks $value$",
+    "message": "Missed callbacks $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -922,17 +912,9 @@
       "output": { "content": "$2" }
     }
   },
-  "statsCompactCompositor": {
-    "message": "$source$ → $output$ FPS · Compositor",
-    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
-  },
-  "statsCompactCallbacks": {
-    "message": "$source$ → $output$ FPS · Callbacks",
-    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
-  },
-  "statsDisplayLatency": { "message": "Capture → Chrome expected display" },
-  "statsDownload": { "message": "Host send start → Chrome receipt" },
-  "statsEncode": { "message": "Color conversion + encode total" },
+  "statsDisplayLatency": { "message": "Capture → expected display" },
+  "statsDownload": { "message": "Download" },
+  "statsEncode": { "message": "Convert + encode" },
   "statsEnhanced": { "message": "Enhanced video" },
   "statsFrames": {
     "message": "$value$ frames",
@@ -946,8 +928,8 @@
       "value": { "content": "$1" }
     }
   },
-  "statsHostInput": { "message": "Host receipt → shared slot write start" },
-  "statsHostOutput": { "message": "Mux complete → Host send start" },
+  "statsHostInput": { "message": "Input queue" },
+  "statsHostOutput": { "message": "Output queue" },
   "statsOneFrame": {
     "message": "$value$ frame",
     "placeholders": {
@@ -962,17 +944,17 @@
   },
   "statsOriginal": { "message": "Original video" },
   "statsOutput": {
-    "message": "Valid output callbacks $value$",
+    "message": "Valid callbacks $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
   },
   "statsOutputMisses": {
-    "message": "Missed output callbacks $value$",
+    "message": "Output misses $value$",
     "placeholders": { "value": { "content": "$1" } }
   },
   "statsOutputDrops": {
-    "message": "Chrome output drops $value$",
+    "message": "Chrome drops $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -984,7 +966,7 @@
       "value": { "content": "$1" }
     }
   },
-  "statsReadback": { "message": "Sent-frame readback" },
+  "statsReadback": { "message": "Readback" },
   "statsRecent": {
     "message": "Last $value$ s · rates in FPS · counts in frames",
     "placeholders": {
@@ -1014,13 +996,13 @@
   "rgba_matrix": { "message": "Unsupported matrix" },
   "rgba_primaries": { "message": "Unsupported primaries" },
   "statsSourceCallbacks": {
-    "message": "Source callbacks $value$",
+    "message": "Callbacks $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
   },
   "statsReceived": {
-    "message": "Generated frames received $value$",
+    "message": "Received $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -1032,7 +1014,7 @@
     }
   },
   "statsCompositor": {
-    "message": "Output compositor submissions $value$",
+    "message": "Compositor submissions $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -1058,9 +1040,63 @@
     }
   },
   "statsSparseNote": { "message": "* <20 samples" },
-  "statsUpload": { "message": "Upload submission → Host receipt" },
+  "statsUpload": { "message": "Upload" },
   "statsVfg": { "message": "GPU upload + VFG" },
   "statsWaiting": { "message": "Waiting for source playback…" },
+  "statsAfterAppend": { "message": "Append → expected display" },
+  "statsCallbackBasis": { "message": " (valid callbacks)" },
+  "statsCaptureCoverage": {
+    "message": "Capture coverage $coverage$ · $seconds$ s",
+    "placeholders": { "seconds": { "content": "$1" }, "coverage": { "content": "$2" } }
+  },
+  "statsCaptureStage": { "message": "Input" },
+  "statsCompositorBasis": { "message": " (compositor)" },
+  "statsDeliveryStage": { "message": "Playback" },
+  "statsHostStage": { "message": "Host" },
+  "statsInputFallback": {
+    "message": "RGBA fallback ($reason$)",
+    "placeholders": { "reason": { "content": "$1" } }
+  },
+  "statsInputStage": { "message": "Source and upload" },
+  "statsMseLead": {
+    "message": "Buffer lead $value$ ms",
+    "placeholders": { "value": { "content": "$1" } }
+  },
+  "statsMseWaits": {
+    "message": "MSE waits $value$",
+    "placeholders": { "value": { "content": "$1" } }
+  },
+  "statsOrdinalBaseline": { "message": "No presentation sequence baseline at the start of this window." },
+  "statsOrdinalInvalid": { "message": "Presentation sequence numbers are missing or invalid." },
+  "statsOrdinalReset": { "message": "Presentation sequence numbers repeated or went backwards." },
+  "statsOriginalReason": {
+    "message": "Original video · $reason$",
+    "placeholders": { "reason": { "content": "$1" } }
+  },
+  "statsOutputReconfiguring": { "message": "Reconfiguring enhancement" },
+  "statsOutputSampling": { "message": "Sampling enhanced playback…" },
+  "statsOutputSeeking": { "message": "Waiting for enhanced playback after seeking" },
+  "statsOutputSourceWaiting": { "message": "Waiting for source video to resume" },
+  "statsOutputStage": { "message": "Enhanced playback" },
+  "statsOutputStalled": { "message": "Enhanced frames stopped arriving" },
+  "statsOutputSummary": {
+    "message": "→ Enhanced $rate$ FPS$basis$",
+    "placeholders": { "rate": { "content": "$1" }, "basis": { "content": "$2" } }
+  },
+  "statsSourceSummary": {
+    "message": "Source $width$×$height$ · $rate$ FPS",
+    "placeholders": { "width": { "content": "$1" }, "height": { "content": "$2" }, "rate": { "content": "$3" } }
+  },
+  "statsWaitingOutput": { "message": "Waiting for enhanced frames" },
+  "statsWindowDuration": {
+    "message": "Last $value$ s · rates per second",
+    "placeholders": { "value": { "content": "$1" } }
+  },
+  "statsLatencyHeading": { "message": "Latency P95 (ms) · samples in parentheses · last 5 s" },
+  "statsUploadRates": {
+    "message": "Sent $sent$ → Host ACK $accepted$ groups/s",
+    "placeholders": { "sent": { "content": "$1" }, "accepted": { "content": "$2" } }
+  },
   "uploadSocketLabel": {
     "message": "Source upload"
   },

@@ -365,24 +365,31 @@ ${marker}`);
   const [width, height] = (await snapshot()).size;
   const resolution = Math.max(Math.max(width, height) * 9 / 16, Math.min(width, height));
   for (const [name, minimum] of [['resolution', resolution], ['frameRate', sourceFps]]) {
-    const selector = JSON.stringify(`#source-limits select[name="${name}"]`);
+    const selector = JSON.stringify(`#source-limits input[name="${name}"]`);
     const value = await until(() => evaluate(menu, `(() => {
-      const select = document.querySelector(${selector});
-      if (!select || select.matches(':disabled')) return;
-      const option = [...select.options].find(option => Number(option.value) >= Math.max(Number(select.value), ${minimum}));
-      if (!option) throw Error('The sample exceeds the supported source limits.');
-      if (select.value !== option.value) {
-        select.value = option.value;
-        select.dispatchEvent(new Event('change', { bubbles: true }));
+      const slider = document.querySelector(${selector});
+      if (!slider || slider.matches(':disabled')) return;
+      const steps = [...slider.closest('.limit').querySelectorAll('[data-value]')].map(tick => Number(tick.dataset.value));
+      const index = steps.findIndex(step => step >= Math.max(steps[slider.valueAsNumber], ${minimum}));
+      if (index === -1) throw Error('The sample exceeds the supported source limits.');
+      if (slider.valueAsNumber !== index) {
+        slider.valueAsNumber = index;
+        slider.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      return option.value;
+      return steps[index];
     })()`), `${name} options`);
-    await until(() => evaluate(menu, `document.querySelector(${selector} + ':not(:disabled)')?.value === ${JSON.stringify(value)}`), `saved ${name} threshold`);
+    await until(() => evaluate(menu, `document.querySelector(${selector} + ':not(:disabled)') &&
+      chrome.runtime.sendMessage({ type: 'preferences' }).then(result => result.sourceLimits.${name} === ${value})`), `saved ${name} threshold`);
   }
-  await until(() => evaluate(menu, "document.querySelector('#start')?.textContent === chrome.i18n.getMessage('popupEnhanceVideo') && !document.querySelector('#start').disabled"), 'enhance current video');
-  const selection = await evaluate(menu, `({ stats: document.querySelector('#stats')?.value })`);
+  await until(() => evaluate(menu, `(async () => {
+    const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const selection = await chrome.runtime.sendMessage({ type: 'inspect', tabId: currentTab.id });
+    return selection.canStart && !selection.loopback;
+  })()`), 'current video eligible for enhancement');
+  const selection = await evaluate(menu, `({ stats: document.querySelector('#stats input:checked')?.value })`);
   assert.deepEqual(selection, { stats: 'off' });
-  await click(menu, '#start');
+  assert.equal(await evaluate(menu, "document.querySelector('#auto-enhance').checked"), false);
+  await click(menu, '#auto-enhance');
   await command('Page.bringToFront', {}, session);
   const viewport = await evaluate(session, '[innerWidth, innerHeight]');
   await command('Input.dispatchMouseEvent', { type: 'mouseMoved', x: viewport[0] - 15, y: viewport[1] - 15 }, session);
@@ -496,7 +503,8 @@ ${marker}`);
   if (!youtube) assert.ok(hardwareTracks.some(track => ['h264', 'av1'].includes(track.codec)),
     'The H.264 or AV1 sample must use D3D11 hardware decode');
   const restore = await popup();
-  await click(restore, '#restore');
+  await until(() => evaluate(restore, "document.querySelector('#auto-enhance:enabled')?.checked"), 'automatic enhancement on');
+  await click(restore, '#auto-enhance');
   await command('Page.bringToFront', {}, session);
   await until(async () => {
     const state = await snapshot();

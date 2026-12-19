@@ -60,12 +60,13 @@ async function replay(events, player, mode) {
     const submitted = events[cursor - 1][5] - events[first - 1][5];
     const misses = submitted - callbacks;
     if (mode === 'compact') {
-      const expected = player === before ? callbacks + ' FPS' : submitted + ' FPS · 合成';
-      assert.equal(page.panel.textContent, '60 → ' + expected);
+      assert.equal(page.panel.textContent, '60 → ' + (player === before ? callbacks : submitted) + ' FPS');
     } else {
       const lines = page.panel.innerText.split('\n');
-      for (const label of ['增强合成提交 ' + submitted + '.0', '增强有效回调 ' + callbacks + '.0',
-        '回显回调漏采 ' + misses, 'Chrome 回显丢帧 0']) {
+      assert.equal(lines[0], '原视频 1280×720 · 60.0 FPS');
+      assert.equal(lines[1], '→ 增强 ' + submitted + '.0 FPS（合成提交）');
+      for (const label of ['合成提交 ' + submitted + '.0', '有效回调 ' + callbacks + '.0',
+        '回调漏采 ' + misses, 'Chrome 丢帧 0']) {
         assert.ok(lines.includes(label), page.panel.innerText);
       }
     }

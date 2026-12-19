@@ -1,52 +1,94 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<title data-i18n="extensionName">Web VFG</title>
-<style>
-  body { width: 310px; padding: 10px; font: 14px system-ui; }
-  label { display: block; }
-  #options { margin-bottom: 10px; }
-  #boost-option { margin-top: 12px; }
-  #gpu-boost { margin: 0 6px 0 0; vertical-align: middle; }
-  #boost-hint { display: block; margin: 3px 0 0 19px; color: #555; }
-  #source-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0 0 10px; }
-  select { display: block; width: 100%; margin-top: 4px; }
-  button { margin-right: 5px; }
-</style>
-<div id="options">
-  <p id="enabled-state" data-i18n="popupLoadingSettings"></p>
-  <fieldset id="source-limits" disabled>
-    <legend data-i18n="popupSourceLimits"></legend>
-    <label><span data-i18n="popupResolutionLimit"></span>
-      <select name="resolution">
-        <option value="720">720P</option>
-        <option value="1080">1080P</option>
-        <option value="1440">1440P</option>
-        <option value="2160">2160P</option>
-      </select>
+<head>
+  <meta charset="utf-8">
+  <title data-i18n="extensionName">Web VFG</title>
+  <link rel="icon" href="icons/icon-16.png">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="popup-header">
+    <div class="brand">
+      <img src="icons/icon-32.png" srcset="icons/icon-32.png 1x, icons/icon-48.png 1.5x, icons/icon-128.png 4x" width="32" height="32" alt="">
+      <h1>Web VFG</h1>
+    </div>
+    <label class="auto-option" for="auto-enhance">
+      <span>
+        <span id="auto-label" class="switch-label" data-i18n="popupAutoEnhance"></span>
+        <span id="auto-hint" class="hint" data-i18n="popupAutoEnhanceHint"></span>
+      </span>
+      <input id="auto-enhance" class="switch" type="checkbox" role="switch" aria-labelledby="auto-label" aria-describedby="auto-hint" disabled>
     </label>
-    <label><span data-i18n="popupFrameRateLimit"></span>
-      <select name="frameRate">
-        <option value="24">24 FPS</option>
-        <option value="30">30 FPS</option>
-        <option value="45">45 FPS</option>
-        <option value="60">60 FPS</option>
-      </select>
-    </label>
-  </fieldset>
-  <label><span data-i18n="popupVideoStats"></span>
-    <select id="stats" disabled>
-      <option value="off" data-i18n="popupStatsOff"></option>
-      <option value="compact" data-i18n="popupStatsCompact"></option>
-      <option value="detailed" data-i18n="popupStatsDetailed"></option>
-    </select>
-  </label>
-  <label id="boost-option"><input id="gpu-boost" type="checkbox" aria-describedby="boost-hint" disabled><span data-i18n="popupGpuBoost"></span></label>
-  <small id="boost-hint" data-i18n="popupGpuBoostHint"></small>
-</div>
-<button id="start" data-i18n="popupEnhanceVideo" disabled></button><button id="restore" data-i18n="popupRestoreVideo" disabled></button>
-<p id="status" data-i18n="popupFindingVideo" role="status"></p>
-<button id="loopback-settings" type="button" data-i18n="popupOpenSiteSettings" hidden></button>
-<script src="i18n.js"></script>
-<script src="popup.js"></script>
+  </header>
+
+  <main>
+    <section class="card playback" aria-labelledby="playback-heading">
+      <h2 id="playback-heading" data-i18n="popupPlayback"></h2>
+      <p id="status" data-i18n="popupFindingVideo" role="status"></p>
+      <button id="playback-action" class="primary" type="button" hidden disabled></button>
+      <button id="loopback-settings" class="settings-link" type="button" data-i18n="popupOpenSiteSettings" hidden></button>
+    </section>
+
+    <section class="card" aria-labelledby="limits-heading">
+      <h2 id="limits-heading" data-i18n="popupSourceLimits"></h2>
+      <p id="limits-hint" class="hint" data-i18n="popupSourceLimitsHint"></p>
+      <fieldset id="source-limits" aria-labelledby="limits-heading" aria-describedby="limits-hint" disabled>
+        <div class="limit">
+          <div class="range-heading">
+            <label for="resolution" data-i18n="popupResolutionLimit"></label>
+            <output for="resolution" aria-hidden="true">—</output>
+          </div>
+          <input id="resolution" name="resolution" type="range" min="0" max="3" step="1">
+          <div class="range-ticks" aria-hidden="true">
+            <span data-value="720">720p</span>
+            <span data-value="1080">1080p</span>
+            <span data-value="1440">1440p</span>
+            <span data-value="2160">2160p</span>
+          </div>
+        </div>
+        <div class="limit">
+          <div class="range-heading">
+            <label for="frame-rate" data-i18n="popupFrameRateLimit"></label>
+            <output for="frame-rate" aria-hidden="true">—</output>
+          </div>
+          <input id="frame-rate" name="frameRate" type="range" min="0" max="3" step="1">
+          <div class="range-ticks" aria-hidden="true">
+            <span data-value="24">24 FPS</span>
+            <span data-value="30">30 FPS</span>
+            <span data-value="45">45 FPS</span>
+            <span data-value="60">60 FPS</span>
+          </div>
+        </div>
+      </fieldset>
+    </section>
+
+    <div class="card">
+      <h2 id="stats-heading" data-i18n="popupVideoStats"></h2>
+      <fieldset id="stats" class="segments" aria-labelledby="stats-heading" disabled>
+        <label>
+          <input name="stats" type="radio" value="off">
+          <span data-i18n="popupStatsOff"></span>
+        </label>
+        <label>
+          <input name="stats" type="radio" value="compact">
+          <span data-i18n="popupStatsCompact"></span>
+        </label>
+        <label>
+          <input name="stats" type="radio" value="detailed">
+          <span data-i18n="popupStatsDetailed"></span>
+        </label>
+      </fieldset>
+      <label class="boost-option" for="gpu-boost">
+        <span>
+          <span class="switch-label" id="boost-label" data-i18n="popupGpuBoost"></span>
+          <span class="hint" id="boost-hint" data-i18n="popupGpuBoostHint"></span>
+        </span>
+        <input id="gpu-boost" class="switch" type="checkbox" role="switch" aria-labelledby="boost-label" aria-describedby="boost-hint" disabled>
+      </label>
+    </div>
+  </main>
+
+  <script src="i18n.js"></script>
+  <script src="popup.js"></script>
+</body>
 </html>

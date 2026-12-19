@@ -2,7 +2,14 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-Web VFG adds real-time frame interpolation to web videos in Chrome on Windows. It uses your NVIDIA RTX GPU to generate intermediate frames locally, targeting twice the source frame rate, such as 30 → 60 FPS. Video stays in the original player with its audio, controls, and timeline.
+Web VFG adds real-time frame interpolation to web videos in Chrome on Windows.
+
+## Highlights
+
+- **Local RTX frame interpolation.** An NVIDIA RTX GPU generates intermediate frames on your PC, targeting twice the source frame rate, such as 30 → 60 FPS.
+- **Lossless HEVC encoding.** NVENC encodes the enhanced frames for playback in Chrome. The HEVC encode and decode preserve the NV12 pixel values supplied to the encoder.
+- **NVIDIA RTX Video compatibility.** RTX Video HDR and RTX Video Super Resolution (VSR) can further enhance Web VFG’s output during playback in Chrome. [NVIDIA RTX Video features](https://www.nvidia.com/en-us/geforce/news/nvidia-app-beta-update-rtx-vsr-hdr-controls-and-more/)
+- **Original player and controls.** Audio, controls, and the playback timeline stay with the original player. The original picture keeps playing whenever enhancement is unavailable.
 
 ## Requirements
 
@@ -19,10 +26,10 @@ Web VFG adds real-time frame interpolation to web videos in Chrome on Windows. I
 ## Use Web VFG
 
 1. Refresh the video page and start playback at **1×** speed.
-2. Open the Web VFG popup and choose **Enhance this video** or **Find and enhance video**. If Chrome asks, allow the site to access your device. If the popup shows **Allow embedded video detection**, select it and grant access to the embedded player's site.
-3. Select **Turn off and restore video** to return to the original picture and turn off automatic enhancement.
+2. Open the Web VFG popup and turn on **Automatic enhancement**. If playback status shows **Enable on this site**, **Allow local connection**, or **Allow embedded video detection**, follow that prompt.
+3. Turn off **Automatic enhancement** to restore the original picture.
 
-Use **Source limits** to set the maximum source resolution and frame rate. The defaults are **1440p** and **45 FPS**. Web VFG remembers enabled sites and your settings. If enhancement is unavailable, the original video keeps playing.
+Use **Source limits** to set the maximum source resolution and frame rate. The defaults are **1440p** and **45 FPS**. Web VFG remembers enabled sites and your settings.
 
 Under **Video stats**, select **Compact FPS**. A reading of `60 → 120 FPS · Compositor` means the source runs at about 60 FPS and the enhanced video submits about 120 frames per second to Chrome’s compositor. When frame numbers are unreliable, the right side shows the valid callback rate and says `Callbacks`. Neither rate confirms what reached the screen. **Detailed diagnostics** shows both rates, browser drops and missed callbacks separately.
 

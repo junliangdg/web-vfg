@@ -212,7 +212,7 @@ for (const [frame, capabilities, flags, reason] of [
     assert.equal(profile.rgbaFallbacks[0].sourceFormat, frame.format ?? 'NV12');
     assert.equal(profile.rgbaFallbacks[0].copyCallMs, 0);
     page.render(1300);
-    assert.match(page.panel.innerText, /RGBA [(].+[)]/);
+    assert.match(page.panel.innerText, /RGBA 回退（.+）/);
   }
   session.stop();
   page.frame(11);
@@ -689,10 +689,9 @@ for (const locale of ['zh-CN', 'en-US']) {
     page.render(end * 1000 / 30 + 1000 / 60);
   }
   await frames(10, 40);
-  const fallback = locale === 'zh-CN' ? '回调' : 'Callbacks';
-  assert.equal(page.panel.textContent, '30 → 60 FPS · ' + fallback);
+  assert.equal(page.panel.textContent, '30 → 60 FPS');
   await frames(41, 70, (index, i) => i === 1 || index <= 57);
-  assert.equal(page.panel.textContent, '30 → 47 FPS · ' + fallback);
+  assert.equal(page.panel.textContent, '30 → 47 FPS');
   assert.deepEqual(diagnostics(), []);
   const fallbackAt = 70 * 1000 / 30 + 200;
   page.render(fallbackAt);
@@ -738,8 +737,8 @@ for (const locale of ['zh-CN', 'en-US']) {
   const page = fixture('granted', { fps: 30, locale, slowMse: true });
   const { session, connected } = startPage(page, undefined, 'detailed');
   page.render(300);
-  assert.match(page.panel.innerText, zh ? /^原画面\n源 4×4/ : /^Original video\nSource 4×4/);
-  assert.match(page.panel.innerText, zh ? /增强有效回调 —/ : /Valid output callbacks —/);
+  assert.match(page.panel.innerText, zh ? /^原视频 4×4 · — FPS\n→ 增强 — FPS\n原画面 · 等待增强帧/ :
+    /^Source 4×4 · — FPS\n→ Enhanced — FPS\nOriginal video · Waiting for enhanced frames/);
   const { upload, output } = configurePage(page);
   await connected;
   page.sourceBuffer.finish();
@@ -767,61 +766,73 @@ for (const locale of ['zh-CN', 'en-US']) {
     const lines = page.panel.innerText.split('\n');
     const index = lines.indexOf(label);
     assert.ok(index >= 0, `Missing ${label} in ${page.panel.innerText}`);
-    return lines.slice(index + 1, index + 3);
+    const [value, count] = lines.slice(index + 1, index + 3);
+    return [value, count?.startsWith('(') ? count : ''];
   };
-  const sample = (n, en, cn) => `* ${n} ${zh ? cn : en}`;
-  const append = zh ? '片段到达 → MSE 追加完成' : 'Fragment receipt → MSE appended';
-  const display = zh ? '取帧 → Chrome 预计呈现' : 'Capture → Chrome expected display';
-  const uplink = zh ? '提交上行 → Host 收齐' : 'Upload submission → Host receipt';
-  const hostOutput = zh ? '封装完成 → 下行开始' : 'Mux complete → Host send start';
-  const outputRate = zh ? '增强有效回调 —' : 'Valid output callbacks —';
+  const append = zh ? 'MSE 追加' : 'MSE append';
+  const display = zh ? '取帧 → Chrome 预计呈现' : 'Capture → expected display';
+  const afterAppend = zh ? '追加至预计呈现' : 'Append → expected display';
+  const uplink = zh ? '上行' : 'Upload';
+  const hostOutput = zh ? '下行排队' : 'Output queue';
+  const outputRate = zh ? '有效回调 —' : 'Valid callbacks —';
   await receive(10, 0);
   page.advance(16);
   page.sourceBuffer.finish();
   await receive(11, 1500);
   page.advance(12);
+  page.outputVideo.play = async () => {};
+  page.sourceBuffer.buffered = { length: 1, start: () => 0, end: () => .25 };
   page.sourceBuffer.finish();
+  page.outputVideo.currentTime = .10;
+  page.outputVideo.dispatchEvent(new Event('waiting'));
   page.presentOutput(1500, 1250);
   page.presentOutput(3000, 1270);
   page.render(1300);
-  assert.match(page.panel.innerText, zh ? /^增强画面/ : /^Enhanced video/);
+  assert.match(page.panel.innerText, zh ? /→ 增强 — FPS\n正在采集增强帧率/ : /→ Enhanced — FPS\nSampling enhanced playback/);
   assert.ok(page.panel.innerText.includes(outputRate));
-  assert.match(page.panel.innerText, zh ? /Chrome 回显丢帧 0/ : /Chrome output drops 0/);
-  assert.match(page.panel.innerText, zh ? /生成回包 3\.0/ : /Generated frames received 3\.0/);
+  assert.match(page.panel.innerText, zh ? /Chrome 丢帧 0/ : /Chrome drops 0/);
+  assert.match(page.panel.innerText, zh ? /收到回包 3\.0/ : /Received 3\.0/);
   assert.match(page.panel.innerText, zh ? /MSE 已追加 3\.0/ : /MSE appended 3\.0/);
-  assert.match(page.panel.innerText, zh ? /增强合成提交 —/ : /Output compositor submissions —/);
-  assert.match(page.panel.innerText, zh ? /回显回调漏采 —/ : /Missed output callbacks —/);
+  assert.match(page.panel.innerText, zh ? /合成提交 —/ : /Compositor submissions —/);
+  assert.match(page.panel.innerText, zh ? /回调漏采 —/ : /Output misses —/);
   assert.match(page.panel.innerText, zh ? /\* 样本 <20/ : /\* <20 samples/);
-  assert.match(page.panel.innerText, zh ? /NV12（共享缓冲）/ : /NV12 \(shared buffer\)/);
-  assert.equal(page.panel.innerText.match(/\bms\b/g)?.length, 1);
-  assert.match(page.panel.innerText, zh ? /近 1\.0 秒 · 速率 FPS/ : /Last 1\.0 s · rates in FPS/);
-  assert.deepEqual(row(append), ['16.0', sample(2, 'groups', '组')]);
-  assert.deepEqual(row(display), ['903.3', sample(2, 'frames', '帧')]);
-  assert.deepEqual(row(uplink), ['≈2.0', sample(2, 'frames', '帧')]);
-  assert.deepEqual(row(hostOutput), ['2.0', sample(2, 'groups', '组')]);
+  const stages = zh ? ['源与上行', '增强回显', '延迟 P95'] : ['Source and upload', 'Enhanced playback', 'Latency P95'];
+  const positions = stages.map(stage => page.panel.innerText.indexOf(stage));
+  assert.ok(positions[0] > 0 && positions[0] < positions[1] && positions[1] < positions[2], page.panel.innerText);
+  assert.match(page.panel.innerText, zh ? /MSE 等待 1 次\n缓冲余量 150 ms/ : /MSE waits 1\nBuffer lead 150 ms/);
+  assert.match(page.panel.innerText, zh ? /近 1\.0 秒 · 速率按秒/ : /Last 1\.0 s · rates per second/);
+  assert.deepEqual(row(append), ['16.0', '(2)*']);
+  assert.deepEqual(row(display), ['903.3', '(2)*']);
+  assert.deepEqual(row(afterAppend), ['876.3', '(2)*']);
+  assert.deepEqual(row(uplink), ['≈2.0', '(2)*']);
+  assert.deepEqual(row(hostOutput), ['2.0', '(2)*']);
 
   page.render(1500);
-  assert.match(page.panel.innerText, zh ? /^原画面/ : /^Original video/);
+  assert.match(page.panel.innerText, zh ? /原画面 · 增强帧到达中断/ : /Original video · Enhanced frames stopped arriving/);
   await receive(46, 4500);
   page.video.seeking = true;
   page.video.dispatchEvent(new Event('seeking'));
+  assert.match(page.panel.innerText, zh ? /原画面 · 等待跳转后的增强帧/ :
+    /Original video · Waiting for enhanced playback after seeking/);
   page.video.seeking = false;
   page.video.dispatchEvent(new Event('seeked'));
   page.advance(20);
   page.sourceBuffer.finish();
   page.render(2570);
-  assert.deepEqual(row(append), ['—', '—']);
-  assert.deepEqual(row(display), ['—', '—']);
-  assert.deepEqual(row(uplink), ['—', '—']);
-  assert.match(page.panel.innerText, zh ? /提交上行 0\.0\n/ : /Upload submitted 0\.0\n/);
+  assert.deepEqual(row(append), ['—', '']);
+  assert.deepEqual(row(display), ['—', '']);
+  assert.deepEqual(row(afterAppend), ['—', '']);
+  assert.deepEqual(row(uplink), ['—', '']);
+  assert.match(page.panel.innerText, zh ? /上行 0\.0 → Host 接纳 0\.0 组\/秒/ : /Sent 0\.0 → Host ACK 0\.0 groups\/s/);
+  assert.match(page.panel.innerText, zh ? /MSE 等待 0 次\n缓冲余量 — ms/ : /MSE waits 0\nBuffer lead — ms/);
 
   for (let index = 78; index < 87; index++) page.frame(index);
   await receive(87, 6000);
   page.advance(7);
   page.sourceBuffer.finish();
   page.render(3570);
-  assert.deepEqual(row(append), ['7.0', sample(1, 'group', '组')]);
-  assert.deepEqual(row(display), ['—', '—']);
+  assert.deepEqual(row(append), ['7.0', '(1)*']);
+  assert.deepEqual(row(display), ['—', '']);
 
   await receive(108, 7500);
   const oldBuffer = page.sourceBuffer;
@@ -832,16 +843,17 @@ for (const locale of ['zh-CN', 'en-US']) {
   page.sourceBuffer.finish();
   oldBuffer.finish();
   page.render(4620);
-  assert.match(page.panel.innerText, zh ? /^原画面\n源 6×4/ : /^Original video\nSource 6×4/);
-  assert.deepEqual(row(append), ['—', '—']);
-  assert.deepEqual(row(uplink), ['—', '—']);
+  assert.match(page.panel.innerText, zh ? /^原视频 6×4 .*\n→ 增强 — FPS\n原画面 · 正在重新配置增强/ :
+    /^Source 6×4 .*\n→ Enhanced — FPS\nOriginal video · Reconfiguring enhancement/);
+  assert.deepEqual(row(append), ['—', '']);
+  assert.deepEqual(row(uplink), ['—', '']);
   await receive(140, 0);
   page.advance(4);
   page.sourceBuffer.finish();
   page.render(5620);
-  assert.deepEqual(row(append), ['4.0', sample(1, 'group', '组')]);
+  assert.deepEqual(row(append), ['4.0', '(1)*']);
   page.render(10720);
-  assert.deepEqual(row(append), ['—', '—']);
+  assert.deepEqual(row(append), ['—', '']);
   session.stop();
 }
 
@@ -867,16 +879,21 @@ for (const locale of ['zh-CN', 'en-US']) for (const mode of ['compact', 'detaile
     page.presentOutput(tick, at, number);
     tick += 1500;
   }
-  function check(submitted, callbacks, drops, misses) {
+  function check(submitted, callbacks, drops, misses, issue) {
     page.render(at);
     if (mode === 'compact') {
-      const label = submitted === undefined ? (zh ? '回调' : 'Callbacks') : (zh ? '合成' : 'Compositor');
-      assert.equal(page.panel.innerText, '60 → ' + Math.round(submitted ?? callbacks) + ' FPS · ' + label);
+      assert.equal(page.panel.innerText, '60 → ' + Math.round(submitted ?? callbacks) + ' FPS');
     } else {
-      const labels = zh ? ['增强合成提交', '增强有效回调', 'Chrome 回显丢帧', '回显回调漏采'] :
-        ['Output compositor submissions', 'Valid output callbacks', 'Chrome output drops', 'Missed output callbacks'];
+      const labels = zh ? ['合成提交', '有效回调', 'Chrome 丢帧', '回调漏采'] :
+        ['Compositor submissions', 'Valid callbacks', 'Chrome drops', 'Output misses'];
       const values = [submitted?.toFixed(1), callbacks.toFixed(1), drops, misses];
       const lines = page.panel.innerText.split('\n');
+      const basis = submitted === undefined ? (zh ? '（有效回调）' : ' (valid callbacks)') :
+        (zh ? '（合成提交）' : ' (compositor)');
+      assert.match(lines[0], zh ? /^原视频 4×4 · 60\.0 FPS$/ : /^Source 4×4 · 60\.0 FPS$/);
+      assert.equal(lines[1], (zh ? '→ 增强 ' : '→ Enhanced ') + (submitted ?? callbacks).toFixed(1) + ' FPS' + basis);
+      if (issue) assert.match(lines[2], issue);
+      else assert.match(lines[2], zh ? /^近 / : /^Last /);
       labels.forEach((label, i) => assert.ok(lines.includes(label + ' ' + (values[i] ?? '—')), page.panel.innerText));
     }
   }
@@ -903,7 +920,9 @@ for (const locale of ['zh-CN', 'en-US']) for (const mode of ['compact', 'detaile
     await append();
     present(bad === 'repeat' ? ordinal : bad === 'backwards' ? ordinal - 1 : bad);
     present(ordinal += 100);
-    check(undefined, 2, 0, undefined);
+    const issue = typeof bad === 'string' ? (zh ? /呈现序号重复或倒退/ : /sequence numbers repeated or went backwards/) :
+      (zh ? /呈现序号缺失或无效/ : /sequence numbers are missing or invalid/);
+    check(undefined, 2, 0, undefined, issue);
     at += 1000;
     await append();
     present(++ordinal);
@@ -916,12 +935,12 @@ for (const locale of ['zh-CN', 'en-US']) for (const mode of ['compact', 'detaile
   await append();
   present(++ordinal);
   present(undefined);
-  check(undefined, 2, 0, undefined);
+  check(undefined, 2, 0, undefined, zh ? /呈现序号缺失或无效/ : /sequence numbers are missing or invalid/);
   at += 1000;
   await append();
   present(ordinal += 100);
   present(++ordinal);
-  check(undefined, 2, 0, undefined);
+  check(undefined, 2, 0, undefined, zh ? /缺少可靠的呈现序号基准/ : /No presentation sequence baseline/);
   at += 1000;
   await append();
   present(ordinal += 2);
@@ -1115,12 +1134,12 @@ for (const mode of ['compact', 'detailed']) {
   }
   page.render(2201);
   if (mode === 'compact') {
-    assert.equal(page.panel.innerText, '60 → 120 FPS · 合成');
+    assert.equal(page.panel.innerText, '60 → 120 FPS');
     session.stop();
     continue;
   }
-  for (const label of ['源回调 60.0', '提交上行 60.0', 'Host 接纳 60.0', '生成回包 120.0',
-    'MSE 已追加 120.0', '增强合成提交 120.0', '增强有效回调 100.0', '回显回调漏采 20']) assert.ok(page.panel.innerText.includes(label), label);
+  for (const label of ['源回调 60.0', '上行 60.0 → Host 接纳 60.0 组/秒', '收到回包 120.0',
+    'MSE 已追加 120.0', '合成提交 120.0', '有效回调 100.0', '回调漏采 20']) assert.ok(page.panel.innerText.includes(label), label);
   const { counters } = page.report();
   assert.equal(counters.outputCallbackMisses, 20);
   assert.equal(counters.outputPtsGaps, 20);
@@ -1292,7 +1311,7 @@ for (const locale of ['zh-CN', 'en-US']) {
   assert.match(page.panel.innerText, /原视频丢帧 3|Source drops 3/);
   assert.match(page.panel.innerText, /取帧覆盖率 50.0%|Capture coverage 50.0%/);
   assert.match(page.panel.innerText, /源合成提交 4.0|Source submissions 4.0/);
-  assert.match(page.panel.innerText, /(?:源回调调度延迟|Source callback delay)\n3.0/);
+  assert.doesNotMatch(page.panel.innerText, /源回调调度延迟|取帧同步耗时|重复时间戳|门槛过滤/);
   page.video.dispatchEvent(new Event('seeking'));
   page.frame(900, page.video, 1350);
   assert.equal(page.report().counters.callbackMisses, 1);
