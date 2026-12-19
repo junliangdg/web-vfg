@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { isSharedArrayBuffer } from 'node:util/types';
-import { sourceTaskOverlap } from './source-task-overlap.mjs';
+import { sourceCallbackGaps, sourceTaskOverlap } from './source-task-overlap.mjs';
 import { connection, direct, fixture, flush, script, startPage } from './frame-player-fixture.mjs';
 
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
@@ -689,9 +689,10 @@ for (const locale of ['zh-CN', 'en-US']) {
     page.render(end * 1000 / 30 + 1000 / 60);
   }
   await frames(10, 40);
-  assert.equal(page.panel.textContent, '30 → 60 FPS');
+  const fallback = locale === 'zh-CN' ? '回调' : 'Callbacks';
+  assert.equal(page.panel.textContent, '30 → 60 FPS · ' + fallback);
   await frames(41, 70, (index, i) => i === 1 || index <= 57);
-  assert.equal(page.panel.textContent, '30 → 47 FPS');
+  assert.equal(page.panel.textContent, '30 → 47 FPS · ' + fallback);
   assert.deepEqual(diagnostics(), []);
   const fallbackAt = 70 * 1000 / 30 + 200;
   page.render(fallbackAt);
@@ -738,7 +739,7 @@ for (const locale of ['zh-CN', 'en-US']) {
   const { session, connected } = startPage(page, undefined, 'detailed');
   page.render(300);
   assert.match(page.panel.innerText, zh ? /^原画面\n源 4×4/ : /^Original video\nSource 4×4/);
-  assert.match(page.panel.innerText, zh ? /回显帧回调 —/ : /Chrome output callbacks —/);
+  assert.match(page.panel.innerText, zh ? /增强有效回调 —/ : /Valid output callbacks —/);
   const { upload, output } = configurePage(page);
   await connected;
   page.sourceBuffer.finish();
@@ -773,7 +774,7 @@ for (const locale of ['zh-CN', 'en-US']) {
   const display = zh ? '取帧 → Chrome 预计呈现' : 'Capture → Chrome expected display';
   const uplink = zh ? '提交上行 → Host 收齐' : 'Upload submission → Host receipt';
   const hostOutput = zh ? '封装完成 → 下行开始' : 'Mux complete → Host send start';
-  const outputRate = zh ? 'Chrome 回显帧回调 —' : 'Chrome output callbacks —';
+  const outputRate = zh ? '增强有效回调 —' : 'Valid output callbacks —';
   await receive(10, 0);
   page.advance(16);
   page.sourceBuffer.finish();
@@ -788,7 +789,8 @@ for (const locale of ['zh-CN', 'en-US']) {
   assert.match(page.panel.innerText, zh ? /Chrome 回显丢帧 0/ : /Chrome output drops 0/);
   assert.match(page.panel.innerText, zh ? /生成回包 3\.0/ : /Generated frames received 3\.0/);
   assert.match(page.panel.innerText, zh ? /MSE 已追加 3\.0/ : /MSE appended 3\.0/);
-  assert.match(page.panel.innerText, zh ? /合成提交 —/ : /Compositor submissions —/);
+  assert.match(page.panel.innerText, zh ? /增强合成提交 —/ : /Output compositor submissions —/);
+  assert.match(page.panel.innerText, zh ? /回显回调漏采 —/ : /Missed output callbacks —/);
   assert.match(page.panel.innerText, zh ? /\* 样本 <20/ : /\* <20 samples/);
   assert.match(page.panel.innerText, zh ? /NV12（共享缓冲）/ : /NV12 \(shared buffer\)/);
   assert.equal(page.panel.innerText.match(/\bms\b/g)?.length, 1);
@@ -843,6 +845,97 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.stop();
 }
 
+// Observe the two rates and two counts independently, including damaged ordinal sequences.
+for (const locale of ['zh-CN', 'en-US']) for (const mode of ['compact', 'detailed']) {
+  const zh = locale === 'zh-CN';
+  const page = fixture('granted', { locale });
+  const { session, connected } = startPage(page, undefined, 'off');
+  const { upload, output } = configurePage(page);
+  await connected;
+  page.render();
+  let at = 200, index = 10, tick = 0, ordinal = 15;
+  async function append() {
+    page.frame(index++, page.video, at - 10);
+    page.copies.pop()();
+    await flush();
+    const packet = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(packet) });
+    output.receive(fragmentFor(packet, tick, index));
+    await flush();
+  }
+  function present(number) {
+    page.presentOutput(tick, at, number);
+    tick += 1500;
+  }
+  function check(submitted, callbacks, drops, misses) {
+    page.render(at);
+    if (mode === 'compact') {
+      const label = submitted === undefined ? (zh ? '回调' : 'Callbacks') : (zh ? '合成' : 'Compositor');
+      assert.equal(page.panel.innerText, '60 → ' + Math.round(submitted ?? callbacks) + ' FPS · ' + label);
+    } else {
+      const labels = zh ? ['增强合成提交', '增强有效回调', 'Chrome 回显丢帧', '回显回调漏采'] :
+        ['Output compositor submissions', 'Valid output callbacks', 'Chrome output drops', 'Missed output callbacks'];
+      const values = [submitted?.toFixed(1), callbacks.toFixed(1), drops, misses];
+      const lines = page.panel.innerText.split('\n');
+      labels.forEach((label, i) => assert.ok(lines.includes(label + ' ' + (values[i] ?? '—')), page.panel.innerText));
+    }
+  }
+  await append();
+  present(ordinal);
+  if (mode === 'compact') {
+    page.video.getVideoPlaybackQuality = page.outputVideo.getVideoPlaybackQuality = () => assert.fail('quality read');
+  }
+  session.setStatsMode(mode);
+  page.render(at);
+  at += 1250;
+  await append();
+  page.presentOutput(999999, at - 1, ++ordinal); // unmatched
+  page.outputVideo.paused = true;
+  present(++ordinal); // filtered
+  page.outputVideo.paused = false;
+  present(ordinal += 3);
+  page.outputVideo.droppedVideoFrames = 3;
+  page.video.droppedVideoFrames = 7;
+  check(4, 0.8, 3, 2); // five submissions, one valid callback, two skipped ordinals
+
+  for (const bad of [undefined, 0, NaN, -1, 4.5, 'repeat', 'backwards']) {
+    at += 1000;
+    await append();
+    present(bad === 'repeat' ? ordinal : bad === 'backwards' ? ordinal - 1 : bad);
+    present(ordinal += 100);
+    check(undefined, 2, 0, undefined);
+    at += 1000;
+    await append();
+    present(++ordinal);
+    present(++ordinal);
+    check(2, 2, 0, 0);
+  }
+  // The last observation in the window is missing. Require a fresh baseline at
+  // the next window boundary, even if the first new ordinal is much larger.
+  at += 1000;
+  await append();
+  present(++ordinal);
+  present(undefined);
+  check(undefined, 2, 0, undefined);
+  at += 1000;
+  await append();
+  present(ordinal += 100);
+  present(++ordinal);
+  check(undefined, 2, 0, undefined);
+  at += 1000;
+  await append();
+  present(ordinal += 2);
+  present(++ordinal);
+  check(3, 2, 0, 1);
+  delete page.video.getVideoPlaybackQuality;
+  delete page.outputVideo.getVideoPlaybackQuality;
+  const { counters } = page.report();
+  assert.equal(counters.outputUnmatched, 1);
+  assert.equal(counters.outputFiltered, 1);
+  assert.equal(counters.outputCallbackMisses, 3);
+  session.stop();
+}
+
 // Each gap must be decided from previously sent pixels, even if buffers were recycled.
 for (const fps of [30, 60]) {
   for (const cut of [false, true]) {
@@ -891,6 +984,45 @@ for (const fps of [30, 60]) {
     assert.equal(profile.transport[6].count, cut ? 1 : 2);
     assert.equal(profile.appends[6].count, cut ? 1 : 2);
     session.stop();
+  }
+}
+
+// Only one shortened recovery per fully qualified 60 fps bridge.
+{
+  const page = fixture();
+  function repeat({ fps = 60, steps = 3, width = 1280, height = 720, firstCut, cut, jitter, switchFormat,
+    distance = 2, periods = 2, split, switchRate, newScene } = {}) {
+    const pair = page.framePairing();
+    const data = new Uint8Array(12 + width * height * 1.5);
+    const period = 1000 / fps;
+    let previous, pts = 0, presented = 0;
+    function send(duration = 1, advance = 1, flags = 2) {
+      pts += duration * period;
+      presented += advance;
+      const input = { pts, presented };
+      previous = pair(previous, input, period, data.buffer, 12, flags, width, height);
+      return input;
+    }
+    for (let i = 0; i < 6; i++) send();
+    if (firstCut) data.fill(255, 12);
+    assert.equal(send(2, 2).bridged, !firstCut);
+    if (split) previous = undefined;
+    if (newScene) data.fill(255, 12);
+    for (let i = 0; i < steps; i++) send(switchRate ? 2 : jitter && !i ? 1.1 : 1, 1, switchFormat && !i ? 8 : 2);
+    if (cut) data.fill(newScene ? 0 : 255, 12 + width * height);
+    const next = send(periods, distance);
+    for (let i = 0; i < 3; i++) send();
+    const third = send(2, 2);
+    return [!!next.bridged, !!third.bridged];
+  }
+  for (const options of [{}, { steps: 4 }, { fps: 59.94 }, { width: 720, height: 1280 }, { newScene: true }]) {
+    assert.deepEqual(repeat(options), [true, false]);
+  }
+  assert.deepEqual(repeat({ steps: 5 }), [true, true]);
+  for (const options of [{ steps: 0 }, { steps: 2 }, { fps: 30 }, { width: 1920 }, { height: 722 },
+    { firstCut: true }, { cut: true }, { newScene: true, cut: true }, { jitter: true }, { switchFormat: true }, { switchRate: true },
+    { distance: 3 }, { periods: 1.95 }, { periods: 2.05 }, { split: true }]) {
+    assert.deepEqual(repeat(options), [false, false], JSON.stringify(options));
   }
 }
 
@@ -957,9 +1089,9 @@ for (const pause of [false, true]) {
   }
 }
 
-{
-  const page = fixture('granted', { fps: 60 });
-  const { session, connected } = startPage(page, undefined, 'detailed');
+for (const mode of ['compact', 'detailed']) {
+  const page = fixture('granted', { fps: 60, locale: 'zh-CN' });
+  const { session, connected } = startPage(page, undefined, mode);
   const { upload, output } = configurePage(page);
   await connected;
   page.render();
@@ -982,8 +1114,13 @@ for (const pause of [false, true]) {
     if (index === 10) page.render(at + 1);
   }
   page.render(2201);
+  if (mode === 'compact') {
+    assert.equal(page.panel.innerText, '60 → 120 FPS · 合成');
+    session.stop();
+    continue;
+  }
   for (const label of ['源回调 60.0', '提交上行 60.0', 'Host 接纳 60.0', '生成回包 120.0',
-    'MSE 已追加 120.0', '合成提交 120.0', 'Chrome 回显帧回调 100.0']) assert.ok(page.panel.innerText.includes(label), label);
+    'MSE 已追加 120.0', '增强合成提交 120.0', '增强有效回调 100.0', '回显回调漏采 20']) assert.ok(page.panel.innerText.includes(label), label);
   const { counters } = page.report();
   assert.equal(counters.outputCallbackMisses, 20);
   assert.equal(counters.outputPtsGaps, 20);
@@ -1033,6 +1170,94 @@ for (const pause of [false, true]) {
   session.stop();
   page.copies[2]();
   await flush();
+}
+
+// An approval for a specific cadence must not survive new limits or a sample reset.
+for (const change of ['limit', 'resize', 'cadence', 'rate']) {
+  const page = fixture();
+  const { session, connected } = startPage(page);
+  const { upload } = configurePage(page);
+  await connected;
+  page.frame(10);
+  if (change === 'limit') session.setLimits({ ...connection.limits, frameRate: 30 });
+  if (change === 'resize') page.video.videoWidth = 1922;
+  if (change === 'cadence') page.video.dispatchEvent(new Event('resize'));
+  if (change === 'rate') page.frame(10.5, page.video, 175, 12);
+  page.copies[0]();
+  await flush();
+  assert.equal(uploaded(upload).length, 0, change);
+  assert.equal(page.openFrames, 0, change);
+  assert.equal(upload.readyState, change === 'cadence' ? 1 : 3, change);
+  session.stop();
+}
+
+// Off/compact use counters only. A new profiling window must not include
+// already appended packets, and stopping it must release its samples.
+{
+  const page = fixture();
+  const { session, connected } = startPage(page, undefined, 'compact');
+  const { upload, output } = configurePage(page);
+  await connected;
+  page.render();
+  let reads = 0;
+  Object.defineProperty(page.video, 'currentTime', { get() { reads++; return .25; } });
+  async function append(index, tick) {
+    page.frame(index);
+    page.copies.at(-1)();
+    await flush();
+    const packet = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(packet) });
+    output.receive(fragmentFor(packet, tick, index));
+    await flush();
+  }
+  await append(10, 0);
+  page.presentOutput(0, 180, 1);
+  assert.equal(reads, 0);
+  assert.deepEqual(page.report().samples, []);
+  await append(11, 1500);
+  page.outputVideo.dispatchEvent(new Event('webvfg-profile'));
+  page.presentOutput(1500, 200, 2);
+  page.presentOutput(3000, 210, 3);
+  assert.equal(reads, 0);
+  await append(12, 4500);
+  page.presentOutput(4500, 220, 4);
+  assert.equal(reads, 1);
+  assert.equal(page.report().samples[0][2], 1);
+  assert.equal(page.report().profile.mse.length, 1);
+  page.outputVideo.dispatchEvent(new Event('webvfg-profile-stop'));
+  assert.deepEqual(page.report().samples, []);
+  page.outputVideo.dispatchEvent(new Event('webvfg-profile'));
+  page.presentOutput(6000, 230, 5);
+  assert.equal(reads, 1);
+  assert.equal(page.report().counters.drawn, 5);
+  assert.equal(page.report().profile.mse.length, 0);
+  assert.deepEqual(page.report().samples, []);
+  session.stop();
+}
+
+// A late updateend still releases credit but cannot populate a new profile.
+{
+  const page = fixture('granted', { slowMse: true });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload, output } = configurePage(page);
+  await connected;
+  await flush();
+  page.sourceBuffer.finish();
+  page.frame(10);
+  page.copies[0]();
+  await flush();
+  const packet = uploaded(upload)[0];
+  upload.receive({ accepted: timestamp(packet) });
+  output.receive(fragmentFor(packet, 0, 10));
+  session.setStatsMode('off');
+  session.setStatsMode('detailed');
+  assert.equal(page.report().recent.pendingFragments, 1);
+  page.sourceBuffer.finish();
+  const { counters, recent, profile } = page.report();
+  assert.equal(recent.pendingFragments, 0);
+  assert.equal(counters.appended, 1);
+  assert.deepEqual(profile.appends, []);
+  session.stop();
 }
 
 // The ordinal is measured before filtering, even when a frame cannot be read.
@@ -1130,6 +1355,17 @@ for (const [width, height] of [[1280, 720], [854, 478], [4, 4]]) {
   assert.equal(longTasks.length, 1200);
   assert.deepEqual(longTasks[0], [60, 55]);
   assert.equal(sourceTaskOverlap(source, undefined), undefined);
+  const [gap] = sourceCallbackGaps(source, [[240, 50], [290, 50]]);
+  assert.equal(gap.entryGapMs, 120);
+  assert.equal(gap.previousSyncMs, source[0].syncMs);
+  assert.equal(gap.dispatchMs, 100);
+  assert.equal(gap.longTasks, 2);
+  assert.equal(sourceCallbackGaps(source)[0].longTasks, null);
+  assert.equal(sourceCallbackGaps(source, [])[0].longTasks, 0);
+  assert.equal(sourceCallbackGaps([source[0], { ...source[1], presented: source[0].presented + 1 }]).length, 0);
+  const legacy = source.map(({ dispatchMs, ...row }) => row);
+  assert.equal(sourceCallbackGaps(legacy, [])[0].entryGapMs, null);
+  assert.equal(sourceTaskOverlap(legacy, []), undefined);
   assert.deepEqual(sourceTaskOverlap(source, [[240, 50], [290, 50]]),
     { gaps: 1, misses: 3, overlappingGaps: 1, overlappingMisses: 3 });
   assert.equal(sourceTaskOverlap(source, [[150, 50], [320, 50]]).overlappingMisses, 0);

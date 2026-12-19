@@ -922,6 +922,14 @@
       "output": { "content": "$2" }
     }
   },
+  "statsCompactCompositor": {
+    "message": "$source$ → $output$ FPS · 合成",
+    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
+  },
+  "statsCompactCallbacks": {
+    "message": "$source$ → $output$ FPS · 回调",
+    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
+  },
   "statsDisplayLatency": { "message": "取帧 → Chrome 预计呈现" },
   "statsDownload": { "message": "Host 开始发包 → Chrome 收齐" },
   "statsEncode": { "message": "转色＋编码合计" },
@@ -954,10 +962,14 @@
   },
   "statsOriginal": { "message": "原画面" },
   "statsOutput": {
-    "message": "Chrome 回显帧回调 $value$",
+    "message": "增强有效回调 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
+  },
+  "statsOutputMisses": {
+    "message": "回显回调漏采 $value$",
+    "placeholders": { "value": { "content": "$1" } }
   },
   "statsOutputDrops": {
     "message": "Chrome 回显丢帧 $value$",
@@ -974,7 +986,7 @@
   },
   "statsReadback": { "message": "已发送帧读回" },
   "statsRecent": {
-    "message": "近 $value$ 秒 · 速率 FPS",
+    "message": "近 $value$ 秒 · 速率 FPS · 计数按帧",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -1020,7 +1032,7 @@
     }
   },
   "statsCompositor": {
-    "message": "合成提交 $value$",
+    "message": "增强合成提交 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }

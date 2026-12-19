@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { sourceTaskOverlap } from './source-task-overlap.mjs';
+import { sourceCallbackGaps, sourceTaskOverlap } from './source-task-overlap.mjs';
 
 const round = value => +value.toFixed(3);
 function p95(values) {
@@ -259,7 +259,11 @@ async function runStats(dir) {
     current = slots.has(slot) ? current + 1 : 0;
     longest = Math.max(longest, current);
   }
-  const source = profile.source?.filter(row => row.at >= start.now && row.at < finish.now);
+  const source = profile.source?.filter(row => {
+    const entry = row.at + (row.dispatchMs ?? 0);
+    return entry >= start.now && entry < finish.now;
+  });
+  const gaps = source && sourceCallbackGaps(source, profile.longTasks);
   const fallbacks = (profile.rgbaFallbacks ?? []).filter(row => row.at >= start.now && row.at < finish.now);
   const rgbaReasons = Object.fromEntries(Object.entries(Object.groupBy(fallbacks, row => row.reason)).map(([reason, rows]) =>
     [reason, { attempts: rows.length, formats: [...new Set(rows.map(row => row.sourceFormat))], copyCallMs: tail(rows.map(row => row.copyCallMs)) }]));
@@ -325,7 +329,7 @@ async function runStats(dir) {
     targetLeadMs: run.leadOverride ?? finish.report.media.targetLeadMs,
     startupLeadMs: finish.report.media.startupLeadMs,
     captureCounters: delta, stageFps, outputFps, inputFormats, recent: finish.report.recent, epochBlocking: profile.blocking,
-    sourceDiagnostics: source && { samples: source.length, taskOverlap: sourceTaskOverlap(source, profile.longTasks),
+    sourceDiagnostics: source && { samples: source.length, gaps, taskOverlap: sourceTaskOverlap(source, profile.longTasks, gaps),
       dispatchMs: tail(source.map(row => row.dispatchMs)),
       submissionToCallbackMs: tail(source.map(row => row.submissionToCallbackMs)), syncMs: tail(source.map(row => row.syncMs)),
       captureCoverage: delta.sourceSubmitted && !delta.sourceUnknownOrdinals ? round(delta.captured / delta.sourceSubmitted) : null,

@@ -2,6 +2,195 @@
 
 现行产品行为、协议和恢复规则见[规格与设计](web-vfg-design.md)。验证按改动范围选取，交付时记录实际执行的检查、结果、测试环境和未验证项。
 
+## 面板帧率统计
+
+验收使用同一批增强回调的时间和呈现序号，离线对照旧简洁档、现行简洁档和详细档。每秒提交 120 张、有效回调 100 次时，简洁档应显示 120 并标注合成，详细档显示两种速率和 20 张漏采。独立注入浏览器丢帧、过滤回调与未匹配 tick，验证计数互不替代。缺失、重复、倒退序号和恢复时不能制造跨窗跳号。检查等待、暂停、后台、换源、seek、重配、切换档位及中英文显示。简洁档不额外启用诊断、读播放质量或改变上行和回显。与同段 Windows 显示比较只用于说明统计口径。
+
+### 2026-12-19 面板离线 A/B
+
+Node 24.19。A 为本轮修改前保存的 `build/stats-before.js`（Git blob `4f28e0ce039c47c2c414d490befe7fdd60d5fbfc`），B 为现行扩展。以下命令需本机留存的基线和[逐帧记录](#720p60-独立显示核对)。
+
+```powershell
+node tools/check-stats-replay.mjs build/stats-before.js build/screen-ab build/screen-load build/screen-probe2
+node tools/check-page-cost.mjs build/stats-before.js build/delivery-read-final-60/strict.json build/p0-60.nv12
+```
+
+[面板回放](../tools/check-stats-replay.mjs)使用同一份 720p60 记录的增强回调入口时刻和呈现序号，从首个有效回调起取三个完整的一秒窗口。源输入、匹配 tick、传输、播放质量及面板刷新时钟由测试环境模拟。仅纳入没有重置、过滤及未匹配回调的记录。Windows 列取同一三秒内独立匹配的显示帧，未使用回调推算。下表按各组总时长计算平均 FPS，漏采列为累计帧数。窗口边界与下节约四秒的完整实测不同。
+
+| 记录 | 窗口数 | A 有效回调 | B 合成提交 | 回调漏采 | Windows 显示 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 常规空闲 6 轮 | 18 | 95.44 | 120.11 | 444 | 120.22 |
+| 每 40 ms 忙 21 ms，2 轮 | 6 | 49.17 | 66.83 | 106 | 66.67 |
+| 提交后丢帧的先导记录 1 轮 | 3 | 98.00 | 121.00 | 69 | 71.00 |
+
+27 个窗口的 A、B 简洁读数及 B 详细四项逐窗断言通过。三个版本和档位组合的播放计数一致。常规记录的回调漏采会压低旧读数，忙任务下新读数仍能反映提交不足。先导记录表明高提交速率不能保证实显。此次只改统计，未启动浏览器，未复测实际排版或现场帧率。
+
+[页面开销回放](../tools/check-page-cost.mjs)按关闭、简洁、详细各 8 轮，顺序 ABBA BAAB。每轮 892 张输入、1,777 张输出，帧序、接纳、追加、回显计数一致，队列丢帧为零。简洁档 A/B 原视频时钟读取与音画样本均为零，增强时钟各读取 1,784 次。每轮增强回调累计耗时中位数 3.35 → 3.06 ms，动画帧处理 2.69 → 2.81 ms，仅供核对脚本开销。详细档两版各保留 1,777 条样本。
+
+流水线和 MVP 回归通过。中英文用例覆盖无序号回退、非法值、重复、倒退、跨窗口重新建立基准、实际 1.25 秒窗口、未匹配和过滤回调、独立丢帧计数。另验证 60 → 120 的简洁读数及详细档 120 次提交、100 次有效回调、20 帧漏采。简洁档若读取播放质量，测试立即失败。
+
+## 720p60 独立显示核对
+
+验收要求在不依赖增强 rVFC 的情况下定位增强帧，剔除无关交换链、重复显示及不唯一的映射。区分有显示无回调、有回调未显示、源端或解码供给不足、证据缺失。离线删除回调、注入丢帧与歧义，验证独立性和边界。真实显示对照仅使用本地前台窗口，在同片、同段、同显示模式下反序重复，分列源回调、接纳、回包、追加、合成、回调及 Windows 显示。只有显示改善可重复且无额外延迟或恢复回归时才调整播放策略。
+
+### 2026-12-19 逐帧复核结果
+
+[逐轮结果与限制](720p-performance.md#2026-12-19-独立显示复核)。现有 720p60 旧报告缺少同一时段的页面、媒体和 Windows 记录。原有上行基准仅对已有回调的帧计算显示延迟，无法独立查漏。新工具用单独的本地有窗口 Chrome 和 Release Host 补录，Boost、面板均关闭，不经过注册或弹窗，不访问外站。Node 24.19，Chrome 159.0.8154.108，PresentMon 2.6.0，仅跟踪测试 GPU 进程，不采集桌面像素。每轮在源 PTS 首次达到 2 和 6 秒时取边界。实测窗口约 4 秒，前后在途帧和播放速率微调会令各段计数略有不同。
+
+1. 仅支持本地有限范围源、全范围增强轨、单段播放。Chrome 时间标记将页面时钟对齐到 QPC。以增强帧解码、选帧、合成提交的同一媒体时间戳为依据，要求同线程的资源事件嵌套在该提交内。视频时间戳换算为 90 kHz tick。
+2. 相邻 DCompPresenter::Present 之间只能有一个候选资源。要求距后一次调用起点不超过 5 ms，且该调用内仅有一次本进程 DXGI Present。独立采集使用 PresentMon v1 列，本机 QPCTime 为秒，显示时刻加上 msUntilDisplayed。拒绝将旧版报告的 v2 CPUStartQPCTime 直接当作本次调用起点。
+3. 按显示时刻落窗，计算唯一匹配的增强帧数和间隔。未匹配事件不补算。可用匹配少于显示事件时，matchedDisplayFps 只作为已确认的下界。逐帧交叉表另取窗口内部首次提交的帧，首尾各留 80 ms。只把明确的 Dropped=1 计为未显示。多链、多模式、重复时间戳、显示时刻冲突或证据不足时保留未知。末步才按 tick 对照增强回调。该方法推断 Windows 将哪些帧送去显示，不能验证液晶面板响应、相同内容或遮挡后的实际可见像素。要核验光学输出，需在每张增强帧上编码独立编号，并用高于刷新率的短曝光相机逐帧读取。
+4. [离线检查](../tools/check-display-frames.mjs)对每份记录做 A/B，A 保留增强回调，B 移除所有增强回调。9 份有效记录逐帧判定和显示速率完全一致。覆盖另一个进程、重复资源、多个交换链、切换呈现模式、显示时刻冲突、无显示延迟、缺少解码或资源、时钟缺失和 ETW 丢失。另有启动超时、ETW 丢事件和播放重置的试运行，均不计入结果。流水线、MVP、脚本语法及差异检查通过。
+
+以下先做离线验证。报告目录内 strict-N.json 为页面记录，display-N.json 为精简追踪，present-N.csv 为 Windows 事件，ticks-N.json 为离线逐帧判定。build 下报告未纳入版本控制。无目录参数时只跑合成用例。可设置 WEBVFG_WRITE_DISPLAY=1 首次输出逐帧判定，已有文件拒绝覆盖。
+
+~~~powershell
+node tools/check-display-frames.mjs
+node tools/check-display-frames.mjs build/screen-probe2 build/screen-ab build/screen-load
+node tools/check-frame-pipeline.mjs
+node tools/check-mvp-policy.mjs
+~~~
+
+仅需重录时运行以下命令。使用[编号样片](#源帧交付与共享打包)、本机开发版 Release Host 和 build/sdk-cache/PresentMon-2.6.0-x64.exe。保持测试窗口前台可见，目录每批新建。BBBB 表示始终运行当前代码，ABBA 对照变量分别为 CSS 宽度和页面忙任务时长。第一批不加负载，第二批固定宽 1280，负载轮起始相位 5 ms。普通调度测试继续默认无界面。
+
+~~~powershell
+$player = 'chrome-extension/frame-player.js'
+$env:WEBVFG_DISPLAY_TRACE = '1'
+try {
+    $env:WEBVFG_DISPLAY_WIDTHS = '1280,960,960,1280'
+    $env:WEBVFG_DISPLAY_LOADS = '0,0,0,0'
+    node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-screen-size $player 60 0 BBBB
+    if ($LASTEXITCODE -ne 0) { throw '显示尺寸对照未完成' }
+    $env:WEBVFG_DISPLAY_WIDTHS = '1280,1280,1280,1280'
+    $env:WEBVFG_DISPLAY_LOADS = '0,21,21,0'
+    node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-screen-load $player 60 0 BBBB '0,5,5,0'
+    if ($LASTEXITCODE -ne 0) { throw '页面负载对照未完成' }
+    node tools/check-display-frames.mjs build/repeat-screen-size build/repeat-screen-load
+} finally {
+    $env:WEBVFG_DISPLAY_WIDTHS = $null
+    $env:WEBVFG_DISPLAY_LOADS = $null
+    $env:WEBVFG_DISPLAY_TRACE = $null
+}
+~~~
+
+## 页面主线程开销复核
+
+相同 720p 源和时序下交替比较当前版本和候选，分别测量源入口、回包与增强回调的同步工作及调用次数。检查原始源回调、发送、ACK、返回、完成追加、合成提交与有效回调，保持握手、帧序、门槛更新、断线恢复与详细采样。只有重复降低主线程工作量或减少漏帧且通过回归的改动才进入生产。固定输入重放只验证代码开销和功能。若必须验证 Chrome 的回调竞争，用本地严格 CSP 页和同段样片，分列真回调、合成提交和屏幕实显，不能互相替代。
+
+### 2026-12-19 主线程 A/B 结果
+
+A 为本轮修改前、已含此前的单路径配对优化的本机快照 `build/p0-main-before.js`（Git 文件哈希 `3f6280b`），B 为优化版。快照和原始报告在本机 build 下，未纳入版本控制。复测其他版本时传入相应基线文件。使用[编号样片和共享读回记录](#源帧交付与共享打包)与[同段 NV12](#单路径两项-p0-复核)。已有记录的复算无需浏览器。
+
+~~~powershell
+$base = 'build/p0-main-before.js'
+node tools/check-page-cost.mjs $base build/delivery-read-final-60/strict.json build/p0-60.nv12 build/repeat-cost.json
+node tools/summarize-page-scheduling.mjs build/main-idle-60 build/main-phase-60 build/main-busy-60 build/main-busy-30 build/main-shift-60 build/main-shift-30 build/main-final-60
+node tools/check-frame-pipeline.mjs
+node tools/check-mvp-policy.mjs
+~~~
+
+Node 24.19，逐次重放 720p60 的 1–5 秒空闲和忙时各两段。每档按 ABBABAAB 运行两批，每轮 892 个输入、1,777 张输出。模拟 DOM、读回完成、ACK、回包与呈现，每次输入触发一次渲染检查。校验所有轮次的输入序号、单张/双张、tick、接纳和全套计数一致，零队列丢帧、零未释放 VideoFrame。下表为每版四轮各自累计耗时的中位数，单位 ms，斜线分隔两批。合计只含源入口、渲染检查、回包处理和有效回调，异步读回、发送、真实 MSE 与 GPU 均不在内。报告见 `build/main-cost-reuse-1.json` 和 `build/main-cost-reuse-2.json`。
+
+| 模式 | 源入口 A → B | 回包处理 A → B | 增强回调 A → B | 四段合计 A → B |
+| --- | --- | --- | --- | --- |
+| 关闭 | 7.65 → 7.90 / 8.62 → 8.89 | 4.61 → 3.57 / 5.54 → 4.08 | 6.63 → 3.88 / 7.94 → 4.46 | 21.19 → 17.75 / 24.87 → 20.38 |
+| 简洁 | 7.37 → 7.67 / 7.11 → 7.63 | 4.40 → 3.52 / 4.22 → 3.44 | 6.48 → 3.71 / 6.52 → 3.85 | 21.72 → 18.02 / 20.81 → 18.21 |
+| 详细 | 8.39 → 9.23 / 8.51 → 8.84 | 8.44 → 8.57 / 8.70 → 8.10 | 8.07 → 6.73 / 8.47 → 6.62 | 35.92 → 36.01 / 37.45 → 35.02 |
+
+关闭与简洁档每轮原视频时钟读取 1,777 → 0，增强时钟读取 2,676 → 1,784，源尺寸读取 17,826 → 12,474。详细档保留 1,777 个音画样本。关闭与简洁档要在区间前显式开启 `webvfg-profile` 才有 `samples`，单次 `webvfg-measure` 只取快照。额外对照只禁用成功门槛复用，关闭档增强回调累计耗时由无缓存的 5.86 / 6.44 ms 降至 4.30 / 4.70 ms。已通过门槛更新、尺寸变化、采样重置、切换诊断与迟到回调、双连接、慢 MSE、seek、换源、重配与断线恢复回归。
+
+### 本机回调与合成提交
+
+固定重放没有浏览器调度。为核对真实 rVFC，另用独立无界面 Chrome 159.0.8154.59、本机 Release Host、RTX 4070 Ti，Boost 与面板关闭。仅访问本地严格 CSP 页，媒体允许本站与 blob，禁止页面 worker、frame、connect。隔离脚本调用播放器，Node 启停 Host，通过调试管道传递临时连接参数。样片为无声 720p 编号视频，按 2、6 秒起首个源回调划窗。按各轮计数之和除以实际墙钟时长，窗口边界可有在途帧。以下按需重录，输出目录须尚不存在。
+
+~~~powershell
+node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-idle-60 $base 60 0 ABBABAAB
+node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-shift-60 $base 60 21 ABBABAAB '0,0,5,5,10,10,15,15'
+node tools/check-page-scheduling.mjs build/numbered-30.mp4 build/repeat-shift-30 $base 30 32 ABBA '0,0,5,5'
+~~~
+
+| 每秒，A → B | 源回调 | 接纳 | 回包 | 完成追加 | 合成提交 | 有效增强回调 | 每次增强回调 µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 60 空闲，前两批各版共 4 轮 | 59.98 → 59.98 | 59.98 → 59.98 | 120.08 → 120.21 | 120.08 → 120.21 | 120.14 → 120.27 | 95.59 → 87.97 | 23.79 → 15.91 |
+| 60 空闲，最终各 4 轮 | 60 → 60 | 60 → 60 | 119.99 → 119.99 | 119.99 → 119.99 | 119.99 → 119.99 | 88.87 → 90.87 | 20.39 → 14.17 |
+| 60 每 40 ms 忙 21 ms，各 4 轮 | 43.44 → 46.61 | 43.44 → 46.67 | 71.61 → 84.16 | 71.61 → 84.03 | 71.67 → 84.34 | 49.42 → 53.48 | 21.19 → 15.54 |
+| 30 每 40 ms 忙 32 ms，各 2 轮 | 28.23 → 27.86 | 28.23 → 27.98 | 55.46 → 54.59 | 55.46 → 54.59 | 55.34 → 54.84 | 34.26 → 34.51 | 23.81 → 14.91 |
+
+后两行按源视频提交时间设置忙任务相位。30/60 各有 31/478 个窗口内部的源序号缺口与忙任务相交，另各一个跨窗口边界。增强等待事件分别为 46 → 49、345 → 220 次。增强丢帧计数增量与等待次数相同，不相加。扩展队列丢帧和回调过滤均为零。前期未固定相位的两轮对照中，60 源回调 47.62 → 45.34，合成提交 86.25 → 79.07，30 源回调 29.13 → 29.87，合成提交 58.26 → 59.75。方向均与控制相位后的结果相反。压力组和前两批空闲使用早期候选，此后复用了绑定的采样窗口并隔离诊断开关，最终版复测空闲组和固定输入。详见[原因和限制](720p-performance.md#页面主线程和增强回调)。没有访问问题网站，未测实体屏幕、扬声器、弹窗与注册流程。
+
+## 单路径两项 P0 复核
+
+对相同 720p 编号样片、帧率和媒体区间的空闲与受阻记录做离线 A/B。按帧号、PTS、呈现序号和任务区间定位源端缺口。逐组核对接纳、单帧组、回包图片数，分开报告 MSE、合成提交、回调和屏幕实显。生产优化须在同段重复对照中降低耗时或减少实际漏帧，保持帧序、画面连续性保护和失败恢复。禁止用更换计数口径验证提速。
+
+用相同 60 FPS 原始像素和实测缺口对比五间隔基线与一次缩短恢复期的候选。每轮要求接纳不降、额外队列丢弃为零、返回张数增加、时长缺口缩小。核对完整输入原帧和新增中间帧的亮度，检查快速重复缺口、帧率切换、切镜、色彩、格式变化和旧段失效。源回调收益须由入口计数独立证实。
+
+离线缺口汇总须区分实际入口与浏览器时间参数，核对仅有短任务、多个长任务、观察器缺失、旧报告和跨段。以源序号跳号验证，不把单独的 PTS 缺口计为漏采。
+
+### 2026-12-19 单路径离线结果
+
+Windows、Node 24.19、FFmpeg 7.1、本机 Release Host、RTX 4070 Ti，Boost 关闭。使用[源帧交付记录](#源帧交付与共享打包)与[普通页负载记录](#worker-读回复测)。以下命令在仓库根目录执行。复测时更换输出前缀，避免覆盖已有报告。无需启动 Chrome。
+
+~~~powershell
+node tools/analyze-source-delivery.mjs build/delivery30/strict.json build/delivery60/strict.json build/delivery30-visibility/strict.json build/delivery60-visibility/strict.json
+node tools/replay-worker-readback.mjs build/delivery-read-retry-30/strict.json build/delivery-read-final-60/strict.json build/readback-159-30/ordinary.json build/readback-159-30-load/ordinary.json
+$ffmpeg = 'build/sdk-cache/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe'
+& $ffmpeg -hide_banner -loglevel error -n -i build/numbered-60.mp4 -vf 'trim=start=1:end=5,format=nv12' -f rawvideo build/p0-60.nv12
+foreach ($run in 'idle','5a','5b','6b','6a','5b2','5a2','6a2','6b2') {
+  $index = if ($run -eq 'idle') {1} else {[string]$run[0]}
+  $pairing = if ($run -match 'a') {'baseline'} else {'current'}
+  node tools/check-vfg-tail.mjs build/p0-60.nv12 off "build/p0-$run.json" 4 detailed 0 replay build/delivery-read-final-60/strict.json $index $pairing
+  if ($LASTEXITCODE -ne 0) {break}
+}
+node tools/replay-gap-buffer.mjs build/p0-idle.json build/p0-5a.json build/p0-5b.json build/p0-5a2.json build/p0-5b2.json build/p0-6a.json build/p0-6b.json build/p0-6a2.json build/p0-6b2.json
+foreach ($run in 'idle','5b','6b') {
+  & $ffmpeg -hide_banner -loglevel error -xerror -n -i "build/p0-$run.json.mp4" -vf extractplanes=y -fps_mode passthrough -f rawvideo "build/p0-$run.y"
+  if ($LASTEXITCODE -ne 0) {break}
+}
+node tools/check-gap-replay.mjs build/p0-idle build/p0-5a build/p0-5b
+node tools/check-gap-replay.mjs build/p0-idle build/p0-6a build/p0-6b
+node tools/check-frame-pipeline.mjs
+node tools/check-mvp-policy.mjs
+~~~
+
+记录 1 为空闲完整输入，记录 5、6 为 21 ms 负载下的两次共享 NV12 读回。下标从零开始。A 在测试副本中关闭一次缩短恢复期，B 使用现行代码。原片按 PTS 取像素，核对记录中的抽样字节。由记录的像素就绪时间决定送入节奏，同组按源序排队，模拟回调与读回，按 60 FPS 槽还原 PTS 并保留序号差。另按记录中微秒精度的 PTS 复核，两种方案逐组配对决定一致。使用真实双连接、ACK、GPU 推理和无损 HEVC，收到回包后模拟立即追加，另以实测回包时刻重放播放控制。
+
+[分段结果](720p-performance.md#2026-12-19-单路径复核)。两次反序复测的回包分别由 387 增至 403 张、405 增至 416 张。每轮零额外丢弃，帧头、顺序、时长、ACK 和在途额度归零通过。首次 A/B 的新增中间帧共 27 张，逐张亮度均优于保持上一帧。两项 Node 回归、旧版和新版诊断汇总通过。覆盖首次与反复缺口、格式切换、疑似切镜、30/59.94/60 FPS、尺寸边界、慢追加、seek、重配、断线及原画面恢复。未新增浏览器实测，未验证问题网站、真实回显、色度误差、长期音画同步或屏幕实显。
+
+## 压缩源独立硬解
+
+以下为已暂缓的历史原型复测，单路径回归无需运行。
+
+[2026-12-19 实验记录](frame-pipeline-experiments.md#压缩源独立硬解与预读)。先准备[编号样片与两组严格页历史记录](#源帧交付与共享打包)。以下命令使用新目录，需本地 FFmpeg 7.1、支持 D3D11VA 的 GPU 及开发版 Release Host。时钟检查可单独复用本机报告。
+
+~~~powershell
+$dir = 'build/compressed-repeat'
+$ffmpeg = 'build/sdk-cache/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe'
+node tools/check-compressed-source.mjs $dir
+node tools/check-compressed-clock.mjs $dir
+foreach ($fps in 30,60) {
+    node tools/replay-compressed-source.mjs $dir $fps "build/delivery$fps/strict.json" --record
+}
+~~~
+
+下列为需要复核严格 CSP、跨域、媒体时钟或 HEVC 回显时的本机无界面 Chrome 对照。每轮复测需要新目录。若系统不支持 HEVC，检查报告中的 hevc 标记，不计为回显通过。
+
+~~~powershell
+& $ffmpeg -n -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=7' -c:a aac -movflags '+empty_moov+default_base_moof' -frag_duration 1000000 "$dir/clock.mp4"
+node tools/check-compressed-access.mjs $dir build/repeat-access
+foreach ($fps in 30,60) {
+    & $ffmpeg -n -i "build/numbered-$fps.mp4" -i "$dir/clock.mp4" -map 0:v -map 1:a -c copy -movflags +faststart "$dir/$fps-clock.mp4"
+    node tools/replay-compressed-mse.mjs $dir $fps "build/repeat-mse-$fps"
+    node tools/replay-compressed-mse.mjs $dir $fps "build/repeat-shift-$fps" "build/delivery$fps/strict.json"
+}
+$early = 'build/compressed-repeat-early'
+New-Item -ItemType Directory -Path $early
+Copy-Item -Path "$dir/60.mp4","$dir/60.json","$dir/60-clock.mp4" -Destination $early
+node tools/replay-compressed-source.mjs $early 60 build/delivery60/strict.json --record --early
+node tools/replay-compressed-mse.mjs $early 60 build/repeat-paced-60
+~~~
+
+实际报告在 build/compressed-probe2 的 30、60 JSON，build/compressed-access3/strict.json，build/compressed-live 和 build/compressed-early 的 *-host.json，以及 build/compressed-mse30、compressed-mse60、compressed-mse-early-30、compressed-mse-early-60、compressed-mse-paced-60 下的 strict.json。已核对硬解帧序和 PTS、跨块分片、无初始化段与截断、B 帧 seek、过期时钟和旧段作废、现行握手及额度、MSE 回放。720p60 提前供帧两轮各接纳 240/240，生成 479 张。流水线、MVP 和差异检查通过。未测试实际站点、扬声器、屏幕实显及生产端到端的暂停与跳转。
+
 ## 源帧交付与共享打包
 
 按编号视频的实际图像与媒体 PTS 核对回调、视频轨重复与乱序，独立比较长任务和原画面遮挡。严格 CSP 下共享打包对照要求同一规格、单次发送、字节一致，打包与同步提交合计 P95 稳定降低。离线验证两槽乱序、非整组尺寸、完整帧头与像素、共享失败、旧段释放、慢消费者和停止恢复。检查诊断关闭、观察器缺失或失败、有界存储和跨播放段统计。通过本地 Host 核对握手、接纳、返回顺序、tick 和额度。
@@ -202,7 +391,7 @@ node tools/check-frame-pipeline.mjs
 | 场景 | 预期与验证方式 |
 | --- | --- |
 | 门槛与设置 | 检查各档横竖屏尺寸和帧率的边界，超过任一所选门槛时恢复原画面。改动设置后重新检查当前会话，重启扩展后读取保存的设置。策略脚本涵盖门槛、拖动后重新检测和设置持久化。 |
-| 视频统计 | 检查默认关闭、切换三档后立即应用并保存选择。用帧回调样本验证简洁档 `30 → 60 FPS`、输出降至 47 FPS 时显示 `30 → 47 FPS`、等待或临时回退时显示 `30 → — FPS`。检查暂停和后台隐藏、拖动或重配后重新采样，以及简洁档和关闭档的 Host 诊断状态。 |
+| 视频统计 | 检查默认关闭、切换三档后立即应用并保存选择。每秒提交 60 帧、有效回调 47 次且无过滤时，简洁档显示 `30 → 60 FPS · 合成`，详细档分列 60、47、浏览器丢帧和漏采 13。缺少序号时显示 `30 → 47 FPS · 回调`，等待或临时回退时显示 `30 → — FPS`。检查暂停和后台隐藏、拖动或重配后重新采样，以及简洁档和关闭档的 Host 诊断状态。 |
 | 分段计数 | 离线注入 60 组、120 张回包、120 张完成追加和 100 次有效回调，独立核对合成序号增量。覆盖未匹配 tick、慢追加、源 PTS 跳变、阻塞和过期、双语面板、十秒汇总、旧段迟到和关闭诊断。 |
 | 孤立漏帧 | 对稳定 30/60 FPS 的同镜头单帧缺口核对真实 PTS、连续标志、双张及合计时长。切镜、抖动、相邻多次缺口、跨段和多帧缺口必须重置。离线对照相同 PTS 的生产 Host 回包，核对帧序、ACK、组数、时长和原画面恢复。[诊断与对照](720p-performance.md) |
 | 详细调试 | 自动回归核对双语文案、有效零值、无样本占位、少量样本及跨进程标记。模拟慢 `updateend`、一片段出两帧、无回显的追加、seek 时旧追加迟到及分辨率重配。核对旧片段只归还自身额度，延迟的样本数及计时按当前播放段统计。用可见 Chrome 检查中英文的窄播放器、全屏和等待时的版面。 |

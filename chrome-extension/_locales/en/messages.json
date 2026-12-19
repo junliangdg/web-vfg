@@ -922,6 +922,14 @@
       "output": { "content": "$2" }
     }
   },
+  "statsCompactCompositor": {
+    "message": "$source$ → $output$ FPS · Compositor",
+    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
+  },
+  "statsCompactCallbacks": {
+    "message": "$source$ → $output$ FPS · Callbacks",
+    "placeholders": { "source": { "content": "$1" }, "output": { "content": "$2" } }
+  },
   "statsDisplayLatency": { "message": "Capture → Chrome expected display" },
   "statsDownload": { "message": "Host send start → Chrome receipt" },
   "statsEncode": { "message": "Color conversion + encode total" },
@@ -954,10 +962,14 @@
   },
   "statsOriginal": { "message": "Original video" },
   "statsOutput": {
-    "message": "Chrome output callbacks $value$",
+    "message": "Valid output callbacks $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
+  },
+  "statsOutputMisses": {
+    "message": "Missed output callbacks $value$",
+    "placeholders": { "value": { "content": "$1" } }
   },
   "statsOutputDrops": {
     "message": "Chrome output drops $value$",
@@ -974,7 +986,7 @@
   },
   "statsReadback": { "message": "Sent-frame readback" },
   "statsRecent": {
-    "message": "Last $value$ s · rates in FPS",
+    "message": "Last $value$ s · rates in FPS · counts in frames",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -1020,7 +1032,7 @@
     }
   },
   "statsCompositor": {
-    "message": "Compositor submissions $value$",
+    "message": "Output compositor submissions $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }

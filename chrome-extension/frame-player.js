@@ -108,13 +108,12 @@
     return samples;
   }
 
-  function sourceEligibility(video, { longSide, shortSide, frameRate }) {
-    const { videoWidth: width, videoHeight: height } = video;
+  function sourceEligibility(video, { longSide, shortSide, frameRate }, width = video.videoWidth, height = video.videoHeight, samples) {
     if (!width || !height) return { waiting: true, reason: t('sourceDimensionsPending') };
     if (Math.max(width, height) > longSide || Math.min(width, height) > shortSide) {
       return { reason: t('sourceResolutionExceeded', longSide, shortSide) };
     }
-    const samples = sourceCadence(video);
+    samples ??= sourceCadence(video);
     if (samples.length < cadenceSampleCount) return { waiting: true, reason: t('sourceCadencePending'), cadenceVideo: video };
     const first = samples[0], last = samples.at(-1);
     const elapsed = last.mediaTime - first.mediaTime;
@@ -464,18 +463,27 @@
       const period = elapsed < 25 ? 1000 / 60 : 1000 / 30;
       const regular = adjacent && distance === 1 && Math.abs(elapsed - period) <= period * .02;
       const run = regular ? Math.min(stableIntervals, previous.period === period ? previous.run + 1 : 1) : 0;
-      if (run === stableIntervals) {
+      // After a fully qualified 60 fps gap, allow one shorter recovery. A gap
+      // accepted this way must never qualify the next one for early recovery.
+      const sameLayout = width === sampleWidth && height === sampleHeight && flags === sampleFlags;
+      const recovering = regular && previous.recovering && period === previous.period && sameLayout;
+      const mature = previous?.run === stableIntervals;
+      const retry = previous?.recovering && previous.run >= 3 &&
+        elapsed >= previous.period * 1.96 && elapsed <= previous.period * 2.04;
+      const bridge = distance === 2 && sameLayout && (mature || retry) &&
+        elapsed >= previous.period * 1.9 && elapsed <= previous.period * 2.1 &&
+        similar(new Uint8Array(packet, prefix));
+      if (run === stableIntervals || (recovering && run >= 3)) {
         if (width !== sampleWidth || height !== sampleHeight || flags !== sampleFlags) setOffsets(width, height, flags);
         const pixels = new Uint8Array(packet, prefix);
         for (let i = 0; i < signature.length; i++) signature[i] = pixels[offsets[i]];
       }
-      const bridge = distance === 2 && previous.run === stableIntervals &&
-        flags === sampleFlags && width === sampleWidth && height === sampleHeight &&
-        elapsed >= previous.period * 1.9 && elapsed <= previous.period * 2.1 &&
-        similar(new Uint8Array(packet, prefix));
       input.previous = adjacent || bridge ? previous : undefined;
       input.bridged = bridge;
-      return { pts, presented, display, period, run, segment: input.segment };
+      const allowRecovery = bridge && mature && previous.period === 1000 / 60 &&
+        Math.max(width, height) <= 1280 && Math.min(width, height) <= 720;
+      return { pts, presented, display, period: bridge ? previous.period : period, run,
+        recovering: recovering || allowRecovery, segment: input.segment };
     };
   }
 
@@ -530,12 +538,12 @@
     function pump() {
       if (!buffer || buffer.updating || disposed) return;
       try {
-        const time = element.currentTime;
+        const time = shortHistory || !segments.length ? element.currentTime : 0;
         // Lossless 4K fragments can fill Chrome's quota before the playback queue drains.
         if (shortHistory && time - lastTrim > .45 && trimHistory(time - .25)) return;
         if (segments.length) {
           appending = segments.shift();
-          if (appending.entries[0]?.measured) {
+          if (appending.entries[0]?.profileWindow) {
             const now = performance.now();
             for (const entry of appending.entries) entry.appendStart = now;
           }
@@ -587,7 +595,7 @@
             const mask = hevcSyncSamples(appending.bytes, appending.entries.length);
             for (const [i, entry] of appending.entries.entries()) if (mask & (1 << i)) syncTimes.push(entry.tick / 90000);
           }
-          if (appending.entries[0]?.measured) for (const entry of appending.entries) entry.appendedAt = now;
+          if (appending.entries[0]?.profileWindow) for (const entry of appending.entries) entry.appendedAt = now;
           if (useAdaptiveBuffer && appending.entries.length && !appending.beforeReset) {
             const duration = appending.entries.length * appending.duration;
             const floor = Math.max(.030, 2 * appending.duration - .001);
@@ -612,16 +620,16 @@
         const ranges = buffer.buffered;
         const tail = ranges.length - 1;
         readyThrough = tail >= 0 ? ranges.end(tail) : 0;
-        const bufferStart = tail >= 0 ? ranges.start(tail) : 0;
+        const bufferStart = !starting && tail >= 0 ? ranges.start(tail) : 0;
         if (completed?.entries.length) {
           pendingFragments--;
           const first = completed.entries[0];
           const last = completed.entries.at(-1);
           if (!completed.beforeReset) lastAppended = last.tick;
-          if (!completed.beforeReset && first.measured) diagnostics('appends', { at: now, generation: first.generation,
+          if (!completed.beforeReset && first.profileWindow) diagnostics('appends', { at: now, generation: first.generation,
             epoch: first.epoch, sourceId: first.sourceId, count: completed.entries.length, firstTick: first.tick, lastTick: last.tick,
             receivedAt: first.receivedAt, appendStart: first.appendStart, playTick: Math.round(element.currentTime * 90000),
-            tailTick: Math.round(readyThrough * 90000), leadMs: bufferLead() * 1000, rate: element.playbackRate });
+            tailTick: Math.round(readyThrough * 90000), leadMs: bufferLead() * 1000, rate: element.playbackRate }, first.profileWindow);
         }
         const startupMs = useAdaptiveBuffer ? 31 : playbackReserveMs || (useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25);
         const startupLead = Math.max(startupMs / 1000, frameDuration * 2 - 0.001);
@@ -669,9 +677,10 @@
       const tick = Math.round(metadata.mediaTime * 90000);
       const entry = timestamps.get(tick);
       if (entry) timestamps.delete(tick);
-      if (!entry || element.paused) return onFrame(now, metadata, entry);
+      if (!entry) return onFrame(now, metadata);
+      if (element.paused) return onFrame(now, metadata, entry, true);
       lastPresented = tick;
-      if (entry.measured) {
+      if (entry.profileWindow) {
         entry.bufferLeadMs = bufferLead() * 1000;
         entry.playbackRate = element.playbackRate;
         if (useAdaptiveBuffer) entry.targetLeadMs = lowLead * 1000;
@@ -792,6 +801,7 @@
     const pendingAdmissions = [];
     const pairFrame = framePairing();
     const samples = [];
+    let profileWindow = 0;
     let statsMode = 'off';
     let profile, debugProfiling = false, nextDiagnosticId = 0, statsPanel, detailedStats, statsWindow, statsPosition, statsEpochAt = 0;
     const counters = { captured: 0, sent: 0, accepted: 0, received: 0, queueDrops: 0, lateDrops: 0, drawn: 0, resets: 0,
@@ -839,6 +849,7 @@
     };
     let generation = 0, configuring = false, missingSince, setupTimer;
     let lastSourcePts, lastSourceNumber, lastOutputNumber, nextOutputTick, pairSegment = 0;
+    let outputOrdinalBreaks = 0;
     const pipelineHistory = [];
     const intervals = [];
     const sortedIntervals = [];
@@ -960,6 +971,7 @@
     function updateProfiling() {
       const enabled = debugProfiling || statsMode === 'detailed';
       if (enabled && output && stream.enableProfiling && !profile) {
+        profileWindow++;
         profile = { source: [], rgbaFallbacks: [], capture: [], transport: [], serverSends: [], ingress: [], mse: [], appends: [], waitEvents: [] };
         resetPipelineWindow();
         observeLongTasks(profile);
@@ -968,13 +980,24 @@
         taskObserver?.disconnect();
         taskObserver = undefined;
         profile = undefined;
+        samples.length = 0;
         resetPipelineWindow();
         stream.disableProfiling();
       }
     }
 
+    function outputStatsSnapshot(at) {
+      return { at, drawn: counters.drawn, compositorSubmitted: counters.compositorSubmitted,
+        outputVisibilityChanges: counters.outputVisibilityChanges, outputOrdinalBreaks,
+        hasOrdinal: lastOutputNumber !== undefined };
+    }
+
+    function hasOutputOrdinals() {
+      return statsWindow.hasOrdinal && statsWindow.outputOrdinalBreaks === outputOrdinalBreaks;
+    }
+
     function statsSnapshot(at) {
-      return { at, ...counters, pictureChanges: counters.outputVisibilityChanges,
+      return { at, ...counters, outputOrdinalBreaks, hasOrdinal: lastOutputNumber !== undefined,
         sourceDrops: video.getVideoPlaybackQuality().droppedVideoFrames,
         outputDrops: outputVideo.getVideoPlaybackQuality().droppedVideoFrames };
     }
@@ -998,14 +1021,17 @@
       const ratesRow = wrap(statsPanel);
       const rates = new Map();
       for (const [key, label] of [['sourceCallbacks', 'statsSourceCallbacks'], ['sourceSubmitted', 'statsSourceSubmitted'],
-        ['sent', 'statsSent'], ['accepted', 'statsAccepted'], ['received', 'statsReceived'], ['appended', 'statsAppended'],
-        ['compositorSubmitted', 'statsCompositor']]) {
+        ['sent', 'statsSent'], ['accepted', 'statsAccepted'], ['received', 'statsReceived'], ['appended', 'statsAppended']]) {
         rates.set(key, { label, node: append(ratesRow) });
       }
-      const outputRate = append(ratesRow);
+      const outputRow = wrap(statsPanel);
+      const compositor = append(outputRow);
+      const outputRate = append(outputRow);
+      const outputDrops = append(outputRow);
+      const outputMisses = append(outputRow);
       const details = append(statsPanel);
       const dropsRow = wrap(details);
-      const drops = ['statsCallbackMisses', 'statsCaptureDrops', 'statsOutputDrops', 'statsSourceDrops',
+      const drops = ['statsCallbackMisses', 'statsCaptureDrops', 'statsSourceDrops',
         'statsDuplicatePts', 'statsGateFiltered'].map(key => [key, append(dropsRow)]);
       const coverage = append(details);
       const latencyHeading = append(details, heading);
@@ -1022,14 +1048,18 @@
       const sparseNote = append(details);
       sparseNote.textContent = t('statsSparseNote');
       const pipeline = append(statsPanel, { 'margin-top': '6px' });
-      return { picture, dimensions, sourceFps, windowLabel, rates, outputRate, details, drops, coverage, latencies, sparseNote, pipeline };
+      return { picture, dimensions, sourceFps, windowLabel, rates, compositor, outputRate, outputDrops, outputMisses,
+        details, drops, coverage, latencies, sparseNote, pipeline };
     }
 
     const sourcePlayingForStats = () => enabled() && video.isConnected && !video.ended && video.readyState >= 2;
     function updateDetailedPicture() {
       detailedStats.picture.textContent = t(outputVisible ? 'statsEnhanced' : 'statsOriginal');
       detailedStats.pictureChanges = counters.outputVisibilityChanges;
+      detailedStats.compositor.textContent = t('statsCompositor', '—');
       detailedStats.outputRate.textContent = t('statsOutput', '—');
+      detailedStats.outputDrops.textContent = t('statsOutputDrops', '—');
+      detailedStats.outputMisses.textContent = t('statsOutputMisses', '—');
     }
 
     function restartStatsWindow() {
@@ -1094,17 +1124,23 @@
         return;
       }
       const elapsed = now - statsWindow?.at;
-      if (statsWindow?.outputVisible === outputVisible && elapsed < 1000) return;
+      const samePicture = statsWindow?.outputVisibilityChanges === counters.outputVisibilityChanges;
+      if (samePicture && elapsed < 1000) return;
       const cadence = sourceCadences.get(video);
       const first = cadence?.[0], last = cadence?.at(-1);
       const sourceFps = last?.mediaTime > first?.mediaTime ?
         Math.round((last.presentedFrames - first.presentedFrames) / (last.mediaTime - first.mediaTime)) : '—';
-      const outputFps = outputVisible && statsWindow?.outputVisible ?
-        Math.round((counters.drawn - statsWindow.drawn) * 1000 / elapsed) : '—';
-      const label = t('statsCompactFps', sourceFps, outputFps);
+      let key = 'statsCompactFps', outputFps = '—';
+      if (outputVisible && samePicture) {
+        const submitted = hasOutputOrdinals();
+        const counter = submitted ? 'compositorSubmitted' : 'drawn';
+        outputFps = Math.round((counters[counter] - statsWindow[counter]) * 1000 / elapsed);
+        key = submitted ? 'statsCompactCompositor' : 'statsCompactCallbacks';
+      }
+      const label = t(key, sourceFps, outputFps);
       if (statsPanel.textContent !== label) statsPanel.textContent = label;
       if (!statsWindow) statsPanel.style.setProperty('display', 'block', 'important');
-      statsWindow = { at: now, drawn: counters.drawn, outputVisible };
+      statsWindow = outputStatsSnapshot(now);
     }
 
     function updateDetailedStats(now) {
@@ -1150,15 +1186,18 @@
       detailedStats.sourceFps.textContent = t('statsSourceFps', sourceFps);
       detailedStats.windowLabel.textContent = t('statsRecent', elapsed.toFixed(1));
       for (const [key, { label, node }] of detailedStats.rates) {
-        const unknown = (key === 'compositorSubmitted' && lastOutputNumber === undefined) ||
-          (key === 'sourceSubmitted' && (lastSourceNumber === undefined || change('sourceUnknownOrdinals')));
+        const unknown = key === 'sourceSubmitted' && (lastSourceNumber === undefined || change('sourceUnknownOrdinals'));
         node.textContent = t(label, unknown ? '—' : fps(key));
       }
-      const outputRate = outputVisible && current.pictureChanges === statsWindow.pictureChanges ? fps('drawn') : '—';
-      detailedStats.outputRate.textContent = t('statsOutput', outputRate);
+      const enhanced = outputVisible && !change('outputVisibilityChanges');
+      const submitted = enhanced && hasOutputOrdinals();
+      detailedStats.compositor.textContent = t('statsCompositor', submitted ? fps('compositorSubmitted') : '—');
+      detailedStats.outputRate.textContent = t('statsOutput', enhanced ? fps('drawn') : '—');
+      detailedStats.outputMisses.textContent = t('statsOutputMisses', submitted ? change('outputCallbackMisses') : '—');
       const outputDrops = change('outputDrops');
+      detailedStats.outputDrops.textContent = t('statsOutputDrops', outputDrops >= 0 ? outputDrops : '—');
       const sourceDrops = change('sourceDrops');
-      const drops = [change('sourceUnknownOrdinals') ? '—' : change('callbackMisses'), change('queueDrops'), outputDrops >= 0 ? outputDrops : '—',
+      const drops = [change('sourceUnknownOrdinals') ? '—' : change('callbackMisses'), change('queueDrops'),
         sourceDrops >= 0 ? sourceDrops : '—', change('sourceDuplicatePts'), change('sourceGateFiltered')];
       const summary = recentPipeline(now);
       detailedStats.coverage.textContent = t('statsCoverage', ((summary.until - summary.from) / 1000).toFixed(1),
@@ -1384,7 +1423,8 @@
         counters.sourceFiltered++;
         return;
       }
-      if (!sourceAllowed()) {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!sourceAllowed(w, h)) {
         counters.sourceGateFiltered++;
         counters.sourceFiltered++;
         return;
@@ -1394,7 +1434,7 @@
         if (!configuring && generation === 0) configure();
         return;
       }
-      if (video.videoWidth !== sourceWidth || video.videoHeight !== sourceHeight) return configure();
+      if (w !== sourceWidth || h !== sourceHeight) return configure();
       if (video.mediaKeys) return stop(t('sourceProtectedStop'));
       if (previous && pts <= previous.pts) {
         counters.sourceFiltered++;
@@ -1417,9 +1457,17 @@
       submitFrame(now, metadata, frame, wrapped, false);
     }
 
-    function sourceAllowed() {
-      const eligibility = sourceEligibility(video, limits);
-      if (!eligibility.reason) return true;
+    // A full window has a fresh last object after each distinct timestamp.
+    // On seek or resize the window empties and cannot yield a cache hit.
+    let boundCadence, allowedSample;
+    function sourceAllowed(w = video.videoWidth, h = video.videoHeight) {
+      const sample = boundCadence[cadenceSampleCount - 1];
+      if (sample && sample === allowedSample && w === sourceWidth && h === sourceHeight) return true;
+      const eligibility = sourceEligibility(video, limits, w, h, boundCadence);
+      if (!eligibility.reason) {
+        allowedSample = sample;
+        return true;
+      }
       if (eligibility.waiting) show(false);
       else stop(eligibility.reason);
       return false;
@@ -1523,12 +1571,13 @@
 
     function drainCapture(readWaiting = true) {
       if (!active || (!readbacks[0]?.complete && !(readWaiting && waitingInput))) return;
-      if (!output || !enabled() || stream.readyState !== WebSocket.OPEN || !sourceAllowed()) {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!output || !enabled() || stream.readyState !== WebSocket.OPEN || !sourceAllowed(w, h)) {
         discardReadbacks();
         clearWaitingInput();
         return;
       }
-      if (video.videoWidth !== sourceWidth || video.videoHeight !== sourceHeight) return configure();
+      if (w !== sourceWidth || h !== sourceHeight) return configure();
       while (readbacks[0]?.complete) {
         const ready = readbacks[0];
         if (previous && ready.input.pts <= previous.pts) {
@@ -1864,8 +1913,10 @@
         return;
       }
       syncPresentation();
-      if (!configuring && video.videoWidth && video.videoHeight &&
-          (sourceWidth !== video.videoWidth || sourceHeight !== video.videoHeight)) configure();
+      if (!configuring) {
+        const w = video.videoWidth, h = video.videoHeight;
+        if (w && h && (sourceWidth !== w || sourceHeight !== h)) configure();
+      }
       if ((!output && !statsPanel) || presentation === 'original' ||
           (!enabled() && !(outputVisible && video.paused && !document.hidden))) return;
       if (checkGeometry || now - lastGeometryCheck > 250) updateGeometry(now);
@@ -1907,14 +1958,20 @@
           outputVideo.width = sourceWidth;
           outputVideo.height = sourceHeight;
           if (video.isConnected) syncPresentation();
-          output = mseOutput(outputVideo, configuration, (now, metadata, entry) => {
+          output = mseOutput(outputVideo, configuration, (now, metadata, entry, paused) => {
             counters.outputCallbacks++;
             // Anchor each epoch on a matched tick. Count ordinal advances even when the callback is filtered.
-            if (Number.isFinite(metadata.presentedFrames) && (entry || lastOutputNumber !== undefined)) {
-              const distance = metadata.presentedFrames - lastOutputNumber;
-              counters.compositorSubmitted += lastOutputNumber === undefined ? 1 : Math.max(0, distance);
+            const ordinal = metadata.presentedFrames;
+            const valid = Number.isSafeInteger(ordinal) && ordinal > 0;
+            if (!valid || (lastOutputNumber !== undefined && ordinal <= lastOutputNumber)) {
+              // Do not bridge an unknown interval or count a reset as a missed callback.
+              outputOrdinalBreaks++;
+              lastOutputNumber = undefined;
+            } else if (entry || lastOutputNumber !== undefined) {
+              const distance = lastOutputNumber === undefined ? 1 : ordinal - lastOutputNumber;
+              counters.compositorSubmitted += distance;
               if (distance > 1) counters.outputCallbackMisses += distance - 1;
-              lastOutputNumber = metadata.presentedFrames;
+              lastOutputNumber = ordinal;
             }
             if (!entry) {
               counters.outputUnmatched++;
@@ -1922,7 +1979,7 @@
             }
             if (entry.tick > nextOutputTick) counters.outputPtsGaps++;
             nextOutputTick = entry.tick + entry.duration;
-            if (outputVideo.paused || !enabled() || entry.epoch !== epoch || !usable || !sourceAllowed()) {
+            if (paused || !enabled() || entry.epoch !== epoch || !usable || !sourceAllowed()) {
               counters.outputFiltered++;
               return;
             }
@@ -1930,12 +1987,13 @@
             show(true);
             lastDrawn = now;
             counters.drawn++;
+            if (!profile || entry.profileWindow !== profileWindow) return;
             const display = metadata.expectedDisplayTime;
             const audioTime = video.currentTime * 1000 + display - performance.now();
             samples.push([now, entry.pts, +entry.synthetic, entry.rtt, entry.worker, display - entry.display,
               audioTime - entry.pts, 0, metadata.processingDuration * 1000, entry.copyMs]);
             if (samples.length > 2400) samples.shift();
-            if (profile && entry.measured) record(profile.mse, { at: now, generation, epoch: entry.epoch, mediaTime: metadata.mediaTime,
+            record(profile.mse, { at: now, generation, epoch: entry.epoch, mediaTime: metadata.mediaTime,
               tick: entry.tick, sourceId: entry.sourceId, synthetic: entry.synthetic, pts: entry.pts,
               capturedAt: entry.capturedAt, receivedAt: entry.receivedAt, appendStart: entry.appendStart, appendedAt: entry.appendedAt,
               presentationTime: metadata.presentationTime, expectedDisplayTime: display, playbackRate: entry.playbackRate,
@@ -1949,8 +2007,8 @@
             const interval = frameInterval();
             if (interval <= 20) return 'lowLatency';
             if (width * height === 2560 * 1440 && interval >= 31 && interval <= 36) return 'directQhd';
-          }, (series, row) => {
-            if (profile) record(profile[series], typeof row === 'function' ? row() : row);
+          }, (series, row, measured = profileWindow) => {
+            if (profile && measured === profileWindow) record(profile[series], typeof row === 'function' ? row() : row);
           }, completed => {
             if (!completed.beforeReset && completed.entries[0].epoch === epoch) {
               counters.appended += completed.entries.length;
@@ -1981,19 +2039,18 @@
       if (count !== expected) return stop(t('frameCountUnexpected'));
       pending.shift();
       if (input.epoch !== epoch || configuring || !output) return drainCapture();
-      const receivedAt = performance.now();
-      const rtt = receivedAt - input.now;
-      const worker = header.getFloat32(0, true);
-      const backendReady = header.getFloat64(4, true);
       const measure = profile;
+      const receivedAt = measure && performance.now();
+      const worker = measure && header.getFloat32(0, true);
       if (measure && input.socketAt !== undefined && socketAt !== undefined) {
+        const backendReady = header.getFloat64(4, true);
         const stages = { at: receivedAt, generation, epoch: input.epoch, sourceId: input.id, pts: input.pts,
           count, first: true, uploadPortMs: input.socketAt - input.postedAt,
           capturedAt: input.now, uploadSocketAt: input.socketAt - performance.timeOrigin, receiveSocketAt: socketAt - performance.timeOrigin,
           socketSendMs: input.sendMs, nativeMs: worker, socketOutsideNativeMs: socketAt - input.socketAt - worker,
           returnPortMs: 0, materializeMs: 0,
           deliveryWaitMs: performance.timeOrigin + receivedAt - socketAt, payloadBytes: data.byteLength - prefixSize,
-          backendToPageMs: Math.max(0, performance.timeOrigin + receivedAt - backendReady), rttMs: rtt };
+          backendToPageMs: Math.max(0, performance.timeOrigin + receivedAt - backendReady), rttMs: receivedAt - input.now };
         const backendReceived = header.getFloat64(20, true);
         stages.hostReceivedAt = backendReceived - performance.timeOrigin;
         stages.uploadToBackendMs = Math.max(0, backendReceived - input.postedAt);
@@ -2013,13 +2070,18 @@
       }
       const hevcEntries = [];
       const hevcDuration = header.getUint32(prefixSize + 20, true);
+      const firstTick = header.getUint32(prefixSize + 16, true);
       for (let index = 0; index < count; index++) {
         const synthetic = count === 2 && index === 0;
+        const tick = firstTick + index * hevcDuration;
+        if (!measure) {
+          hevcEntries.push({ synthetic, tick, duration: hevcDuration, epoch: input.epoch });
+          continue;
+        }
         const pts = synthetic ? (input.previous.pts + input.pts) / 2 : input.pts;
         const display = synthetic ? (input.previous.display + input.display) / 2 : input.display;
-        const tick = header.getUint32(prefixSize + 16, true) + index * hevcDuration;
-        hevcEntries.push({ pts, display, synthetic, rtt, worker, receivedAt, copyMs: input.copyMs,
-          sourceId: input.id, capturedAt: input.now, tick, duration: hevcDuration, generation, epoch, measured: !!measure });
+        hevcEntries.push({ pts, display, synthetic, rtt: receivedAt - input.now, worker, receivedAt, copyMs: input.copyMs,
+          sourceId: input.id, capturedAt: input.now, tick, duration: hevcDuration, generation, epoch, profileWindow });
       }
       if (count === 1) counters.singleGroups++;
       else counters.doubleGroups++;
@@ -2036,6 +2098,7 @@
     const invalidateGeometry = () => { checkGeometry = true; };
     const resizeObserver = new ResizeObserver(invalidateGeometry);
     function bindVideo() {
+      allowedSample = undefined;
       resetSharedReadback();
       videoListeners = new AbortController();
       const scoped = { signal: videoListeners.signal };
@@ -2045,7 +2108,7 @@
       video.addEventListener('emptied', resetSharedReadback, scoped);
       video.addEventListener('encrypted', () => stop(t('sourceProtectedStop')), scoped);
       resizeObserver.observe(video);
-      sourceCadence(video);
+      boundCadence = sourceCadence(video);
       sourceCaptures.set(video, capture);
       const bound = video;
       scoped.signal.addEventListener('abort', () => {
@@ -2093,6 +2156,7 @@
     setStatsMode(connection.statsMode);
     animationTicket = requestAnimationFrame(render);
     function setLimits(updated) {
+      allowedSample = undefined;
       limits = updated;
       sourceAllowed();
     }

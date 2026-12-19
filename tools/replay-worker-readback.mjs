@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fixture, startPage, flush } from './frame-player-fixture.mjs';
+import { sourceCallbackGaps } from './source-task-overlap.mjs';
 
 async function replay(run, fps) {
   // Use small dummy pixels. This checks the actual ordering/credit path, not pixel similarity or transport speed.
@@ -93,6 +94,9 @@ for (const path of paths) {
     const rows = samples.flatMap(run => run.rows.filter(row => row.ready !== undefined));
     const sync = rows.map(row => row.sync + (row.pack ?? 0));
     const ready = rows.map(row => row.ready - row.begin);
+    const gaps = samples.flatMap(run => sourceCallbackGaps(run.rows.map(row => ({
+      presented: row.id, at: row.now, dispatchMs: row.begin - row.now, syncMs: row.sync,
+    }))));
     const ages = [];
     // NV12 did not include the production waiting slot in the Chrome microbenchmark.
     if (samples[0].format === 'rgba') {
@@ -102,6 +106,9 @@ for (const path of paths) {
       }
     }
     console.log(JSON.stringify({ fps, key, callbacks: samples.map(r => r.callbacks),
+      missed: samples.map(r => r.missed), gapIntervals: gaps.length,
+      ...(gaps.length && { gapEntryMs: quantiles(gaps.map(row => row.entryGapMs)),
+        gapDispatchMs: quantiles(gaps.map(row => row.dispatchMs)), previousSyncMs: quantiles(gaps.map(row => row.previousSyncMs)) }),
       callbacksPerMediaSecond: samples.reduce((sum,r) => sum + r.callbacks, 0) / (samples.length * seconds),
       completed: rows.length, sync: quantiles(sync), ready: quantiles(ready),
       ...(packOnly && { beforePack: quantiles(rows.map(row => row.ready - row.begin - row.pack)),

@@ -22,7 +22,9 @@ Web VFG adds real-time frame interpolation to web videos in Chrome on Windows. I
 2. Open the Web VFG popup and choose **Enhance this video** or **Find and enhance video**. If Chrome asks, allow the site to access your device. If the popup shows **Allow embedded video detection**, select it and grant access to the embedded player's site.
 3. Select **Turn off and restore video** to return to the original picture and turn off automatic enhancement.
 
-Use **Source limits** to set the maximum source resolution and frame rate. The defaults are **1440p** and **45 FPS**. Web VFG remembers enabled sites and your settings. Under **Video stats**, select **Compact FPS** to see the source and enhanced frame rates, or **Detailed diagnostics** for troubleshooting. If enhancement is unavailable, the original video keeps playing.
+Use **Source limits** to set the maximum source resolution and frame rate. The defaults are **1440p** and **45 FPS**. Web VFG remembers enabled sites and your settings. If enhancement is unavailable, the original video keeps playing.
+
+Under **Video stats**, select **Compact FPS**. A reading of `60 → 120 FPS · Compositor` means the source runs at about 60 FPS and the enhanced video submits about 120 frames per second to Chrome’s compositor. When frame numbers are unreliable, the right side shows the valid callback rate and says `Callbacks`. Neither rate confirms what reached the screen. **Detailed diagnostics** shows both rates, browser drops and missed callbacks separately.
 
 ## Screenshots
 

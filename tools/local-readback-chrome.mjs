@@ -11,13 +11,14 @@ export async function productionPacker() {
   return script.match(/function packSharedPixels\([\s\S]+?\n  }/)[0];
 }
 
-export async function localChrome({ file, folder, config, modes, setup, onRun }) {
+export async function localChrome({ file, folder, config, modes, setup, onRun, serve, onPage, display }) {
   const { size } = await stat(file);
   const dir = resolve(folder);
   await mkdir(dir);
   const extension = await mkdtemp(join(dir, 'extension-'));
 
   const server = createServer((request, response) => {
+    if (serve?.(request, response)) return;
     if (request.url !== '/sample.mp4') {
       response.setHeader('Content-Type', 'text/html');
       if (request.url === '/strict') response.setHeader('Content-Security-Policy',
@@ -40,13 +41,17 @@ export async function localChrome({ file, folder, config, modes, setup, onRun })
   const origin = 'http://127.0.0.1:' + server.address().port;
   await setup({ extension, origin, server });
   const chrome = spawn(join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe'), [
-    '--headless=new', '--no-first-run', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
+    ...(display ? ['--window-size=1450,950'] : ['--headless=new']),
+    '--no-first-run', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
     '--disable-background-networking', '--user-data-dir=' + join(dir, 'profile'), 'about:blank',
-  ], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  ], { windowsHide: !display, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   await once(chrome, 'spawn');
   const close = once(chrome, 'close');
   let id = 0, buffer = '';
   const pending = new Map();
+  const contexts = new Map();
+  let extensionId;
+  let traceComplete;
   chrome.stdio[3].on('error', () => {});
   chrome.stdio[4].setEncoding('utf8');
   chrome.stdio[4].on('data', data => {
@@ -54,13 +59,19 @@ export async function localChrome({ file, folder, config, modes, setup, onRun })
     for (let end; (end = buffer.indexOf('\0')) >= 0;) {
       const response = JSON.parse(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
+      if (response.method === 'Tracing.tracingComplete') traceComplete?.(response.params);
+      if (onPage && response.method === 'Runtime.executionContextCreated') {
+        const context = response.params.context;
+        if (context.auxData?.type === 'isolated' && context.origin.startsWith('chrome-extension://') &&
+            new URL(context.origin).hostname === extensionId) contexts.set(response.sessionId, context);
+      }
       pending.get(response.id)?.(response);
     }
   });
   function command(method, params = {}, sessionId) {
     return new Promise((resolve, reject) => {
       const number = ++id;
-      const timer = setTimeout(() => { pending.delete(number); reject(Error(`${method} timed out`)); }, 7000);
+      const timer = setTimeout(() => { pending.delete(number); reject(Error(`${method} timed out`)); }, display ? 25000 : 7000);
       pending.set(number, result => {
         clearTimeout(timer);
         pending.delete(number);
@@ -71,12 +82,33 @@ export async function localChrome({ file, folder, config, modes, setup, onRun })
     });
   }
 
+  let finishDisplay;
   try {
     const browser = (await command('Browser.getVersion')).product;
-    await command('Extensions.loadUnpacked', { path: extension });
-    for (const mode of modes) {
+    extensionId = (await command('Extensions.loadUnpacked', { path: extension })).id;
+    for (const [index, mode] of modes.entries()) {
       const { targetId } = await command('Target.createTarget', { url: origin + '/' + mode });
       const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
+      if (onPage) {
+        await command('Runtime.enable', {}, sessionId);
+        const deadline = Date.now() + 10000;
+        while (!contexts.has(sessionId) && Date.now() < deadline) await wait(30);
+        const world = contexts.get(sessionId);
+        if (!world) throw Error('Missing local extension context');
+        contexts.delete(sessionId);
+        if (display) {
+          await command('Page.bringToFront', {}, sessionId);
+          await wait(1200);
+          const complete = new Promise(resolve => { traceComplete = resolve; });
+          finishDisplay = await display({ command, complete, dir, index });
+        }
+        await onPage({ origin, index, call: async (functionDeclaration, value) => {
+          const response = await command('Runtime.callFunctionOn', { executionContextId: world.id, functionDeclaration,
+            arguments: [{ value }], returnByValue: true }, sessionId);
+          if (response.exceptionDetails) throw Error('Test extension call failed');
+          return response.result.value;
+        } });
+      }
       const timeout = Date.now() + 45000 + config.seconds * 30000;
       let count = -1;
       for (;;) {
@@ -85,8 +117,8 @@ export async function localChrome({ file, folder, config, modes, setup, onRun })
           if (!result.value.startsWith('{')) throw Error(result.value);
           const data = JSON.parse(result.value);
           if (count !== data.runs.length || data.done) {
-            await writeFile(join(dir, mode + '.json'), JSON.stringify({ browser, config, ...data }));
-            if (count < 0) console.log(browser, mode, data.tests, data.violations ?? '');
+            await writeFile(join(dir, mode + (onPage ? '-' + index : '') + '.json'), JSON.stringify({ browser, config, ...data }));
+            if (count < 0) console.log(browser, mode, data.tests ?? '', data.violations ?? '');
             for (const metrics of data.runs.slice(Math.max(0,count))) onRun(metrics);
             count = data.runs.length;
           }
@@ -95,9 +127,13 @@ export async function localChrome({ file, folder, config, modes, setup, onRun })
         if (Date.now() > timeout) throw Error('Benchmark timed out');
         await wait(500);
       }
+      const finish = finishDisplay;
+      finishDisplay = undefined;
+      await finish?.();
       await command('Target.closeTarget', { targetId });
     }
   } finally {
+    await finishDisplay?.().catch(() => {});
     await command('Browser.close').catch(() => chrome.kill());
     await close;
     server.close();
