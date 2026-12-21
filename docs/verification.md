@@ -286,9 +286,11 @@ node tools/summarize-uplink.mjs build/diagnose-720-1218/recovery-summary build/d
 
 ## VFG 等待与推理长尾
 
-相同 720p60 NV12 像素、PTS、速率和环境交替对照，记录 VFG 墙钟、事件、调用和同步时间、超过 16.67 ms 的组数、ACK 与完整回包 P95/P99、接纳率和丢弃。分别验证低负载及可复现的慢区间，诊断与普通模式分开。保留优化需有可复查的阶段收益，不降低画质、不破坏帧序与时长、接纳和资源回收。对连续样片比较所有编码帧像素，覆盖 seek、重配及断线。未复现的历史尖峰须单独说明。对暂停恢复时的重新请求检查首组耗时，模拟慢驱动时验证帧线程无需等待，销毁设备前停止线程池回调。
+相同 720p60 NV12 像素、PTS、速率和环境交替对照，记录 VFG 墙钟、事件、调用和同步时间、超过 16.67 ms 的组数、ACK 与完整回包 P95/P99、接纳率和丢弃。分别验证低负载及可复现的慢区间，诊断与普通模式分开。保留优化需有可复查的阶段收益，不降低画质、不破坏帧序与时长、接纳和资源回收。对连续样片比较所有编码帧像素，覆盖 seek、重配及断线。未复现的历史尖峰须单独说明。记录静默恢复后的首组耗时和实际 GPU 频率。
 
-### GPU Boost 开关验收
+### GPU Boost 开关验收（历史）
+
+以下开关与设备级 Boost 记录适用于旧混合版本，当前版本由驱动管理频率。[当前复测方法](#复测方法)
 
 检查中英文弹窗默认关闭、旧设置及非法值回退、主动勾选、持久化和取消勾选。默认及旧客户端启动时所有双张组都不得请求 Boost。在支持的接电机器上核对主动开启、同会话热切换、错会话隔离及强制禁用。检查组序、ACK、计时、追加及额度、重配与断开。
 
@@ -337,16 +339,13 @@ Release 配置与构建、帧流水线与 MVP 检查、汇总工具新旧记录�
 
 ### 复测方法
 
-在开发版 Release 的 Host 同名 txt 配置就绪后运行。下例以当前目录下已有的 720p60 视频为输入。`default` 模拟未传字段，`off` 明确关闭，`auto` 显式勾选并服从供电条件，`toggle` 在支持 Boost 的接电机器上检查同会话切换。默认每轮 30 秒，末尾追加 `30 off` 可关闭详细诊断。追加 `12 detailed 12` 可在第六秒插入 12 秒静默，保持连接和源 PTS 连续。详细模式的驱动请求计数仅统计已收到的完整追踪批，组总耗时与收发统计覆盖全部二进制回包。
+在开发版 Release 的 Host 同名 txt 配置就绪后运行。下例以当前目录下已有的 720p60 视频为输入。`default` 和 `off` 兼容现有回放命令，均由驱动调频。默认每轮 30 秒，末尾追加 `30 off` 可关闭详细诊断。追加 `12 detailed 12` 可在第六秒插入 12 秒静默，保持连接和源 PTS 连续。
 
 ```powershell
 ffmpeg -v error -ss 5 -i 720p60.mp4 -frames:v 180 -pix_fmt nv12 -f rawvideo build/vfg-720p60.nv12
 node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 default build/default.json 10
-node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 toggle build/toggle.json 12
-node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 off build/off1.json
-node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 auto build/on1.json
-node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 auto build/on2.json
-node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 off build/off2.json
+node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 default build/resume.json 12 detailed 12
+node tools/check-vfg-tail.mjs build/vfg-720p60.nv12 off build/plain.json 30 off
 ```
 
 ## 720p 原生 YUV 与取帧回调
@@ -393,7 +392,7 @@ node tools/check-frame-pipeline.mjs
 | 场景 | 预期与验证方式 |
 | --- | --- |
 | 门槛与设置 | 检查各档横竖屏尺寸和帧率的边界，超过任一所选门槛时恢复原画面。改动设置后重新检查当前会话，重启扩展后读取保存的设置。策略脚本涵盖门槛、拖动后重新检测和设置持久化。 |
-| 扩展弹窗 | 核对中英文及浅色和深色布局。用鼠标拖动两个滑块，确认读数即时更新、后台刷新不打断预览，松开后只保存最终档。用 Tab、方向键和空格操作各控件并检查焦点。逐档核对分辨率、帧率、统计及 GPU Boost 的实际存储值。重新打开后还原选择，保存失败时显示原因并恢复后台保存值。 |
+| 扩展弹窗 | 核对中英文及浅色和深色布局。用鼠标拖动两个滑块，确认读数即时更新、后台刷新不打断预览，松开后只保存最终档。用 Tab、方向键和空格操作各控件并检查焦点。逐档核对分辨率、帧率及统计 的实际存储值。重新打开后还原选择，保存失败时显示原因并恢复后台保存值。 |
 | 自动增强开关 | 在普通网页和浏览器内部页切换主开关，重新打开后核对保存状态。关闭时停止当前会话，恢复原视频。核对开关和播放状态独立显示，未启用、无视频、正常增强和等待授权期间没有冗余操作。按场景核对站点及嵌入授权、回环询问与拒绝、CDN 恢复、重试及切换入口，检查授权失败时原画面和全局开关状态。 |
 | 扩展图标 | 核对工具栏所需的小尺寸 PNG 和管理页与安装用的资源。Chrome 可加载扩展并显示新图标，弹窗使用相同标识。检查发行 ZIP 中清单引用的图标路径和实际尺寸。 |
 | 视频统计 | 检查默认关闭及档位持久化。每秒提交 60 帧、有效回调 47 次时，简洁档显示 `30 → 60 FPS`，详细档顶部显示原分辨率、前后帧率及口径，回显组分列 60、47、浏览器丢帧和漏采 13。缺少序号时简洁档显示 `30 → 47 FPS`，详细档说明回调口径和原因。等待或临时回退时简洁档显示 `30 → — FPS`，详细档说明原画面状态。检查暂停和后台隐藏、拖动或重配后重新采样，以及简洁档和关闭档的 Host 诊断状态。 |
@@ -409,10 +408,10 @@ node tools/check-frame-pipeline.mjs
 | HLS 点播 | 验证明文和 AES-128 点播可试读与拖动，附加规则覆盖入口之后的清单与分片。覆盖后台 `403` 后页内重试、实际配额不足、密钥缺头后重试一次及独立密钥来源、持续 `403` 等失败场景。检查失败或离开文档后规则清理。 |
 | 像素与绿屏 | 用源码构建的像素校验比较上行与后台收到的 NV12 字节，以及编码前与解码后的 NV12。离线包用彩条样片确认插帧实际生效后继续播 10 秒，并检查第 10 秒的颜色。 |
 | 性能 | 用相同样片、设置和显示刷新率对比源帧接纳率、队列丢帧、各阶段 P95 与 PresentMon 实显。页面帧回调和 Windows 实显分别报告。[性能复测](#性能复测) |
-| 开发依赖 | 缺少 NVENC 头文件时，CMake 配置自动下载固定版本并校验 SHA-256。默认开发构建仅用 CMake 自动下载、校验 VFX wheel 并提取 DLL 和许可文件，无需安装 Python。缓存就绪后可离线重新配置和构建，删除单个运行库文件后可用缓存 wheel 补齐。已有 Video Codec SDK 可通过 `NVENC_ROOT` 使用。 |
+| 开发依赖 | 缺少 NVENC 头文件时，CMake 配置自动下载固定版本并校验 SHA-256。开发和发行构建自动校验 NVRTC wheel，生成内嵌 PTX。默认开发构建自动校验 VFX wheel 并提取 DLL 和许可文件，无需安装 Python 或 CUDA Toolkit。缓存就绪后可离线重新配置和构建，删除单个运行库文件后可用缓存 wheel 补齐。已有 Video Codec SDK 可通过 `NVENC_ROOT` 使用。 |
 | CI 标签发布 | 推送 `main` 或其他日常开发分支时无工作流运行。推送与项目版本一致的 `v*` 标签时，Windows 构建、验证 ZIP，并在 `WEBVFG_VFX_REDISTRIBUTION=true` 时将 ZIP 和 SHA-256 发布到对应 GitHub Release。缺少再分发设置时，发布任务给出明确报错。 |
 | CI 依赖缓存 | 标签打包复用开发构建的 CMake 依赖准备逻辑。同一标签重跑时可恢复其缓存，命中时打包日志无对应依赖的上游下载，缺失时仍可下载并校验。核对 `WEBVFG_VFX_REDISTRIBUTION` 对 wheel 缓存及产物分发的控制。 |
-| 离线安装 | CI 检查 ZIP 包含两个 C++ 可执行文件和所需 VFG 运行库，并排除 Python 运行时及其依赖。手工升级时重新运行安装入口，并确认 Chrome 注册指向新版 Host。 |
+| 离线安装 | 本地和 CI 在最终 ZIP 内按路径检查两个 C++ 可执行文件、五个 NVIDIA DLL 和三个 VC++ DLL，缺失或空文件必须阻断打包。排除驱动 DLL、NPP、NVRTC、外置 PTX、Boost 控制模块和诊断工具，CI 另查 Python。解压到独立目录后验证 Worker 能处理两档样片。手工升级时重新运行安装入口，并确认 Chrome 注册指向新版 Host。 |
 | 双语安装指南 | 发行 ZIP 根目录包含默认英文 `README.md` 和简体中文 `README.zh-CN.md`。两份指南顶部使用相对链接互相切换，解压后从任一版本都能打开另一版本。打包脚本校验两份文件及其切换链接。 |
 | 项目许可证 | 用发布脚本生成 Windows ZIP，核对根目录的 `LICENSE` 与仓库文件逐字节一致，Boost 和 NVIDIA 许可文件仍在包内。打包脚本检查 ZIP 中的 `LICENSE` 存在且非空。 |
 | 双语界面 | 简体中文和英文环境下分别验证扩展元数据、弹窗、网页状态和关键错误提示。第三种语言使用英文。检查两套资源键和占位符一致，握手及错误分支通过字段判断。 |
@@ -435,6 +434,399 @@ node tools/check-frame-pipeline.mjs
 ### 扩展图标
 
 2026-12-19，Chrome 159 加载开发扩展，验证工具栏弹窗入口、弹窗标识、扩展管理页的 48 像素图标和全部清单图标的解码。开发构建、策略与帧流水线回归、Windows 发行打包均通过。ZIP 内的清单图标路径和五种 PNG 尺寸均与开发构建一致。
+
+## CUDA 生产链路验收
+
+开发、分阶段计时及发行版均使用同一套 CUDA 帧处理。检查 Worker 导入表、离线包内容、无 NVRTC 运行库的启动、无 D3D / DXGI 和 Boost 模块依赖、旧偏好兼容及 Unicode 目录启动。普通构建关闭分阶段日志，打包构建还关闭编码前像素导出。转色源文件修改后应重新生成 PTX。
+
+两档样片分别核对前 32 张 NV12 的编码前后字节、旧 CUDA 哈希及混合基线误差。检查 NV12、I420、RGBA、非对齐行距、格式切换、双槽归还再用、慢消费者、seek、重配及断线恢复。用同样片、驱动自动调频交错复测并记录实测时钟，保持既有 P95/P99 和内存门槛，保留超线项。发行包解压后用独立目录启动，核对帧序和恢复。浏览器实显与多设备覆盖另记。
+
+### 当前离线复测
+
+使用开发版 Host 同名 txt 和[同批样片](#离线复现)。以下 PowerShell 示例使用新的报告目录，先用正常 Release 复测。FFmpeg 需支持 HEVC 解码和 `trace_headers`。计时构建单独放置，Host 读取同名 txt 的第一行作为 Worker 和运行库根目录。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$report = 'build/cuda-recheck'
+$bin = 'build/native-player/Release'
+$libs = 'build/sdk-cache/nvvfx/libs'
+$ffmpeg = 'ffmpeg.exe'
+New-Item -ItemType Directory -Path "$report/$bin","$report/$libs" | Out-Null
+cmake --preset windows-dev
+cmake --build --preset windows-release
+cmake --build build/native-player --config Release --target webvfg-cuda-nvenc-check
+node tools/check-mvp-policy.mjs
+node tools/check-frame-pipeline.mjs
+node tools/check-native-colors.mjs "$report/colors" $ffmpeg
+node tools/check-cuda-nvenc.mjs "$bin/webvfg-cuda-nvenc-check.exe" $libs "$report/roundtrip" $ffmpeg
+node tools/check-worker-session.mjs "$bin/webvfg-native-host.exe" "$study/1440p.nv12" "$study/2160p.nv12"
+cmake --preset windows-dev -B "$report/stages" -DWEBVFG_FRAME_STAGE_CHECK=ON -DWEBVFG_HOST_BUFFER_STUDY=ON
+cmake --build "$report/stages" --config Release --target vfg-frames webvfg-native-host
+Copy-Item -LiteralPath "$report/stages/Release/vfg-frames.exe","$report/stages/Release/webvfg-native-host.exe" -Destination "$report/$bin"
+foreach ($dll in 'cudart64_12.dll','NVCVImage.dll','NVVideoEffects.dll','nvVFXVideoFrameGeneration.dll','nvngxruntime.dll') {
+    Copy-Item -LiteralPath "$libs/$dll" -Destination "$report/$libs"
+}
+$bench = "$report/$bin/webvfg-native-host.exe"
+$origin = (Get-Content "$bin/webvfg-native-host.txt")[1]
+@((Resolve-Path $report).Path,$origin) | Set-Content "$report/$bin/webvfg-native-host.txt" -Encoding utf8NoBOM
+$env:WEBVFG_CHECK_IDLE_VIEW = '1'
+node tools/check-worker-session.mjs $bench
+Remove-Item Env:WEBVFG_CHECK_IDLE_VIEW
+foreach ($height in 1440,2160) {
+    node tools/measure-frame-stages.mjs $bench "$study/$($height)p.nv12" "$report/pixels-$height" $height 60 $ffmpeg
+}
+$env:WEBVFG_REPLAY_REUSE_INPUT = '1'
+$env:WEBVFG_REPLAY_MEMORY = '1'
+foreach ($height in 2160,1440) {
+    node tools/measure-frame-stages.mjs $bench "$study/$($height)p.nv12" "$report/perf-$height" $height 360
+}
+Remove-Item Env:WEBVFG_REPLAY_MEMORY,Env:WEBVFG_REPLAY_REUSE_INPUT
+pwsh -NoProfile -File tools/package-windows.ps1 -Build "$report/package" -Output "$report/release"
+```
+
+跨版本复测用各自匹配的 Host 和 Worker，交错顺序、时钟、样本与比较阈值见[本次 A/B](frame-pipeline-experiments.md#cuda-单一生产后端)。保留旧报告时，可用 `node tools/compare-backend-pixels.mjs BASELINE_DIR CUDA_DIR OUTPUT.json` 对比原帧和插帧。旧 CUDA 的 `pixels.hashes` 还需逐张相等。TCP 诊断使用匹配的 Node SDK 和 `replay-tcp` 目标，组数取 12 的倍数，保证末尾 Host 诊断批完整。
+
+### 2026-12-21 生产切换结果
+
+- Windows x64 Release、计时构建和本地 0.7.0 ZIP 构建通过。普通增量构建跳过已生成的 PTX。ZIP 的版本和 SHA-256 一致，包含两个产品程序、三个 VC 运行库和五个 NVIDIA DLL。Worker 的直接 DLL 导入只有 `SHELL32` 和 `KERNEL32`，Host 和 Worker 均未直接导入 D3D11、DXGI、D3DCompiler、NVAPI 或 NVRTC。解压至带中文和空格的路径，使用独立 txt 配置启动和重连成功。
+- MVP 与帧流水线脚本通过。旧 `gpuBoost` 偏好被忽略，旧控制请求返回 `invalid_request`。新 Host 与旧 Worker 混装返回 `initialization_failed` 和 IPC 版本错误。普通 Release 的 720p60 详细和关闭诊断各 5 秒，各接纳 300/300、返回 599 张，零丢弃。详细诊断有 299 个有效推理样本，关闭时无推理分项。
+- 普通与计时版的 26 组颜色检查最大通道误差为 0，HEVC 往返 23,003,136 字节一致。独立 CUDA 主上下文验证每档两轮各 8 张，pitch 分别为 3072 和 4096，合计 287,539,200 字节一致，IDR、VUI 与重建通过。两档样片各 32 张编码前后字节一致，旧 CUDA 逐张哈希相等，混合基线原帧和中间帧的 Y、U、V 均满足误差门槛。
+- 计时版 800×450 非对齐槽视图四次回收及再用通过。普通、计时和发行包通过双档前后向 seek、排队重配、4K 下行停读 750 ms、单路分别断开和重连。计时与发行包另测 NV12、RGBA 和帧对重置。报告在 `build/cuda-production` 下的 `tail.json`、`plain.json`、`colors-dev`、`colors`、`roundtrip`、`pixels-*`、`old-*.json` 和 `mixed-*.json`。
+- 自动调频 A/B 中两档 Worker 专用显存下降，4K 接纳后排队 P99 超出参考容差。未验证严格同频的当前构建、真实 Chrome 取帧与原画面恢复、MSE、实显、其他 GPU 或驱动、安装注册、CI 发布及其他操作系统。[详细结果](frame-pipeline-experiments.md#cuda-单一生产后端)
+
+### 2026-12-21 CUDA 后端整理复核
+
+默认目录 Release、独立计时版和发行配置的两个原生目标均编译通过。Host 与 Worker 入口均拒绝 8 组无效尺寸，Host 接受横竖屏 4K 预热请求。MVP、帧流水线、720p60 详细和关闭诊断通过，两种模式各接纳 300/300、返回 599 张。详细模式核对了原互操作列为空及 299 个推理样本。26 组颜色最大误差为 0，独立 NVENC 两次重建共 32 张、287,539,200 字节往返一致。
+
+1440p30 和 4K30 各重放 60 组、收到 119 张，前 32 张与整理前的 CUDA 输出逐字节相同。两档前后向 seek、排队重配、4K 停读 750 ms、断线清理及重连通过，800×450 第二槽视图回收并再用 4 次。报告位于 `build/cuda-refactor`，包含 `tail.json`、`plain.json`、`colors`、`roundtrip`、`pixels-*` 和 `diff-*.json`。本轮只验证重构等价性，未重跑性能 A/B、打包安装或真实 Chrome 实播。
+
+### 2026-12-22 统一 CUDA 发行依赖复核
+
+使用本地 SDK 下载缓存，执行 `pwsh -NoProfile -File tools/package-windows.ps1 -Build build/runtime-audit/package -Output build/runtime-audit/release`。从空构建目录生成 0.7.0 x64 ZIP，大小 188,277,744 字节。校验 SHA-256、版本和 ZIP 路径通过，Worker 含 `inputToRgba`、`rgbaToNv12` 两个 PTX 入口。扩展 JS 语法、MVP 和帧流水线检查通过。[打包脚本](../tools/package-windows.ps1) · [CI](../.github/workflows/windows.yml)
+
+- 与上次解压包逐一比对，8 个 DLL 的 SHA-256 全部一致。核对 DLL 导入表后，在带中文和空格的独立目录解压，写入测试用 Host 配置。测试进程的 `PATH` 仅包含系统目录及 PowerShell 目录，使用绝对路径运行 Node，设置 `CUDA_CACHE_DISABLE=1`。`tools/check-worker-session.mjs` 的合成 NV12、RGBA、帧对重置、1440p30 和 4K30 样片、前后向 seek、排队重配、停读 750 ms、单路断开及重连均通过。
+- 从运行中 Worker 的模块列表确认 `cudart64_12.dll`、`NVCVImage.dll`、`NVVideoEffects.dll`、`nvVFXVideoFrameGeneration.dll` 来自包内 `build/sdk-cache/nvvfx/libs`。同目录也包含 `nvngxruntime.dll`，本轮采样未观测到该模块加载。`msvcp140.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` 从程序目录加载，`nvcuda.dll` 和 `nvEncodeAPI64.dll` 来自 Windows System32。
+- 用内存 ZIP 对打包脚本的校验段做了 26 次反例检查。两个程序、八个 DLL 分别缺失或置空，以及额外放入 CUDA 驱动、NVENC 驱动、NVRTC、NPP、PTX 或 Node 插件时均按预期拒绝。按本地目录与模拟标签运行工作流的 ZIP 版本和 Python 排除检查通过。未运行远端 GitHub Actions、冷缓存下载、安装注册、真实 Chrome 或发布。
+
+### 4K30 排队和下行长尾
+
+基线为整理后的 CUDA Release。先单变量筛查，选出候选后以相同计时构建、上行与下行窗口条件（仅变更被测项）、同一 60 张 NV12、四组额度和自动调频交错 ABBA。每轮 360 组去掉首 30 组，另记样片循环接缝。检查每轮 ACK、回包组序、719 张输出与实际发送速率。分开记录接纳至 Worker 开始、前一组占用、Worker 处理、锁流、封装后等待、写入及完整回包，跟踪码量、显存和进程内存。以多轮方向一致、超出基线波动的阶段改善为依据，沿用 1 ms、4 MiB 与两次基线差取大的无退化容差。写回调提前须核对客户端收齐时间。编码变更需核对解码像素、IDR、VUI 和重建，传输变更需覆盖慢消费者、seek、重配和断线重连。保留未通过项和实际测试边界。
+
+按[生产构建步骤](#cuda-生产链路验收)保留修改前后两套配对的计时版 Host 和 Worker。设置 `WEBVFG_REPLAY_REUSE_INPUT=1` 与 `WEBVFG_REPLAY_MEMORY=1`，按 ABBA 和 BAAB 顺序每轮用新目录执行 `node tools/measure-frame-stages.mjs HOST INPUT.nv12 DIR 2160 360`。另将内存采样设为 0，设置 `WEBVFG_REPLAY_TCP` 指向匹配的 `replay-tcp.node`，每轮 180 组后运行 `node tools/summarize-replay-tcp.mjs DIR`。`sendToWrite` 计发送到 Host 开始下行写入，`sendRemainingAtWrite` 计当时正在执行的同步发送还剩多久，空闲记 0。`ackSendOverlap` 为接纳至 ACK 回调与同步发送重叠的毫秒数。`sendOverlap` 仅统计数据已到、尚待读取的采样区间与同步发送的重叠。
+
+2026-12-21 默认和计时 Release 构建、MVP、帧流水线检查通过。八轮共 2,880 组全部按序接纳并收到 5,752 张，Worker 排队 P99 为 8.01 → 0.19 ms。完整回包 P99 为 123.54 → 119.83 ms，变化在基线波动内。首批 ACK P95 超线，反向复测未复现。TCP 汇总对 12 轮共 1,800 条稳态记录重算，原有各字段逐条一致。[分批数据及未通过项](frame-pipeline-experiments.md#4k30-worker-排队和下行长尾)
+
+- 两档各跑 60 组，前 32 张经 FFmpeg 7.1 解码，与编码前逐字节相等，逐张哈希和整理后的 CUDA 基线一致。4K 校验 398,131,200 字节，1440p 校验 176,947,200 字节。另解析首 17 组 fMP4 的 33 张图像，按首切片标志计帧。4K 每张由一片变两片，IDR 仍在 0、24。1440p 为单片，IDR 在 0。
+- 独立 CUDA 主上下文的无损往返和重建共 32 张、287,539,200 字节一致，VUI 和强制 IDR 通过。另用隔离探针将 4K 分条首次初始化的结构版本置零，确认驱动拒绝，原会话按默认模式重试，两次重建与像素验证通过。26 组颜色最大误差 0。默认 Release 双档前后向 seek、排队重配、4K 停读 750 ms、单路分别断开和重启通过。
+- 报告在 `build/tail4k` 下的 `pixel-2160`、`pixel-1440`、`roundtrip`、`fallback-roundtrip` 和 `colors`。未实测单引擎显卡、能力查询失败、其他驱动、真实 Chrome 解码与 MSE、页面恢复或实显。未重新打包发布。
+
+### 4K30 客户端调度与下行背压
+
+固定上次 60 张 NV12、3840×2160、30 FPS、分条 P4、GPU 自动调频和相同计时 Release。先保持四组回放额度，交错比较同线程与独立下行接收。用接收线程的完整消息时刻计算回包，另计通知主线程的延迟。再按扩展的四组待接纳、八组待回显和上行积压门槛复测，收包即模拟追加完成。TCP 采样与普通性能轮分开。核对输入哈希、发送速率、逐组 ACK、回包序号、张数、tick 和额度归还，检查写入等待、下行积压与 Worker 排队。
+
+生产候选须在隔离接收端复现收益，以同一客户端交错 ABBA、每轮 360 组去首 30 组，比较 P95/P99、最慢组和积压。完整回包改善需超过两次基线差与 1 ms 的较大值，检查 ACK、Worker、慢消费者、seek、重配和断线恢复。若收益局限于回放客户端，保留生产设置。
+
+按[生产构建步骤](#cuda-生产链路验收)保留调整前后两个 Release Host，均打开 `WEBVFG_FRAME_STAGE_CHECK` 和 `WEBVFG_HOST_BUFFER_STUDY`，配同一计时 Worker 与运行库。每轮给 `DIR` 一个新目录。以下开关只用于离线回放进程。
+
+1. 设置 `WEBVFG_REPLAY_REUSE_INPUT=1`，运行 `node tools/measure-frame-stages.mjs HOST INPUT.nv12 DIR 2160 360`。默认同线程收发，四组回包额度。设 `WEBVFG_REPLAY_SEPARATE_RECEIVER=1` 后由独立线程接收，`summary.json` 中 `replyMs` 截止完整消息回调，`notifyMs` 计从该回调到发送线程收到通知的时间。逐组相加后再取分位数。
+2. 再设 `WEBVFG_REPLAY_PAGE_CREDITS=1`，送出前要求待接纳少于四组、待回显少于八组且 `bufferedAmount` 不超过宽 × 高 × 4 字节。发送线程收到回包通知即模拟追加完成，在途满时等额度。使用四块上行缓冲按序循环，复用前须收到该块对应的 ACK。性能轮设 `WEBVFG_REPLAY_MEMORY=1`，1440p 复核用对应输入与高度 `1440`。
+3. 追踪轮关闭内存采样，按匹配的 `WEBVFG_NODE_SDK` 重建 `replay-tcp` 目标，设 `WEBVFG_REPLAY_TCP` 指向生成的 `replay-tcp.node`。每轮改为 180 组，执行 `node tools/summarize-replay-tcp.mjs DIR`。同线程两路共用 `tcp.bin`，分线程时上行采样在 `upload.bin`，下行采样在 `tcp.bin`。以单调时钟对齐 `reads.json` 与 Host 记录。独立收包时 `sendOverlap` 只表示收发时间重叠。正式测试关闭 `WEBVFG_REPLAY_LARGE_DOWNLINK`。
+
+2026-12-21 两种客户端均复现下行积压时的改善，采用积压触发的发送缓冲调整。独立 Node 接收的 4K30 完整回包 P99 为 177.84 → 56.25 ms，页面脚本离线回放为 96.84 → 89.23 ms。.NET 快速读取的最大值、带负载首批 ACK 及 1440p 部分长尾仍超线。[各组结果、环境及报告](frame-pipeline-experiments.md#4k30-客户端收发与下行背压)
+
+- 默认和计时 Release 构建、`node tools/check-mvp-policy.mjs`、`node tools/check-frame-pipeline.mjs` 通过。旧版同线程 TCP 报告 12 轮共 1,800 组用新汇总器重算，原逐组字段一致。
+- 默认 Release 运行 `node tools/check-worker-session.mjs HOST 1440p.nv12 2160p.nv12`，两档前后向 seek、排队重配、4K 下行停读 750 ms、双路分别断开与重连、Worker 退出通过。720p60 页面回放 5 秒，详细和关闭诊断各接纳、收齐 300/300 组，599 张，零丢弃。
+- 两档计时轮各 60 组，FFmpeg 7.1 解码前 32 张，4K 398,131,200 字节、1440p 176,947,200 字节与编码前逐字节一致，逐帧哈希与上一轮一致。默认构建 26 组颜色最大误差 0，23,003,136 字节一致。报告见 `build/down4k/` 下的 `pixel-2160`、`pixel-1440`、`colors`、`720.json` 和 `720plain.json`。
+- 未跑真实 Chrome，MSE 实际追加、解码、实显和页面原视频恢复待验。未注入发送缓冲设置失败，未覆盖其他 GPU 或驱动。本轮未重新打包发布。
+
+以下实验章节的构建开关和混合后端路径对应切换前的历史版本。当前构建方法见[构建与发布](development.md)。
+
+## CUDA 后端离线里程碑
+
+- D3D11 基线用同一段 SDR 素材预解码成紧凑 BT.709 限范围 NV12，以 30 FPS 重放 2560×1440 和 3840×2160。记录素材区间、输入校验值、驱动、GPU、构建、预热和采样数量。使用真实 Host、共享槽、VFG 和同步无损 HEVC，固定关闭 Boost。逐组核对 ACK、回包顺序、首组单张及后续双张，报告组耗时及各阶段 P50/P95/P99 和有效样本数。CPU API 计时、CUDA stream 区间与 D3D11 timestamp 各自报告，重叠区间禁止相加。对无法覆盖的引擎或不可用的时间戳显式注明。
+- CUDA NVENC 验证在当前线程绑定设备 primary context。用真实 `cuMemAllocPitch` 的 pitch 注册 NV12，按同一 pitch 写 Y 和 UV，使用同步 P4 无损 HEVC。两种分辨率各验证至少四张不同图像、显式 IDR、帧序和全范围 BT.709 VUI。软件解码为 NV12 后逐帧与上传参考字节一致，帧数和文件长度一致。关闭会话并在同一进程中重建，检查资源回收和重复结果。
+- 执行开发配置、Release 构建及帧流水线回归。这个里程碑允许用离线回放完成。记录浏览器取帧、Chrome 实播、MSE 和 Windows 实显等留待后续 Windows A/B 的项目。[阶段目标](implementation-plan.md#统一-cuda-gpu-后端评估)
+
+### 离线复现
+
+在仓库根目录用 PowerShell 执行。`$ffmpeg` 指向支持 AV1、HEVC 解码和 `trace_headers` 的 FFmpeg。Host 的开发 `.txt` 文件提供测试扩展 Origin，隔离副本只将第一行改为本轮根目录。实验目标使用原生 DLL 和驱动，无需 CUDA Toolkit。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$ffmpeg = 'ffmpeg.exe'
+cmake --preset windows-dev -B "$study/native" -DWEBVFG_FRAME_STAGE_CHECK=ON
+cmake --build "$study/native" --config Release --target vfg-frames webvfg-native-host webvfg-cuda-nvenc-check -- /m:1 /nr:false
+$isolated = Join-Path (Resolve-Path $study).Path 'isolated'
+$bin = Join-Path $isolated 'build/native-player/Release'
+$vfx = Join-Path $isolated 'build/sdk-cache/nvvfx/libs'
+New-Item -ItemType Directory -Force -Path $bin,$vfx | Out-Null
+Copy-Item -LiteralPath "$study/native/Release/webvfg-native-host.exe","$study/native/Release/vfg-frames.exe" -Destination $bin
+$sidecar = Get-Content 'build/native-player/Release/webvfg-native-host.txt'
+@($isolated, $sidecar[1]) | Set-Content -LiteralPath (Join-Path $bin 'webvfg-native-host.txt') -Encoding utf8NoBOM
+foreach ($dll in 'cudart64_12.dll','NVCVImage.dll','NVVideoEffects.dll','nvVFXVideoFrameGeneration.dll','nvngxruntime.dll') {
+    Copy-Item -LiteralPath "build/sdk-cache/nvvfx/libs/$dll" -Destination $vfx
+}
+foreach ($height in 1440,2160) {
+    $size = if ($height -eq 1440) { '2560:1440' } else { '3840:2160' }
+    $filter = "scale=${size}:flags=bicubic:in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=tv,format=nv12"
+    & $ffmpeg -ss 5 -i build/4K30FPS.mp4 -map 0:v:0 -vf $filter -frames:v 60 -an -n -f rawvideo "$study/${height}p.nv12"
+}
+node tools/measure-frame-stages.mjs "$bin/webvfg-native-host.exe" "$study/1440p.nv12" "$study/replay-1440" 1440 360
+node tools/measure-frame-stages.mjs "$bin/webvfg-native-host.exe" "$study/2160p.nv12" "$study/replay-2160" 2160 360
+node tools/check-cuda-nvenc.mjs "$study/native/Release/webvfg-cuda-nvenc-check.exe" $vfx "$study/nvenc-roundtrip" $ffmpeg
+```
+
+每轮用新的报告目录。回放脚本记录实际发帧速率和滞后，保持最多四组未结算，额外发送一组以驱动最后一组的 D3D11 时间戳回收。计时代码在下一组处理后读取上一组查询，使用 `DONOTFLUSH`。`outputColorD3dMs` 表示即时上下文中夹住 `VideoProcessorBlt` 的时间戳区间，独立 video engine 的精确执行时间需要调度追踪才能确认。`encodeLockCpuMs` 是阻塞等待，可能涵盖前置转色等依赖。报告里的 `-1` 表示阶段缺失，汇总给出有效样本数。输出转色及 NVENC 各项按组内两张图像求和。日志只在开发构建显式开启且提供输出路径时写入。
+
+### 首轮实际结果
+
+2026-12-21 在 RTX 4070 Ti、驱动 621.47、固定 VFX wheel 0.2.0.0 和 NVENC SDK 13.0 上通过。探针用 `cuStreamGetCtx` 核对 Maxine 创建的 stream 与传给 NVENC 的 CUDA primary context 一致。同一进程内依次销毁和重建编码会话及输入表面。1440p 的注册 pitch 为 3072 字节，4K 为 4096 字节，两档各两轮，每轮 8 张，总计 **32 张、287,539,200 字节**。FFmpeg 7.1 软件解码后逐帧与紧凑 NV12 参考完全一致，分别核对了图像顺序、首张和第 5 张 IDR，以及全范围 BT.709 的 VUI。报告及逐帧 SHA-256 位于 `build/cuda-backend-study/nvenc-roundtrip/summary.json`。
+
+`windows-dev` 配置、计时版和常规版的隔离 Release 构建、独立编码探针、`check-mvp-policy.mjs`、`check-frame-pipeline.mjs` 均通过。D3D11 两档各两轮均接纳并依序回传全部测量组。[分阶段数据及覆盖范围](frame-pipeline-experiments.md#cuda-后端评估的-d3d11-基线)
+
+本轮验证覆盖同 context 绑定及 NV12 编解码，CUDA 转色 kernel、同 stream 的实际 VFG 推理、CUDA Worker 的断线及重配、其他 GPU/驱动、发行包和真实 Chrome 实播留待后续验证。输出视频处理器与 NVENC 的独立 GPU 执行时间尚未测得。
+
+## CUDA 实验 Worker 验收
+
+- 在隔离构建中跑真实 Host、双 WebSocket、共享槽、单流 CUDA 转色及 VFG、同步 P4 无损 NVENC。复用离线里程碑的 60 张 1440p30、4K30 NV12、原输入校验值及 30 FPS 重放设置。逐组核对 ACK、回包顺序、PTS、首组或不连续后单张及其后双张。复跑颜色用例中的 NV12、I420、全限量程、矩阵和原色组合。尺寸重配和断线至少验证离线回包结算与重新开启会话。真实 Chrome 留待发行评估。
+- 单独开像素轮，逐字节比较每个后端输出的编码前 NV12 和软件解码 NV12，覆盖两档前 32 张输出。对两后端按输出顺序对齐并分别统计原帧和中间帧的 Y、U、V 绝对误差。候选输出采用 BT.709 全范围，按左对齐色度做水平低通并在两行间平均，按最接近值舍入到 8 位，正中间取偶数。实验初筛门槛为原帧 Y 平均误差 ≤ 1、P99 ≤ 3，U/V 平均误差各 ≤ 2、P99 各 ≤ 6。中间帧 Y 平均误差 ≤ 2、P99 ≤ 6，U/V 平均误差各 ≤ 3、P99 各 ≤ 8。记录最大误差和超出项，进入生产还需验证色度边缘和实际显示。
+- 关闭像素抓取后每档按 D3D11→CUDA→CUDA→D3D11 重放，各 360 组并去掉前 30 组。记录 CPU 提交、CUDA 事件区间、CUDA 编码输入就绪等待、NVENC 映射/提交/锁流/复制/回收及从转色到编码结束的组内总墙钟。CUDA 转色事件只测前后两事件之间的流上区间。编码输入就绪等待可能包含流内排队，两个后端的锁流等待也可能包含各自未显式等待的 GPU 依赖。报告对照口径、P50/P95/P99 和缺失项，尤其是 D3D11 视频处理器及 NVENC 硬件引擎的独立执行时间。
+
+### 实验构建与复测命令
+
+沿用[离线复现](#离线复现)的两份 NV12、隔离 Host `.txt` 和 VFX DLL。把 NVRTC wheel 解压到 `build/cuda-backend-study/nvrtc-12.8.93`，其 SHA-256 为 `7a4b6b2904850fe78e0bd179c4b655c404d4bb799ef03ddc60804247099ae909`。实验进程初始化时用 NVRTC 编译随构建嵌入的转色 kernel，本次 RTX 4070 Ti 的编译目标为 `compute_89`，预热后取样。发行构建拒绝实验开关。[NVIDIA NVRTC 12.8.93 Windows wheel](https://pypi.org/project/nvidia-cuda-nvrtc-cu12/12.8.93/#files)
+
+```powershell
+$study = 'build/cuda-backend-study'
+$ab = "$study/worker-ab"
+cmake --preset windows-dev -B "$study/native" -DWEBVFG_FRAME_STAGE_CHECK=ON -DWEBVFG_EXPERIMENTAL_CUDA=OFF
+cmake --build "$study/native" --config Release -- /m:1 /nr:false
+cmake --preset windows-dev -B "$study/cuda-worker" -DWEBVFG_EXPERIMENTAL_CUDA=ON -DWEBVFG_CUDA_WINDOWS_BOOST=ON
+cmake --build "$study/cuda-worker" --config Release -- /m:1 /nr:false
+$releaseDir = 'build/native-player/Release'
+$vfxDir = 'build/sdk-cache/nvvfx/libs'
+$sidecar = Get-Content "$study/isolated/$releaseDir/webvfg-native-host.txt"
+$builds = @{ d3d11 = 'native'; cuda = 'cuda-worker' }
+foreach ($backend in 'd3d11','cuda') {
+    $root = "$ab/$backend"
+    $bin = "$root/$releaseDir"
+    $vfx = "$root/$vfxDir"
+    New-Item -ItemType Directory -Force -Path $bin,$vfx | Out-Null
+    $release = "$study/$($builds[$backend])/Release"
+    Copy-Item -LiteralPath "$release/webvfg-native-host.exe","$release/vfg-frames.exe" -Destination $bin
+    @((Resolve-Path $root).Path, $sidecar[1]) | Set-Content -LiteralPath "$bin/webvfg-native-host.txt" -Encoding utf8NoBOM
+    Copy-Item -Path "$study/isolated/$vfxDir/*.dll" -Destination $vfx
+}
+Copy-Item -Path "$study/nvrtc-12.8.93/nvidia/cuda_nvrtc/bin/*.dll" -Destination "$ab/cuda/$vfxDir"
+Copy-Item -LiteralPath "$study/cuda-worker/Release/webvfg-windows-boost.dll" -Destination "$ab/cuda/$releaseDir"
+```
+
+把两套 Release 构建放入对应隔离目录后执行下列命令。`$ffmpeg` 指向与首轮相同的 FFmpeg，报告使用新目录。
+
+```powershell
+$ffmpeg = 'ffmpeg.exe'
+foreach ($height in 1440,2160) {
+    foreach ($backend in 'd3d11','cuda') {
+        $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
+        node tools/measure-frame-stages.mjs $benchHost "$study/${height}p.nv12" "$ab/pixels-$backend-$height" $height 60 $ffmpeg
+    }
+    node tools/compare-backend-pixels.mjs "$ab/pixels-d3d11-$height" "$ab/pixels-cuda-$height" "$ab/compare-$height.json"
+    $trial = 0
+    foreach ($backend in 'd3d11','cuda','cuda','d3d11') {
+        $trial++
+        $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
+        node tools/measure-frame-stages.mjs $benchHost "$study/${height}p.nv12" "$ab/perf-$height-$trial-$backend" $height 360
+    }
+}
+foreach ($backend in 'd3d11','cuda') {
+    $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
+    node tools/check-native-colors.mjs "$ab/colors-$backend" $ffmpeg $benchHost
+    node tools/check-worker-session.mjs $benchHost
+}
+```
+
+### 实验 Worker 实际结果
+
+2026-12-21，Windows 正常 Release、D3D11 阶段诊断 Release 和隔离 CUDA Release 构建通过。`check-mvp-policy.mjs`、`check-frame-pipeline.mjs` 及两后端的 `check-native-colors.mjs`、`check-worker-session.mjs` 均通过。两档四组像素轮各验证前 32 张，编码前后逐字节一致，原帧和中间帧的跨后端误差均在门槛内。分阶段 A/B 每轮收到 360/360 个 ACK 和回包。CUDA 输出转色与编码前就绪等待已分别计量，完整输出阶段 P95 两档均增加。真实 Chrome、引擎独立时间、兼容矩阵及故障后的浏览器原画面恢复待验证。[分阶段结果与未验证项](frame-pipeline-experiments.md#单流-cuda-worker-离线对照)
+
+## CUDA 后端耗时与内存验收
+
+- 两档沿用同一批 NV12、30 FPS 发送、四组额度、同步编码及关闭 Boost。隔离 D3D11→CUDA→CUDA→D3D11，每轮 360 组且去掉前 30 组预热。按序核对全部 ACK、回包与帧数。报告 Worker 整组、发送至 ACK 和发送至回包的 P50/P95/P99、实际发帧率及轮间波动。
+- 稳态按隔离进程采样系统内存工作集、私有字节及 WDDM 专用和共享 GPU 内存，固定采样周期并记录样本数、中位数与采样峰值。Host 和 Worker 的工作集分开报告，避免重复计算共享映射页。结合上一轮像素结果和本轮耗时、内存变化评估替换价值。生产构建继续用 D3D11，真实 Chrome 与 GPU 引擎追踪留待需要时再测。
+
+沿用[两套隔离 Release 构建](#实验构建与复测命令)。在支持 `GPU Process Memory` 性能计数器的 Windows 主机上运行。`WEBVFG_REPLAY_MEMORY=1` 用 PowerShell 7 启动独立采样进程，在报告的 `memory.samples` 中按 Host PID 和 Worker 可执行文件路径记录稳态用量。计数器缺失记为 `null`。每次运行使用新的报告目录。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$report = "$study/memory-ab"
+New-Item -ItemType Directory -Force -Path $report | Out-Null
+$env:WEBVFG_REPLAY_MEMORY = '1'
+try {
+    foreach ($height in 2160,1440) {
+        $trial = 0
+        foreach ($backend in 'd3d11','cuda','cuda','d3d11') {
+            $trial++
+            $benchHost = "$study/worker-ab/$backend/build/native-player/Release/webvfg-native-host.exe"
+            node tools/measure-frame-stages.mjs $benchHost "$study/$($height)p.nv12" "$report/$height-$trial-$backend" $height 360
+            if ($LASTEXITCODE -ne 0) { throw "The $height round $trial failed" }
+        }
+    }
+} finally {
+    Remove-Item Env:WEBVFG_REPLAY_MEMORY
+}
+```
+
+2026-12-21，两档 A/B 共八轮均按序接纳和返回 360 组，各轮有 11 个稳态内存样本。复核输入 SHA-256、计时样本数、输出张数以及采样进程归属。两档确认 Worker 的专用显存与工作集减少，4K Worker 整组 P95 下降。两次实验的 4K 回包 P95 变化方向不同，保留混合发行后端。[实测数据与未验证项](frame-pipeline-experiments.md#混合后端与统一-cuda-的耗时和内存对照)
+
+## CUDA 解耦与无退化验收
+
+- 验证 CUDA 实验 Worker 的 PE 导入不含 D3D11、DXGI、D3DCompiler，构建只编入 CUDA 帧处理及 NVENC CUDA 输入，不查找 CUDA/D3D11 互操作入口。Windows Boost DLL 可单独关闭构建，放在 Worker 旁时按需加载。请求 Boost 时，如果模块缺失或无法控制同一 LUID 的设备，仍须返回全部帧且未报告驱动接受 Boost。带模块时验证 NVAPI 接受、实测同频、关闭后清除请求及会话退出。
+- 沿用[像素门槛](#cuda-实验-worker-验收)。1440p30、4K30 的同批 NV12 分别做两后端编码前后逐字节对照和跨后端原帧/插帧误差核对。用原生颜色用例补测 NV12、I420、RGBA 路径。像素抓取与性能测量分轮进行。
+- 同一 Host 配置、输入哈希、发送节奏、发送额度和实际 GPU 频率下，每档以 D3D11→CUDA→CUDA→D3D11 交错，每轮 360 组并去掉首 30 组。两边所有组必须按序接纳并回包，帧数相同。比较 Worker 整组、发送至 ACK 和发送至回包的合并 P95/P99，也报告每轮和最慢样本。每项允许的波动取混合两轮同指标差值与 1 ms 的较大值。超过波动范围就记为未达标。配对方向相反表明改善还不稳定。Worker 专用及共享 GPU 内存、工作集和私有字节分别比较稳态中位数和采样峰值，同口径允许的波动取混合两轮差值与 4 MiB 的较大值。Host 单列并按同口径检查异常增长。两个进程工作集可能含相同映射页，汇总分别保留原口径。
+- 离线恢复用真实 Host、双 WebSocket、共享槽和两档样片。检查 seek 后的首组单张及旧时间线停止输出、切换 1440p 和 4K 后新代初始化片段和首帧、单路断开后另一端关闭并释放 Worker，以及同一 Host 上新会话重新接纳和输出。检查 ACK、额度归还、输出 PTS/组序及从旧到新无串帧。实际网页原画面恢复、MSE、实显和其他 GPU/驱动仍是发行验收项。[默认切换条件](implementation-plan.md#统一-cuda-gpu-后端评估)
+
+沿用[隔离构建](#实验构建与复测命令)和[Boost 采样](#cuda-后端-boost-对照与资源审查)，性能轮只选开启组。两套夹具使用同一份 Release Host。用 `dumpbin /dependents` 检查 CUDA Worker 和旁置 DLL。另在新的构建及夹具目录以 `-DWEBVFG_EXPERIMENTAL_CUDA=ON -DWEBVFG_CUDA_WINDOWS_BOOST=OFF` 编译，确认夹具中没有 Boost DLL。用 `WEBVFG_REPLAY_GPU_BOOST=1` 请求 Boost，同时设 `WEBVFG_REPLAY_GPU_BOOST_EXPECT=0` 验证模块缺失时正常编码。常规同频轮取消这个覆盖。计时报告保留 Host 收齐、接纳、封装、写入起止的时刻和 Node 收齐时刻，可对照同一组的回包长尾。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$ab = "$study/decoupled-ab"
+foreach ($backend in 'd3d11','cuda') {
+    $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
+    node tools/check-worker-session.mjs $benchHost "$study/1440p.nv12" "$study/2160p.nv12"
+}
+```
+
+2026-12-21，构建、导入边界、像素、运行时 Boost 切换和离线会话恢复通过。预热复跑的同频 A/B 中，1440p 回包 P99、4K Worker 工作集及两档 Host 的内存指标超出无退化门槛。生产仍用混合后端，浏览器与发行兼容待验收。[数据及未验证项](frame-pipeline-experiments.md#cuda-worker-解耦与无退化复测)
+
+### CUDA 长尾与内存复核
+
+- 对同一组按封装完成、开始写入、异步写完成、客户端收到完整 WebSocket 消息四点拆分。Host 回调和客户端回调可先后调度，末段接近零或为负时保留原值。用最慢 1% 的逐组拆分判断长尾，记录主机队列深度和编码字节数。离线客户端的缓冲分配方式和调度变更作为独立对照。
+- 分开采样 Host 私有字节及工作集、收包缓冲占用及池容量、下行在途字节。Worker 的诊断轮采样上传缓冲和 Boost 初始化前后的驻留，性能轮关闭诊断。CUDA 按输入容量扩容的候选须验证在同一会话中 NV12→RGBA→NV12，像素、ACK、回包顺序和重建通过后方可保留。
+- 任何接收池或发送缓冲调整只编入隔离实验 Host。检查慢消费者恢复后有序输出、seek、重配与单路断开后的 Worker 退出。最终两档以同时钟、同一客户端、同一 30 FPS 样片和原有额度重跑，按原门槛记录实际结果及浏览器未验证范围。
+
+使用新的隔离构建目录，按[夹具装配步骤](#实验构建与复测命令)部署 Release Host 和 Worker。两套隔离夹具共用以下构建的 Host，混合侧沿用带阶段记录的 Worker。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$buildDir = "$study/cuda-tail-study"
+cmake --preset windows-dev -B $buildDir -DWEBVFG_EXPERIMENTAL_CUDA=ON -DWEBVFG_HOST_BUFFER_STUDY=ON -DWEBVFG_PREPARE_VFX_RUNTIME=OFF
+cmake --build $buildDir --config Release
+```
+
+装配好夹具后，确保 `WEBVFG_CUDA_MEMORY_PHASES` 和 `WEBVFG_REPLAY_MAPPED_MEMORY` 关闭，同时按 [Boost 对照](#cuda-后端-boost-对照与资源审查) 每 500 ms 记录整卡时钟。每次复测使用新的报告目录。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$run = "$study/tail-followup"
+$exe = 'build/native-player/Release/webvfg-native-host.exe'
+$env:WEBVFG_REPLAY_GPU_BOOST = '1'
+$env:WEBVFG_REPLAY_MEMORY = '1'
+$env:WEBVFG_REPLAY_REUSE_INPUT = '1'
+try {
+    $env:WEBVFG_STUDY_LIMIT_SPARE = '0'
+    node tools/measure-frame-stages.mjs "$run/d3d11/$exe" "$study/2160p.nv12" "$run/recheck-prewarm" 2160 1320
+    if ($LASTEXITCODE -ne 0) { throw 'Prewarm failed' }
+    foreach ($height in 2160,1440) {
+        $trial = 0
+        foreach ($backend in 'd3d11','cuda','cuda','d3d11') {
+            $trial++
+            $env:WEBVFG_STUDY_LIMIT_SPARE = if ($backend -eq 'cuda') { '1' } else { '0' }
+            node tools/measure-frame-stages.mjs "$run/$backend/$exe" "$study/$($height)p.nv12" "$run/recheck-$height-$trial-$backend" $height 360
+            if ($LASTEXITCODE -ne 0) { throw "The $height round $trial failed" }
+            Start-Sleep -Seconds 3
+        }
+    }
+} finally {
+    Remove-Item Env:WEBVFG_REPLAY_GPU_BOOST,Env:WEBVFG_REPLAY_MEMORY,Env:WEBVFG_REPLAY_REUSE_INPUT,Env:WEBVFG_STUDY_LIMIT_SPARE
+}
+```
+
+诊断轮可单独用 `WEBVFG_CUDA_MEMORY_PHASES=1` 把 Worker 初始化内存写入夹具的 `build/vfg-worker.log`，或与 `WEBVFG_REPLAY_MEMORY=1` 一起设置 `WEBVFG_REPLAY_MAPPED_MEMORY=1`，记录 Host 的输入输出映射分槽驻留采样。回放报告包含 `hostTrace[].buffers` 和 `gcEvents`。复用发送缓冲只影响离线客户端，每块都等到对应 ACK 和回包后才复用。
+
+2026-12-21，同频 A/B 中两档 Host 私有字节、Worker 内存与 1440p 回包合并 P99 在门槛内。两档 Host 总工作集与 1440p ACK P95 仍超出门槛，1440p 最慢回包增加 21.06 ms。隔离和普通 Release 构建通过。两档样片像素、原生颜色、NV12→RGBA→NV12、seek、重配、750 ms 下行 TCP 停读及单路断开恢复通过。真实 Chrome 的 MSE、实显和原画面恢复未测。[数据及报告路径](frame-pipeline-experiments.md#cuda-回包长尾与内存复核)
+
+### CUDA 收发和双槽复核
+
+- 按同一帧关联客户端准备、WebSocket 发送、套接字提交、Host 首块到收齐、接纳和 ACK 回调。按 ACK 排序查看 P95 附近和最慢组，报告发送和接收重叠。下行对齐 Host 写入、Windows 套接字进度、Node 原始数据回调与完整消息，标出采样精度和无法独立计量的区间。诊断与验收分轮。
+- 保留两个输入槽和两路 WebSocket，确认第二槽发生使用、归还、空闲回收及再次使用。沿用原有交错同频 A/B 的 P95、P99、内存中位数及峰值门槛，附每轮结果。复核像素、ACK、帧序、停读、seek、重配及断线恢复。实验开关默认关闭，发行沿用混合路径。
+
+沿用上一节的隔离构建与夹具，诊断模块另需匹配当前 x64 Node 的开发头文件和导入库。本机使用 Node 24.19.0 官方 headers 包与 win-x64/node.lib，经官方 SHASUMS256.txt 校验后，将 node.lib 放在包含 include/node 的目录下。仅构建诊断工具时需要此 SDK。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$run = "$study/socket-study"
+$sdk = (Resolve-Path "$run/node-v24.19.0").Path
+cmake --preset windows-dev -B "$run/build" -DWEBVFG_EXPERIMENTAL_CUDA=ON -DWEBVFG_HOST_BUFFER_STUDY=ON -DWEBVFG_PREPARE_VFX_RUNTIME=OFF "-DWEBVFG_NODE_SDK=$sdk"
+cmake --build "$run/build" --config Release --target webvfg-native-host replay-tcp
+```
+
+将实验 Host 放在两套独立夹具中，沿用上一轮的混合和 CUDA Worker。示例使用新的报告目录，测量结束后在同一进程清理开关。
+
+```powershell
+$exe = 'build/native-player/Release/webvfg-native-host.exe'
+$env:WEBVFG_REPLAY_GPU_BOOST = '1'
+$env:WEBVFG_REPLAY_REUSE_INPUT = '1'
+$env:WEBVFG_REPLAY_MEMORY = '1'
+$env:WEBVFG_REPLAY_TCP = "$run/build/Release/replay-tcp.node"
+$env:WEBVFG_STUDY_LIMIT_SPARE = '1'
+$env:WEBVFG_STUDY_IDLE_VIEW = '1'
+$env:WEBVFG_STUDY_LARGE_UPLINK = '1'
+try {
+    node tools/measure-frame-stages.mjs "$run/cuda/$exe" "$study/1440p.nv12" "$run/tcp-replay" 1440 360
+    if ($LASTEXITCODE -ne 0) { throw 'Socket replay failed' }
+    node tools/summarize-replay-tcp.mjs "$run/tcp-replay"
+} finally {
+    Remove-Item Env:WEBVFG_REPLAY_GPU_BOOST,Env:WEBVFG_REPLAY_REUSE_INPUT,Env:WEBVFG_REPLAY_MEMORY,Env:WEBVFG_REPLAY_TCP
+    Remove-Item Env:WEBVFG_STUDY_LIMIT_SPARE,Env:WEBVFG_STUDY_IDLE_VIEW,Env:WEBVFG_STUDY_LARGE_UPLINK
+}
+```
+
+`WEBVFG_REPLAY_TCP` 打开回放进程内的采样线程及 Host 分块读计时。按已连接的两个回环端口匹配 Node 的 TCP 句柄。`tcp.bin` 记录每次采样的单调时钟起止、下行 TCP 累计接收字节和可读字节、上行累计发送字节、在途字节和重传字节。`reads.json` 记录 Node 分块回调及累计字节。`transport.json` 关联两端时间戳及分组序号。仅在专门的客户端对照中附加 `WEBVFG_REPLAY_LARGE_DOWNLINK=1`。`WEBVFG_REPLAY_MAPPED_MEMORY=1` 可单独检查 `inputViews` 的驻留量，两块独立映射的返回顺序取决于虚拟地址。
+
+正式复测使用上一节的交错命令，将夹具目录改为 `socket-study`，在每轮设置 `WEBVFG_STUDY_LIMIT_SPARE` 后同步把 `WEBVFG_STUDY_IDLE_VIEW`、`WEBVFG_STUDY_LARGE_UPLINK` 设成相同值。混合侧三个开关全关，CUDA 侧全开。关闭 TCP 探针、客户端接收窗口调整和分槽驻留采样。使用实验 Host 时，额外设置 `WEBVFG_STUDY_IDLE_VIEW=1` 运行 `check-worker-session.mjs` 的合成用例验证第二槽回收后再用。再带两档样片运行会话检查。
+
+另跑两端同时打开这三个实验 Host 开关的八轮对照，比较同一收发配置下的 Worker 差异。按同一门槛独立报告两批，保留第一批的超线结果。
+
+2026-12-21，普通和隔离 Release 构建通过。两批共 16 轮全部按序接纳并回包，348 个稳态时钟样本均为 P2 2640 / 10251 MHz。两批 1440p ACK P95、两档 Host 工作集中位数和 Worker 内存达标。4K 回包 P95 两批分别增加 13.42、10.70 ms，均超线。两端同配置时，1440p 和 4K ACK P99、4K Host 工作集峰值也超线。两后端各观察到四次第二槽回收及回收后再用，慢消费者、seek、重配、断线与重连通过。两档 CUDA 像素往返、跨后端误差、原生颜色、帧流水线和 MVP 策略检查通过。尚未验证真实 Chrome、MSE、屏幕实显和原画面恢复，内核 TCP 内存与线程调度细分待测。[报告与未验证项](frame-pipeline-experiments.md#cuda-收发与双槽实测)
+
+## CUDA 后端 Boost 对照与资源审查
+
+- 审查 CUDA 的页锁定上传缓冲、设备上传缓冲、VFG 两张输入和一张输出、CUDA stream 和事件、NVENC 注册表面与码流缓冲是否随会话复用。核对 `inputConsumed`、NVENC 解锁及解映射、重配和退出时的复用边界。估算常用 NV12/I420 与通用 RGBA 预留的差额。显存计数以 Worker 为粒度，SDK 内部分配单列为未拆分项。
+- 两个隔离 Release 后端沿用 1440p30、4K30 NV12 的同一输入、发送节奏与编码设置。打开与关闭各做交错复测，每轮预热后按 Host 的 `vfgBoostRequested` 核对每个双张组的实际请求状态。额外采集整卡 P-state、核心和显存时钟、功耗和温度。保持相同采样、帧数与间隔，避免并行压测，报告背景负载及跨轮波动。比较同为开启的两后端，并用同批关闭组复核性能和内存变化。
+- CUDA 实验构建以当前 CUDA device 的 LUID 查找 Boost 控制设备。确认关闭组未请求 Boost，开启组驱动接受请求并采到可比较的实际频率。报告控制设备的开销和测量限制。正式分发仍使用现行 D3D11 后端。真实 Chrome 的读取、MSE 和实显留在发行验收。
+
+复用[实验构建](#实验构建与复测命令)，从当前源码重新构建并把两套 Release 放到新的隔离目录。本次将 `worker-ab` 两套运行库和 Host `.txt` 布局复用到 `boost-ab/{d3d11,cuda}`，其中 `.txt` 第一行指向新的各自根目录。当前 CUDA 构建需把 `webvfg-windows-boost.dll` 放到 `vfg-frames.exe` 同一目录。下列命令在单卡试验机上执行，`-i 0` 对应 Worker 使用的 RTX 4070 Ti。复测使用新的报告目录。
+
+```powershell
+$study = 'build/cuda-backend-study'
+$report = "$study/boost-ab"
+$gpuQuery = 'timestamp,pstate,clocks.current.graphics,clocks.current.memory,temperature.gpu,power.draw,utilization.gpu,utilization.encoder'
+$monitor = Start-Process -FilePath (Get-Command nvidia-smi.exe).Source `
+    -ArgumentList @('-i','0',"--query-gpu=$gpuQuery",'--format=csv,nounits','-lms','500') `
+    -RedirectStandardOutput "$report/gpu.csv" -RedirectStandardError "$report/gpu.stderr.log" -WindowStyle Hidden -PassThru
+$env:WEBVFG_REPLAY_MEMORY = '1'
+try {
+    foreach ($height in 2160,1440) {
+        $modes = if ($height -eq 2160) { 1,1,0,0,0,0,1,1 } else { 0,0,1,1,1,1,0,0 }
+        $backends = 'd3d11','cuda','cuda','d3d11','d3d11','cuda','cuda','d3d11'
+        for ($i = 0; $i -lt $backends.Count; $i++) {
+            Start-Sleep -Seconds 3
+            $backend = $backends[$i]
+            $mode = $modes[$i]
+            $env:WEBVFG_REPLAY_GPU_BOOST = "$mode"
+            $benchHost = "$report/$backend/build/native-player/Release/webvfg-native-host.exe"
+            $run = "$height-$($i + 1)-$backend-$mode"
+            node tools/measure-frame-stages.mjs $benchHost "$study/$($height)p.nv12" "$report/$run" $height 360
+            if ($LASTEXITCODE -ne 0) { throw "$run failed" }
+        }
+    }
+} finally {
+    if (!$monitor.HasExited) { Stop-Process -Id $monitor.Id }
+    Remove-Item Env:WEBVFG_REPLAY_GPU_BOOST,Env:WEBVFG_REPLAY_MEMORY
+}
+```
+
+2026-12-21，正常 Release 与两个隔离 Release 均构建通过。`check-mvp-policy.mjs`、`check-frame-pipeline.mjs`、两后端离线 Worker 的帧对、RGBA/NV12、重配与重连检查通过。16 轮按序返回全部帧。Boost 开启和关闭组的逐对状态符合预期，所有开启稳态整卡采样的 P-state 和频率一致。同后端同分辨率的逐组回包字节数一致。CUDA Boost 热切换、像素复跑、引擎时间与真实 Chrome 本轮未覆盖。[资源复用与分组结果](frame-pipeline-experiments.md#cuda-资源复用与-gpu-boost-对照)
 
 ## 性能复测
 

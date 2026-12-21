@@ -270,15 +270,10 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
 }
 
 const initial = worker(false);
-assert.equal((await initial.send('preferences')()).gpuBoost, false);
-await assert.rejects(initial.send('gpu-boost')({ gpuBoost: 'true' }));
-assert.equal((await initial.send('gpu-boost')({ gpuBoost: true })).gpuBoost, true);
-assert.equal((await worker(false).send('preferences')()).gpuBoost, true);
+state.gpuBoost = true;
+assert.equal('gpuBoost' in await worker(false).send('preferences')(), false);
+await assert.rejects(initial.send('gpu-boost')({ gpuBoost: true }));
 assert.deepEqual(initial.nativeActions, []);
-await initial.send('gpu-boost')({ gpuBoost: false });
-assert.equal(state.gpuBoost, false);
-state.gpuBoost = 'true';
-assert.equal((await worker(false).send('preferences')()).gpuBoost, false);
 delete state.gpuBoost;
 assert.equal((await initial.send('preferences')()).enabled, false);
 assert.equal((await initial.send('preferences')()).statsMode, 'off');
@@ -308,24 +303,6 @@ assert.equal((await disabledRestart.send('preferences')()).enabled, false);
 assert.equal(disabledRestart.inspections, 0);
 
 const playingVideo = { canStart: true, playing: true, width: 1920, height: 1080 };
-const boostCommands = [];
-const boostWorker = worker(true, [], { document: playingVideo }, [], packet => {
-  boostCommands.push(structuredClone(packet));
-  return packet.action === 'start' ? { sessionId: 'video', directTicket: 'up', outputTicket: 'down' } : { state: 'idle' };
-});
-await boostWorker.send('gpu-boost')({ gpuBoost: true });
-await boostWorker.send('follow')();
-assert.equal(boostCommands.find(command => command.action === 'start').gpuBoost, true);
-await boostWorker.send('stop')();
-const updates = [];
-const liveBoost = worker(true, [], {}, [], packet => {
-  if (packet.action === 'gpu-boost') updates.push([packet.sessionId, packet.gpuBoost]);
-  return { state: 'running', sessionId: 'active', owner: '1:document' };
-});
-assert.equal((await liveBoost.send('status')()).gpuBoost, true);
-await liveBoost.send('gpu-boost')({ gpuBoost: false });
-assert.deepEqual(updates, [['active', false]]);
-assert.equal((await liveBoost.send('status')()).gpuBoost, false);
 const preparationWorker = worker(true, [], { document: playingVideo });
 await preparationWorker.send('inspect')({ popupId: 'popup-one' });
 await preparationWorker.send('inspect')({ popupId: 'popup-one' });
@@ -646,9 +623,8 @@ playlists.set(longPlaylist, longPlaylistBody(5000));
 await assert.rejects(hlsContext.hlsResources(longPlaylist), /超过 Chrome 会话的 4999 条附加规则上限/);
 const popupScript = await extensionFile('popup.js');
 const markup = await extensionFile('popup.html');
-for (const name of ['auto-enhance', 'gpu-boost']) {
-  assert.match(markup, new RegExp(`<input id="${name}"[^>]* type="checkbox" role="switch"[^>]* disabled>`));
-}
+assert.match(markup, /<input id="auto-enhance"[^>]* type="checkbox" role="switch"[^>]* disabled>/);
+assert.doesNotMatch(markup, /gpu-boost/);
 for (const locale of ['zh-CN', 'en-US']) {
   let page = {};
   let nativeStatus = { state: 'idle' };
@@ -744,16 +720,6 @@ for (const locale of ['zh-CN', 'en-US']) {
   assert.equal(autoEnhance.checked, false);
   assert.equal(backend.messages.some(message => message.type === 'webvfg-frame-stop'), true);
   assert.equal(backend.nativeActions.includes('stop'), true);
-
-  const checkbox = controls.get('#gpu-boost');
-  assert.equal(checkbox.disabled, false);
-  assert.equal(checkbox.checked, false);
-  for (const checked of [true, false]) {
-    checkbox.checked = checked;
-    await checkbox.change();
-    assert.equal(state.gpuBoost, checked);
-    assert.equal(checkbox.checked, checked);
-  }
 }
 const withoutTab = worker(false);
 const savedOrigins = [...state.enabledOrigins];
@@ -762,4 +728,4 @@ assert.equal(state.enabled, true);
 assert.deepEqual(state.enabledOrigins, savedOrigins);
 assert.equal(withoutTab.inspections, 0);
 await withoutTab.send('stop')();
-console.log('MVP source limits, popup enhancement controls, GPU Boost live updates, Chrome preference persistence, and readable video selection passed.');
+console.log('MVP source limits, popup enhancement controls, legacy preference handling, Chrome preference persistence, and readable video selection passed.');

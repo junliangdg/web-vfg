@@ -3,21 +3,20 @@
 #include <boost/asio/thread_pool.hpp>
 
 #include "frame_limits.h"
+#include "frame_mp4.h"
 #include "frame_worker.h"
 
-#include <bcrypt.h>
-#include <wincrypt.h>
+#include "platform.h"
+#include "platform/host.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <future>
-#include <io.h>
 #include <optional>
 #include <queue>
 #include <stdexcept>
@@ -96,8 +95,7 @@ struct FrameSize {
 
 std::optional<FrameSize> frameSize(const json::object& message) {
     const auto width = integer(message, "width"), height = integer(message, "height");
-    if (width < 2 || height < 2 || width % 2 || height % 2 ||
-        std::max(width, height) > maxLongEdge || std::min(width, height) > maxShortEdge) return {};
+    if (!validFrameSize(width, height)) return {};
     return FrameSize{static_cast<unsigned>(width), static_cast<unsigned>(height)};
 }
 
@@ -118,51 +116,26 @@ bool sameTicket(std::string_view first, std::string_view second) {
     return difference == 0;
 }
 
-tcp::acceptor listenForChrome(asio::io_context& context) {
+constexpr int uplinkWindow = 16 * 1024 * 1024;
+
+tcp::acceptor listenForChrome(asio::io_context& context, bool upload) {
     // Chromium's default restricted ports in the Windows dynamic TCP range (1024 and up).
     constexpr std::array restrictedPorts{1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566,
         6665, 6666, 6667, 6668, 6669, 6697, 10080};
     std::vector<tcp::acceptor> restrictedListeners;
     for (std::size_t attempt = 0; attempt <= restrictedPorts.size(); ++attempt) {
         tcp::acceptor candidate(context, {asio::ip::address_v4::loopback(), 0});
+        // The handshake limits the negotiated window even if SO_RCVBUF grows after accept.
+        if (upload) {
+            beast::error_code ignored;
+            candidate.set_option(asio::socket_base::receive_buffer_size(uplinkWindow), ignored);
+        }
         if (!std::binary_search(restrictedPorts.begin(), restrictedPorts.end(), candidate.local_endpoint().port()))
             return candidate;
         // Keep rejected ports reserved until bind selects a different one.
         restrictedListeners.push_back(std::move(candidate));
     }
     throw std::runtime_error("Unable to allocate a Chrome-compatible loopback port.");
-}
-
-std::string base64(const FrameBytes& bytes) {
-    const DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
-    DWORD length{};
-    if (!CryptBinaryToStringA(bytes.data(), static_cast<DWORD>(bytes.size()), flags, nullptr, &length))
-        throw std::runtime_error("Unable to encode the HEVC initialization segment.");
-    std::string result(length, '\0');
-    if (!CryptBinaryToStringA(bytes.data(), static_cast<DWORD>(bytes.size()), flags, result.data(), &length))
-        throw std::runtime_error("Unable to encode the HEVC initialization segment.");
-    result.resize(length);
-    return result;
-}
-
-std::string pixelDigest(std::span<const std::uint8_t> pixels) {
-    BCRYPT_ALG_HANDLE algorithm{};
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-        throw std::runtime_error("Unable to initialize the YUV diagnostic hash.");
-    std::array<unsigned char, 32> digest;
-    const auto status = BCryptHash(algorithm, nullptr, 0,
-        const_cast<PUCHAR>(pixels.data()), static_cast<ULONG>(pixels.size()),
-        digest.data(), static_cast<ULONG>(digest.size()));
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (status < 0) throw std::runtime_error("Unable to hash the YUV diagnostic frame.");
-    constexpr std::string_view hex = "0123456789abcdef";
-    std::string result;
-    result.reserve(digest.size() * 2);
-    for (const auto byte : digest) {
-        result.push_back(hex[byte >> 4]);
-        result.push_back(hex[byte & 15]);
-    }
-    return result;
 }
 
 struct AdmittedFrame {
@@ -202,6 +175,13 @@ struct Output {
     json::array ingress;
 };
 
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+double monotonicMs(Clock::time_point time) {
+    return milliseconds(time.time_since_epoch());
+}
+
+#endif
+
 struct PreparedWorker {
     explicit PreparedWorker(FrameSize dimensions = {}) : size(dimensions) {}
 
@@ -215,14 +195,10 @@ class FrameProcessor {
 public:
     FrameProcessor(const std::filesystem::path& root, std::shared_ptr<PreparedWorker> prepared)
         : root_(root), startup_(prepared ? std::move(prepared) : std::make_shared<PreparedWorker>()), worker_(startup_->worker) {
-        wchar_t* trace{};
-        if (_wdupenv_s(&trace, nullptr, L"WEBVFG_INGRESS_TRACE") == 0 && trace) {
-            trace_ = std::filesystem::path(trace) / ("ingress-" + randomHex() + ".json");
-            std::free(trace);
-            wchar_t* hash{};
-            _wdupenv_s(&hash, nullptr, L"WEBVFG_INGRESS_HASH");
-            hashPixels_ = hash && *hash;
-            std::free(hash);
+        const auto directory = platform::environmentPath("WEBVFG_INGRESS_TRACE");
+        if (!directory.empty()) {
+            trace_ = directory / ("ingress-" + platform::randomHex() + ".json");
+            hashPixels_ = !platform::environmentPath("WEBVFG_INGRESS_HASH").empty();
         }
     }
 
@@ -244,24 +220,23 @@ public:
         const std::span packet{data, buffer.size()};
         const auto flags = load<std::uint32_t>(packet, 0);
         const auto pts = load<double>(packet, 4);
-        const bool nv12 = (flags & nv12Input) != 0;
-        const bool i420 = (flags & i420Input) != 0;
         const auto pixels = packet.subspan(inputHeaderSize);
         if (!validInputFlags(flags) || !std::isfinite(pts) || std::abs(pts) > 1e9 ||
-            pixels.size() != pixelCount_ * (nv12 || i420 ? 3 : 8) / 2)
+            pixels.size() != inputFrameBytes(pixelCount_, flags))
             throw HostError("invalid_frame", "Invalid video frame format or size.");
 
         const auto copyStart = Clock::now();
-        worker_.copyPixels(slot, pixels);
+        if (!worker_.copyPixels(slot, pixels))
+            throw HostError("frame_processing_failed", "Unable to map the second input slot.");
         return {slot, flags, pts, pixels.size(), copyStart, Clock::now(), epoch()};
     }
 
     EncodedFrame encode(const Input& input, std::uint32_t outputSlot, std::uint32_t group,
                         const std::function<void()>& inputConsumed) {
         const auto& frame = *input.frame;
-        if (hashPixels_ && (frame.flags & (nv12Input | i420Input)) && hashes_.size() < 24)
+        if (hashPixels_ && (frame.flags & yuvInput) && hashes_.size() < 24)
             hashes_.push_back(json::array{std::llround(frame.pts * 1e6),
-                pixelDigest(worker_.pixels(frame.slot, frame.pixelBytes))});
+                platform::pixelDigest(worker_.pixels(frame.slot, frame.pixelBytes))});
         const FrameRequest request{group, frame.slot, frame.flags | (profiling_ ? frameProfileFlag : 0), outputSlot};
         return {worker_.enhance(request, inputConsumed), Clock::now(), outputSlot};
     }
@@ -286,20 +261,17 @@ public:
         store(output.bytes, 4, epoch());
         store(output.bytes, 20, input.arrived);
         store(output.bytes, 32, count);
-        store(output.bytes, 36, result.timings[0]);
+        store(output.bytes, 36, result.vfgMs);
         store(output.bytes, 40, result.encode[0]);
         store(output.bytes, 44, result.encode[1]);
         store(output.bytes, 48, tick);
         store(output.bytes, 52, duration);
         output.profile = profiling_;
         if (output.profile) {
-            output.stages = {0, 0, result.timings[0],
-                milliseconds(frame.copyStart - input.received)};
-            for (std::size_t index = 1; index < result.timings.size(); ++index) {
-                const auto value = result.timings[index];
-                output.stages.push_back(value >= 0 ? json::value(value) : json::value(nullptr));
-            }
-            output.stages.push_back(copyMs);
+            const auto measured = [](float ms) { return ms >= 0 ? json::value(ms) : json::value(nullptr); };
+            // Keep the former interop columns at indices 5 and 7 for existing trace readers.
+            output.stages = {0, 0, result.vfgMs, milliseconds(frame.copyStart - input.received),
+                measured(result.uploadMs), nullptr, measured(result.inferenceMs), nullptr, copyMs};
             if (input.readChunks) {
                 const auto readSpan = milliseconds(input.received - input.firstChunk);
                 const auto armedBeforeLast = milliseconds(input.received - input.readArmed);
@@ -315,15 +287,22 @@ public:
                 {"bitstreamRecoveryMs", result.bitstreamRecoveryMs}, {"bitstreamDeliveryMs", result.bitstreamDeliveryMs},
                 {"encodeWaitMs", result.encodeWaitMs}});
             auto& details = output.stages.back().as_object();
-            if (result.runMs >= 0) {
-                details["vfgRunMs"] = result.runMs;
-                details["vfgBoostRequested"] = result.boostRequested;
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+            details["inputSlot"] = frame.slot;
+            if (input.readChunks) {
+                details["socketTiming"] = json::object{{"first", monotonicMs(input.firstChunk)},
+                    {"received", monotonicMs(input.received)}, {"admitted", monotonicMs(frame.copiedAt)},
+                    {"muxed", monotonicMs(muxDone)}};
             }
+#endif
+            if (result.runMs >= 0) details["vfgRunMs"] = result.runMs;
             if (result.syncMs >= 0) details["vfgSyncMs"] = result.syncMs;
             output.ingress = {frame.pts, input.arrived, frame.admitted, milliseconds(started - frame.copiedAt)};
         }
         return output;
     }
+
+    bool releaseSecondView() { return worker_.releaseSecondView(); }
 
     Output configure(const Input& input) {
         const auto buffer = input.buffer.data();
@@ -358,7 +337,7 @@ public:
             {"generation", generation}, {"pixelFormat", "hevc-lossless"}, {"nv12", true},
             {"i420Input", true}, {"yuvColorV1", true}, {"timedPackets", true}, {"uploadTiming", true},
             {"returnDiagnostics", true}, {"asyncUplink", true}, {"prewarmed", prewarmed},
-            {"mime", muxer_->mime}, {"init", base64(muxer_->initialization)}
+            {"mime", muxer_->mime}, {"init", platform::base64(muxer_->initialization)}
         });
         return output;
     }
@@ -386,6 +365,14 @@ public:
 
     void start(http::request<http::empty_body> request) {
         setup(socket_, maxPacket);
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        if (traceSocketReads_) {
+            asio::socket_base::receive_buffer_size size;
+            beast::error_code ignored;
+            beast::get_lowest_layer(socket_).socket().get_option(size, ignored);
+            if (!ignored) receiveSize_ = size.value();
+        }
+#endif
         socket_.async_accept(request, [self = shared_from_this()](beast::error_code error) {
             if (self->closedFlag_) return;
             if (error) self->close();
@@ -401,8 +388,6 @@ public:
             }
         });
     }
-
-    void setGpuBoost(bool enabled) { gpuBoost_ = enabled; }
 
     bool canAttachOutput() const { return !closedFlag_ && !downlink_; }
 
@@ -455,8 +440,11 @@ private:
         auto& tcpSocket = beast::get_lowest_layer(socket).socket();
         beast::error_code ignored;
         tcpSocket.set_option(tcp::no_delay(true), ignored);
-        tcpSocket.set_option(asio::socket_base::receive_buffer_size(4 * 1024 * 1024), ignored);
-        // The Windows default avoids a large pending send backlog on the HEVC socket.
+        constexpr int defaultWindow = 4 * 1024 * 1024;
+        const int receiveWindow = separateOutput ? defaultWindow : uplinkWindow;
+        tcpSocket.set_option(asio::socket_base::receive_buffer_size(receiveWindow), ignored);
+        if (ignored && receiveWindow != defaultWindow)
+            tcpSocket.set_option(asio::socket_base::receive_buffer_size(defaultWindow), ignored);
         if (!separateOutput) {
             tcpSocket.set_option(asio::socket_base::send_buffer_size(2 * 1024 * 1024), ignored);
         }
@@ -519,6 +507,14 @@ private:
                 return fail(error.code, error.what());
             }
             *slot = true;
+            // Only the input executor changes slot ownership. Reconfiguration is a queue barrier.
+            constexpr unsigned releaseAfter = 8;
+            if (inputSlots_[1]) {
+                idleFrames_ = 0;
+            } else if (idleFrames_ < releaseAfter) {
+                ++idleFrames_;
+                if (idleFrames_ == releaseAfter && processor_.releaseSecondView()) ++releasedViews_;
+            }
             recycleInput(*input);
             ready_.push(input);
             acknowledge(input->frame->pts);
@@ -528,6 +524,15 @@ private:
 
     void recycleInput(Input& input) {
         input.buffer.consume(input.buffer.size());
+        if (!spare_.empty()) {
+            // Keep one reusable buffer during bursts. Slots and pending reads keep their own credit.
+            if (input.buffer.capacity() > spare_.back().capacity()) std::swap(input.buffer, spare_.back());
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+            inputBufferBytes_ -= input.buffer.capacity();
+#endif
+            input.buffer = beast::flat_buffer{maxPacket};
+            return;
+        }
         spare_.push_back(std::move(input.buffer));
     }
 
@@ -566,7 +571,13 @@ private:
 
     void readChunk(const std::shared_ptr<Input>& input) {
         if (input->buffer.size() == maxPacket) return close();
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        const auto capacity = input->buffer.capacity();
+#endif
         const auto chunk = input->buffer.prepare(std::min(socketReadChunk, maxPacket - input->buffer.size()));
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        inputBufferBytes_ += input->buffer.capacity() - capacity;
+#endif
         socket_.async_read_some(chunk, [self = shared_from_this(), input](beast::error_code error, std::size_t size) {
             if (self->closedFlag_ || self->failing_) return;
             if (error) return self->close();
@@ -654,8 +665,6 @@ private:
         outputSlots_[outputSlot] = true;
         auto input = std::move(ready_.front());
         ready_.pop();
-        // Only Native Messaging can authorize Boost. Page flags were validated before admission.
-        if (gpuBoost_) input->frame->flags |= frameBoostFlag;
         const auto group = ++groupId_;
         processingFrame_ = true;
         workerDeadline(Clock::now() + 3s);
@@ -753,6 +762,24 @@ private:
             output.queued = Clock::now();
             output.queueDepth = outgoingVideo_;
         }
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        outputBufferBytes_ += output.bytes.capacity();
+        if (output.profile) {
+            std::size_t spareBytes{};
+            if (traceSocketReads_) {
+                auto& timing = output.stages.back().as_object().at("socketTiming").as_object();
+                timing["receiveSize"] = receiveSize_;
+                if (const auto info = platform::tcpState(beast::get_lowest_layer(socket_).socket().native_handle())) {
+                    timing["receiveWindow"] = info->window;
+                    timing["receiveBuffer"] = info->buffer;
+                }
+            }
+            for (const auto& buffer : spare_) spareBytes += buffer.capacity();
+            output.stages.back().as_object()["buffers"] = json::object{{"inputBytes", inputBufferBytes_},
+                {"releasedViews", releasedViews_},
+                {"spareBytes", spareBytes}, {"spareCount", spare_.size()}, {"outputBytes", outputBufferBytes_}};
+        }
+#endif
         if (traceSocketReads_) updateReadStall(Clock::now());
         auto packet = std::make_shared<Output>(std::move(output));
         asio::post(outputNetwork_, [self = shared_from_this(), packet] {
@@ -767,10 +794,18 @@ private:
         const auto output = downlinkQueue_.front();
         const bool binary = !output->bytes.empty();
         downlink_->binary(binary);
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        const auto before = traceSocketReads_ && output->profile ?
+            platform::tcpState(beast::get_lowest_layer(*downlink_).socket().native_handle()) : std::nullopt;
+#endif
         const auto start = Clock::now();
         if (output->profile) store(output->bytes, 12, epoch());
         const auto data = binary ? asio::buffer(output->bytes) : asio::buffer(output->text);
-        downlink_->async_write(data, [self = shared_from_this(), output, start]
+        downlink_->async_write(data, [self = shared_from_this(), output, start
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+            , before
+#endif
+            ]
                 (beast::error_code error, std::size_t) {
             const auto done = Clock::now();
             if (output->profile) {
@@ -779,10 +814,34 @@ private:
                 details["writeDoneEpoch"] = epoch();
                 details["hostSendQueueMs"] = milliseconds(start - output->queued);
                 details["outputQueueDepth"] = output->queueDepth;
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+                if (auto* timing = details.if_contains("socketTiming")) {
+                    auto& trace = timing->as_object();
+                    trace["write"] = monotonicMs(start);
+                    trace["done"] = monotonicMs(done);
+                    if (before && !error) {
+                        const auto after = platform::tcpState(beast::get_lowest_layer(*self->downlink_).socket().native_handle());
+                        if (after) {
+                            trace["rwinMs"] = after->limitedByWindow - before->limitedByWindow;
+                            trace["cwndMs"] = after->limitedByCongestion - before->limitedByCongestion;
+                            trace["retransmitted"] = after->retransmitted - before->retransmitted;
+                        }
+                    }
+                }
+#endif
             }
             self->downlinkQueue_.pop();
             if (error) self->outputClosed_ = true;
-            if (!self->outputClosed_ && !self->downlinkQueue_.empty()) self->writeOutput();
+            if (!self->outputClosed_ && !self->downlinkQueue_.empty()) {
+                // A second video group waiting behind this write indicates downlink backpressure.
+                // Keep one async write in flight and let Winsock use its live buffer directly.
+                if (!self->sendBufferTried_ && !output->bytes.empty() && !self->downlinkQueue_.front()->bytes.empty()) {
+                    self->sendBufferTried_ = true;
+                    beast::error_code ignored;
+                    beast::get_lowest_layer(*self->downlink_).socket().set_option(asio::socket_base::send_buffer_size(0), ignored);
+                }
+                self->writeOutput();
+            }
             asio::post(self->network_, [self, output, error] { self->writeDone(output, error); });
         });
     }
@@ -790,6 +849,9 @@ private:
     void writeDone(const std::shared_ptr<Output>& output, beast::error_code error) {
         if (closedFlag_) return;
         if (error) return close();
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        outputBufferBytes_ -= output->bytes.capacity();
+#endif
         --outgoingCount_;
         if (!output->bytes.empty()) --outgoingVideo_;
         if (traceSocketReads_) updateReadStall(Clock::now());
@@ -834,6 +896,11 @@ private:
     std::array<bool, sharedInputSlots> inputSlots_{};
     std::array<bool, sharedOutputSlots> outputSlots_{};
     std::vector<beast::flat_buffer> spare_;
+    unsigned idleFrames_{}, releasedViews_{};
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+    int receiveSize_{};
+    std::size_t inputBufferBytes_{}, outputBufferBytes_{};
+#endif
     std::queue<std::shared_ptr<Output>> downlinkQueue_;
     std::queue<std::string> acknowledgements_;
     std::size_t outgoingCount_{}, outgoingVideo_{};
@@ -842,14 +909,14 @@ private:
     std::uint32_t packetId_{}, groupId_{};
     bool closedFlag_{};
     bool failing_{};
-    bool gpuBoost_{};
     bool processingControl_{};
     bool processingFrame_{};
     bool muxing_{};
     bool reading_{};
     bool outputClosed_{}; // Accessed by the output executor.
+    bool sendBufferTried_{};
     bool uplinkReady_{}, downlinkReady_{};
-    const bool traceSocketReads_ = GetEnvironmentVariableW(L"WEBVFG_UPLINK_TRACE_SOCKET_READS", nullptr, 0) != 0;
+    const bool traceSocketReads_ = !platform::environmentPath("WEBVFG_UPLINK_TRACE_SOCKET_READS").empty();
     std::optional<Clock::time_point> previousReadEnd_;
     Clock::time_point previousReadArmed_, previousReadFirstChunk_, readStallStart_;
     unsigned readBlockers_{};
@@ -860,7 +927,7 @@ class Host {
 public:
     explicit Host(std::filesystem::path root)
         : root_(std::move(root)),
-          listener_(listenForChrome(io_)), outputListener_(listenForChrome(outputIo_)),
+          listener_(listenForChrome(io_, true)), outputListener_(listenForChrome(outputIo_, false)),
           port_(listener_.local_endpoint().port()), outputPort_(outputListener_.local_endpoint().port()) {
         accept(outputListener_, outputHandshakes_);
         accept(listener_, handshakes_);
@@ -921,7 +988,6 @@ private:
         Clock::time_point expiry;
         std::optional<FrameSize> size;
         std::shared_ptr<Connection> connection;
-        bool gpuBoost{};
     };
 
     struct Preparation {
@@ -996,20 +1062,10 @@ private:
         });
     }
 
-    void setGpuBoost(const json::object& message) {
-        const auto value = message.if_contains("gpuBoost");
-        session_->gpuBoost = value && value->is_bool() && value->as_bool();
-        if (session_->connection) session_->connection->setGpuBoost(session_->gpuBoost);
-    }
-
     json::object control(const json::object& message) {
         expire();
         const auto action = string(message, "action");
         if (action == "status") return status();
-        if (action == "gpu-boost") {
-            if (session_ && session_->id == string(message, "sessionId")) setGpuBoost(message);
-            return status();
-        }
         if (action == "handshake-status") {
             if (handshake_ && handshake_->sessionId == string(message, "sessionId"))
                 return {{"upload", handshake_->upload}, {"output", handshake_->output}};
@@ -1024,8 +1080,8 @@ private:
             if (!pageOrigin(origin)) throw HostError("invalid_request", "Invalid video document.");
             const bool receiveOnly = string(message, "endpoint") == "output";
             if (permissionProbes_.size() == 16) permissionProbes_.erase(permissionProbes_.begin());
-            const auto& probe = permissionProbes_.emplace_back(std::string(origin), randomHex(), randomHex(), Clock::now() + 70s,
-                receiveOnly);
+            const auto& probe = permissionProbes_.emplace_back(std::string(origin), platform::randomHex(),
+                platform::randomHex(), Clock::now() + 70s, receiveOnly);
             return {{"ticket", probe.ticket}, {"proof", probe.proof}, {"probePort", receiveOnly ? outputPort_ : port_}};
         }
         const auto origin = string(message, "origin");
@@ -1045,7 +1101,6 @@ private:
         }
         if (session_) {
             if (!session_->connection && session_->owner == owner && session_->origin == origin) {
-                setGpuBoost(message);
                 return connectionDetails();
             }
             if (session_->id != string(message, "replaceSessionId")) {
@@ -1056,8 +1111,8 @@ private:
             stopSession();
         }
         if (!matchesPreparation(owner, origin, size)) cancelPreparation();
-        session_ = Session{randomHex(), randomHex(), randomHex(), std::string(owner), std::string(origin), Clock::now() + 12s, size, {}};
-        setGpuBoost(message);
+        session_ = Session{platform::randomHex(), platform::randomHex(), platform::randomHex(), std::string(owner),
+                           std::string(origin), Clock::now() + 12s, size, {}};
         handshake_ = HandshakeStatus{session_->id};
         return connectionDetails();
     }
@@ -1155,7 +1210,6 @@ private:
                         std::move(prepared), [this, id] {
                             if (session_ && session_->id == id) session_.reset();
                         });
-                    session_->connection->setGpuBoost(session_->gpuBoost);
                     session_->connection->start(std::move(request));
                     return;
                 } else recordHandshake(receiveOnly, "out-of-order");
@@ -1218,26 +1272,21 @@ bool writeNative(const json::object& message) {
 }
 }
 
-int wmain(int argc, wchar_t** argv) {
+int main(int argc, char** argv) {
     try {
         if (argc < 2) return 1;
-        std::vector<wchar_t> executable(32768);
-        const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-        if (!length || length >= executable.size()) return 1;
-        auto config = std::filesystem::path(executable.data());
-        config.replace_extension(L".txt");
+        auto config = platform::executablePath();
+        config.replace_extension(".txt");
         std::ifstream file(config);
         std::string directory, origin;
         if (!std::getline(file, directory) || !std::getline(file, origin) ||
             !origin.starts_with("chrome-extension://") || origin.size() != 51 ||
             origin.substr(19).find_first_not_of("abcdefghijklmnop") != std::string::npos ||
-            std::wstring(origin.begin(), origin.end()) + L"/" != argv[1]) return 1;
+            origin + "/" != argv[1]) return 1;
         const std::filesystem::path root(std::u8string(directory.begin(), directory.end()));
 
-        _setmode(_fileno(stdin), _O_BINARY);
-        _setmode(_fileno(stdout), _O_BINARY);
-        if (!std::filesystem::is_regular_file(root / L"build/native-player/Release/vfg-frames.exe") ||
-            !std::filesystem::is_regular_file(root / L"build/sdk-cache/nvvfx/libs/nvVFXVideoFrameGeneration.dll")) {
+        platform::binaryStdio();
+        if (!platform::runtimeAvailable(root)) {
             if (const auto message = readNative()) {
                 const auto id = message->if_contains("requestId");
                 auto reply = errorReply("runtime_missing", "vfg-frames.exe or the NVIDIA VFG runtime is missing.");

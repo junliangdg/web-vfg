@@ -560,9 +560,6 @@
   "popupSourceLimitsHint": { "message": "超过任一上限时，继续播放原视频。" },
   "popupStatsCompact": { "message": "简洁帧率" },
   "popupStatsDetailed": { "message": "详细调试" },
-  "popupGpuBoost": { "message": "GPU Boost" },
-  "popupGpuBoostHint": { "message": "仅接通电源时，在插帧期间请求提高 GPU 频率，可能增加功耗。" },
-  "popupGpuBoostPending": { "message": "设置已保存。当前会话未能更新，请重新开启增强。" },
   "popupStatsInvalid": { "message": "请选择有效的视频统计档位。" },
   "popupStatsOff": { "message": "关闭" },
   "popupSwitchVideo": {

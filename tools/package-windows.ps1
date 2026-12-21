@@ -26,7 +26,8 @@ try {
     $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $extension 'manifest.json') | ConvertFrom-Json
     if ($manifest.default_locale -cne 'en') { throw 'The extension must use English as its default locale.' }
     $version = $manifest.version
-    foreach ($name in 'webvfg-native-host.exe', 'vfg-frames.exe') {
+    $programs = 'webvfg-native-host.exe', 'vfg-frames.exe'
+    foreach ($name in $programs) {
         $nativeVersion = (Get-Item -LiteralPath (Join-Path $stage "build/native-player/Release/$name")).VersionInfo
         if ($nativeVersion.FileVersion -cne $version -or $nativeVersion.ProductVersion -cne $version) {
             throw "Version mismatch: $name must match Chrome extension version $version."
@@ -51,6 +52,16 @@ try {
     Compress-Archive -LiteralPath $packagePaths -DestinationPath $archive
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
+        $crt = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+        $vfx = 'cudart64_12.dll', 'NVCVImage.dll', 'NVVideoEffects.dll', 'nvVFXVideoFrameGeneration.dll', 'nvngxruntime.dll'
+        $required = foreach ($file in $programs + $crt) { "build/native-player/Release/$file" }
+        $required += foreach ($file in $vfx) { "build/sdk-cache/nvvfx/libs/$file" }
+        foreach ($path in $required) {
+            $entry = $zip.GetEntry($path)
+            if (!$entry -or !$entry.Length) { throw "Missing or empty packaged runtime file: $path" }
+        }
+        $unexpected = $zip.Entries.Name -match '^((nvrtc.*|npp.*|nvcuda|nvEncodeAPI64|webvfg-windows-boost)[.]dll|webvfg-compile-color[.]exe|.*[.](ptx|node))$'
+        if ($unexpected) { throw "Unexpected files in ZIP: $unexpected" }
         $licenseEntry = $zip.GetEntry('LICENSE')
         if (!$licenseEntry -or !$licenseEntry.Length) { throw 'Missing or empty packaged Web VFG LICENSE.' }
         foreach ($locale in 'en', 'zh_CN') {

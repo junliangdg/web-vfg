@@ -48,7 +48,7 @@ jobs:
         with:
           path: build/sdk-cache/nvidia_vfx-*-win_amd64.whl
           key: windows-x64-vfx-${{ hashFiles('cmake/PrepareVfx.cmake') }}
-      - name: Build offline Windows package with VFG runtime
+      - name: Build offline Windows package and verify CUDA, VFG and VC++ runtimes
         shell: pwsh
         run: ./tools/package-windows.ps1
       - name: Verify native-only offline package
@@ -71,17 +71,8 @@ jobs:
             } finally {
               $reader.Dispose()
             }
-            if (($archive.Entries.Name -like 'npp*.dll') -or
-                !$archive.GetEntry('build/sdk-cache/nvvfx/libs/nvngxruntime.dll')) {
-              throw 'The offline package must exclude NPP DLLs and include nvngxruntime.dll.'
-            }
             if ($archive.Entries.FullName -match '^build/(python|backend-deps)/|[.]py[co]?$|(^|/)python[^/]*[.](exe|dll|zip)$') {
               throw 'The offline package must not contain Python or Python dependencies.'
-            }
-            foreach ($name in 'webvfg-native-host.exe', 'vfg-frames.exe') {
-              if (!$archive.GetEntry("build/native-player/Release/$name")) {
-                throw "Missing packaged native executable: $name"
-              }
             }
           } finally {
             $archive.Dispose()

@@ -8,7 +8,6 @@ const statusText = document.querySelector('#status');
 const loopbackSettings = document.querySelector('#loopback-settings');
 const stats = document.querySelector('#stats');
 const statsChoices = stats.querySelectorAll('input');
-const boost = document.querySelector('#gpu-boost');
 const limitsFieldset = document.querySelector('#source-limits');
 const limits = Array.from(limitsFieldset.querySelectorAll('.limit'), row => ({
   slider: row.querySelector('input'),
@@ -22,7 +21,6 @@ let active;
 let enabled;
 let sourceLimits;
 let statsMode;
-let gpuBoost;
 let busy = false;
 let refreshId = 0;
 let actionError;
@@ -79,10 +77,8 @@ function render() {
   autoEnhance.disabled = busy || enabled === undefined;
   limitsFieldset.disabled = busy || !sourceLimits;
   stats.disabled = busy || statsMode === undefined;
-  boost.disabled = busy || gpuBoost === undefined;
   if (!busy) {
     autoEnhance.checked = enabled === true;
-    boost.checked = gpuBoost === true;
     for (const choice of statsChoices) choice.checked = choice.value === statsMode;
     if (sourceLimits) {
       for (const limit of limits) {
@@ -125,7 +121,6 @@ async function refresh() {
     enabled = active.enabled;
     sourceLimits = active.sourceLimits;
     statsMode = active.statsMode;
-    gpuBoost = active.gpuBoost;
   }
   refreshError = active?.unavailable || (backend.status === 'rejected' ?
     userMessage(backend.reason, 'popupWorkerUnavailable') :
@@ -197,10 +192,6 @@ loopbackSettings.addEventListener('click', () => {
   if (site) void run(() => chrome.tabs.create({ url: `chrome://settings/content/siteDetails?site=${encodeURIComponent(site)}` }));
 });
 
-boost.addEventListener('change', () => run(async () => {
-  ({ gpuBoost } = await request({ type: 'gpu-boost', gpuBoost: boost.checked }));
-}, boost));
-
 stats.addEventListener('change', ({ target }) => run(async () => {
   ({ statsMode } = await request({ type: 'stats', mode: target.value }));
 }, target));
@@ -232,7 +223,6 @@ for (const limit of limits) {
   enabled = preferences.enabled;
   sourceLimits = preferences.sourceLimits;
   statsMode = preferences.statsMode;
-  gpuBoost = preferences.gpuBoost;
   render();
   await refresh();
   setInterval(refresh, 1600);

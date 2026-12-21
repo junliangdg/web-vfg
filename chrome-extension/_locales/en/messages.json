@@ -560,9 +560,6 @@
   "popupSourceLimitsHint": { "message": "Videos above either limit play without enhancement." },
   "popupStatsCompact": { "message": "Compact FPS" },
   "popupStatsDetailed": { "message": "Detailed diagnostics" },
-  "popupGpuBoost": { "message": "GPU Boost" },
-  "popupGpuBoostHint": { "message": "On AC power, request higher GPU clocks during frame generation. May increase power use." },
-  "popupGpuBoostPending": { "message": "Setting saved. Restart enhancement to apply it to the current video." },
   "popupStatsInvalid": { "message": "Select a valid video stats mode." },
   "popupStatsOff": { "message": "Off" },
   "popupSwitchVideo": {

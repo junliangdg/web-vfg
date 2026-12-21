@@ -12,7 +12,7 @@ const ffmpeg = process.argv[3] ?? 'ffmpeg';
 const outPath = join(dir, 'native-before-encode.nv12');
 const { host, closed, rpc, socket } = await nativeFixture({
   WEBVFG_INGRESS_TRACE: dir, WEBVFG_INGRESS_HASH: '1', WEBVFG_HEVC_REFERENCE: outPath,
-});
+}, process.argv[4] && resolve(process.argv[4]));
 const event = (socket, name) => once(socket, name, { signal: AbortSignal.timeout(15000) });
 const width = 1024, height = 576, lumaSize = width * height, bytes = lumaSize * 3 / 2;
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -98,6 +98,22 @@ try {
     expectedHashes.push([Math.round(pts * 1e6), hash(payload)]);
     expectedColors.push({ flags: sample.flags, colors: colors.map(color => reference(color, sample)) });
   }
+  // Exercise direct RGBA upload between YUV frames, including non-opaque input alpha.
+  for (const [flags, value] of [[1, 63], [3 | 64, 197]]) {
+    const pts = expectedColors.length / 30;
+    const rgba = flags === 1;
+    const payload = Buffer.alloc(rgba ? lumaSize * 4 : bytes, 128);
+    if (rgba) payload.fill(Buffer.from([value, value, value, 0]));
+    else payload.fill(value, 0, lumaSize);
+    const header = Buffer.alloc(12);
+    header.writeUInt32LE(flags);
+    header.writeDoubleLE(pts, 4);
+    const ack = event(up, 'message'), result = event(down, 'message');
+    up.send(Buffer.concat([header, payload]));
+    assert.equal(JSON.parse((await ack)[0].data).accepted, pts);
+    chunks.push(Buffer.from((await result)[0].data).subarray(56));
+    expectedColors.push({ flags, colors: Array(8).fill([value, 128, 128]) });
+  }
   // Push the last 4 KiB of the buffered development dump out before forcing a disconnect.
   const extra = Buffer.alloc(12 + bytes, 128);
   extra.writeUInt32LE(3);
@@ -118,8 +134,8 @@ try {
   const ingressFile = (await readdir(dir)).find(name => /^ingress-.+\.json$/.test(name));
   const ingress = JSON.parse(await readFile(join(dir, ingressFile), 'utf8'));
   assert.deepEqual(ingress.hashes, expectedHashes);
-  const beforeEncode = (await readFile(outPath)).subarray(0, samples.length * bytes);
-  assert.equal(beforeEncode.length, samples.length * bytes);
+  const beforeEncode = (await readFile(outPath)).subarray(0, expectedColors.length * bytes);
+  assert.equal(beforeEncode.length, expectedColors.length * bytes);
   for (const [frame, expected] of expectedColors.entries()) {
     const actual = expected.colors.map((_, index) => {
       const row = height / 2, column = width / 8 * index + width / 16;
@@ -134,7 +150,7 @@ try {
   const streamPath = join(dir, 'native-colors.mp4');
   await writeFile(streamPath, Buffer.concat(chunks));
   const decoded = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', streamPath, '-fps_mode', 'passthrough', '-pix_fmt', 'nv12', '-f', 'rawvideo', '-'],
-    { windowsHide: true, maxBuffer: (samples.length + 1) * bytes });
+    { windowsHide: true, maxBuffer: (expectedColors.length + 1) * bytes });
   assert.equal(decoded.status, 0, decoded.error?.message ?? decoded.stderr?.toString());
   assert.ok(beforeEncode.equals(decoded.stdout), 'HEVC output differs from encode input');
   const report = { inputHashes: expectedHashes, colors: expectedColors, hevcRoundTripBytes: beforeEncode.length };

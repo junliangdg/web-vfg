@@ -1,23 +1,19 @@
 #include "nvidia.h"
 #include "frame_input.h"
-#include "playback_boost.h"
-
-#include <d3dcompiler.h>
-#include <dxgi1_2.h>
-#include <windows.h>
-#include <wrl/client.h>
+#include "cuda_color.h"
+#include "lossless_hevc.h"
+#include "platform.h"
 
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <format>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
-
-using Microsoft::WRL::ComPtr;
+#include <vector>
 
 namespace {
-constexpr DXGI_FORMAT rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 // NvCVImage's public descriptor layout, used with the dynamically loaded Maxine API.
 struct NvImage {
@@ -36,7 +32,6 @@ constexpr int nvRgba = 6;
 constexpr int nvU8 = 1;
 constexpr unsigned qualityMedium = 1;
 constexpr unsigned nvInterleaved = 0;
-constexpr unsigned nvCpu = 0;
 constexpr unsigned nvCuda = 1;
 
 using Clock = std::chrono::steady_clock;
@@ -44,37 +39,13 @@ float elapsedMs(Clock::time_point start) {
     return std::chrono::duration<float, std::milli>(Clock::now() - start).count();
 }
 
-void checkHr(HRESULT status, const char* operation) {
-    if (FAILED(status)) throw std::runtime_error(std::format("{} failed: HRESULT 0x{:08X}", operation, unsigned(status)));
-}
-
-class Module {
-public:
-    ~Module() { if (handle_) FreeLibrary(handle_); }
-    void load(const std::filesystem::path& file) {
-        handle_ = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!handle_) throw std::runtime_error(std::format("Cannot load {}: Win32 {}", file.filename().string(), GetLastError()));
-    }
-    template<class Fn> Fn symbol(const char* name) const {
-        const auto address = GetProcAddress(handle_, name);
-        if (!address) throw std::runtime_error(std::format("Required NVIDIA export is missing: {}", name));
-        static_assert(sizeof(address) == sizeof(Fn));
-        Fn result{};
-        std::memcpy(&result, &address, sizeof(result));
-        return result;
-    }
-private:
-    HMODULE handle_{};
-};
+using platform::Library;
+using platform::NvidiaLibrary;
 
 struct VfxApi {
-    explicit VfxApi(const std::filesystem::path& folder) {
-        const auto absolute = std::filesystem::absolute(folder);
-        cuda.load(absolute / L"cudart64_12.dll");
-        images.load(absolute / L"NVCVImage.dll");
-        core.load(absolute / L"NVVideoEffects.dll");
-        feature.load(absolute / L"nvVFXVideoFrameGeneration.dll");
-        getDevice = cuda.symbol<decltype(getDevice)>("cudaD3D11GetDevice");
+    explicit VfxApi(const std::filesystem::path& folder)
+        : cuda(folder / libraryName(NvidiaLibrary::runtime)), images(folder / libraryName(NvidiaLibrary::images)),
+          core(folder / libraryName(NvidiaLibrary::effects)), feature(folder / libraryName(NvidiaLibrary::generation)) {
         setDevice = cuda.symbol<decltype(setDevice)>("cudaSetDevice");
         create = core.symbol<decltype(create)>("NvVFX_CreateEffect");
         destroy = core.symbol<decltype(destroy)>("NvVFX_DestroyEffect");
@@ -88,11 +59,6 @@ struct VfxApi {
         sync = core.symbol<decltype(sync)>("NvVFX_CudaStreamSynchronize");
         imageCreate = images.symbol<decltype(imageCreate)>("NvCVImage_Create");
         imageDestroy = images.symbol<decltype(imageDestroy)>("NvCVImage_Destroy");
-        imageDealloc = images.symbol<decltype(imageDealloc)>("NvCVImage_Dealloc");
-        imageFromTexture = images.symbol<decltype(imageFromTexture)>("NvCVImage_InitFromD3D11Texture");
-        map = images.symbol<decltype(map)>("NvCVImage_MapResource");
-        unmap = images.symbol<decltype(unmap)>("NvCVImage_UnmapResource");
-        transfer = images.symbol<decltype(transfer)>("NvCVImage_Transfer");
         getError = images.symbol<decltype(getError)>("NvCV_GetErrorStringFromCode");
     }
 
@@ -102,8 +68,7 @@ struct VfxApi {
         throw std::runtime_error(std::format("{} failed: NvCV {} ({})", operation, status, reason ? reason : "unknown"));
     }
 
-    Module cuda, images, core, feature;
-    int (*getDevice)(int*, IDXGIAdapter*){};
+    Library cuda, images, core, feature;
     int (*setDevice)(int){};
     int (*create)(const char*, NvEffect**){};
     void (*destroy)(NvEffect*){};
@@ -117,44 +82,20 @@ struct VfxApi {
     int (*sync)(CudaStream*){};
     int (*imageCreate)(unsigned, unsigned, int, int, unsigned, unsigned, unsigned, NvImage**){};
     void (*imageDestroy)(NvImage*){};
-    void (*imageDealloc)(NvImage*){};
-    int (*imageFromTexture)(NvImage*, ID3D11Texture2D*){};
-    int (*map)(NvImage*, CudaStream*){};
-    int (*unmap)(NvImage*, CudaStream*){};
-    int (*transfer)(const NvImage*, NvImage*, float, CudaStream*, NvImage*){};
     const char* (*getError)(int){};
 };
 
 struct Vfg {
     explicit Vfg(const std::filesystem::path& folder) : api(folder) { }
     ~Vfg() {
-        if (stream) api.sync(stream);
         for (auto* event : inferenceEvents) if (event) eventDestroy(event);
         if (effect) api.destroy(effect);
         for (auto* image : inputs) if (image) api.imageDestroy(image);
-        for (auto* image : wrapped) if (image) api.imageDestroy(image);
         if (generated) api.imageDestroy(generated);
-        if (wrappedOutput) api.imageDestroy(wrappedOutput);
         if (stream) api.streamDestroy(stream);
     }
-    void newDescriptor(NvImage*& image) {
-        api.check(api.imageCreate(1, 1, nvRgba, nvU8, nvInterleaved, nvCpu, 1, &image), "Create NvCV descriptor");
-        api.imageDealloc(image);
-    }
-    void wrap(NvImage*& image, ID3D11Texture2D* texture) {
-        newDescriptor(image);
-        api.check(api.imageFromTexture(image, texture), "Register D3D11 texture with NvCVImage");
-    }
-    void initialize(ID3D11Device* device, ID3D11Texture2D* first, ID3D11Texture2D* second,
-                    ID3D11Texture2D* output, const NvidiaOptions& options) {
-        ComPtr<IDXGIDevice> dxgi;
-        checkHr(device->QueryInterface(IID_PPV_ARGS(&dxgi)), "Query IDXGIDevice");
-        ComPtr<IDXGIAdapter> adapter;
-        checkHr(dxgi->GetAdapter(&adapter), "Find D3D11 adapter");
-        int cudaDevice = -1;
-        int status = api.getDevice(&cudaDevice, adapter.Get());
-        if (status != 0) throw std::runtime_error(std::format("D3D11 adapter does not map to a CUDA device ({}).", status));
-        status = api.setDevice(cudaDevice);
+    void initializeEffect(int cudaDevice, const NvidiaOptions& options) {
+        const int status = api.setDevice(cudaDevice);
         if (status != 0) throw std::runtime_error(std::format("Cannot select CUDA adapter {} ({}).", cudaDevice, status));
         api.check(api.streamCreate(&stream), "Create VFG CUDA stream");
         {
@@ -175,23 +116,13 @@ struct Vfg {
         api.check(api.setU32(effect, "FrameMultiplier", 2), "Set VFG multiplier");
         for (auto& image : inputs) allocate(image, width, height);
         allocate(generated, width, height);
-        wrap(wrapped[0], first);
-        wrap(wrapped[1], second);
-        wrap(wrappedOutput, output);
         api.check(api.setImage(effect, "DstImage0", generated), "Bind VFG output");
     }
-    void allocate(NvImage*& image, UINT w, UINT h) {
+    void allocate(NvImage*& image, unsigned w, unsigned h) {
         api.check(api.imageCreate(w, h, nvRgba, nvU8,
                                   nvInterleaved, nvCuda, 32, &image), "Allocate NVIDIA CUDA image");
     }
-    void upload(unsigned slot) {
-        inferenceRecorded = false;
-        const auto at = measure ? Clock::now() : Clock::time_point{};
-        transfer(wrapped[slot], wrapped[slot], inputs[slot]);
-        timings = {};
-        if (measure) timings.inputInteropMs = elapsedMs(at);
-    }
-    void generate(unsigned previous, unsigned current) {
+    void runMidpoint(unsigned previous, unsigned current) {
         api.check(api.setImage(effect, "SrcImage0", inputs[previous]), "Bind previous VFG frame");
         api.check(api.setImage(effect, "SrcImage1", inputs[current]), "Bind current VFG frame");
         api.check(api.setU32(effect, "FrameIndex", 1), "Set VFG midpoint");
@@ -200,15 +131,6 @@ struct Vfg {
         api.check(api.run(effect, 1), "Run NVIDIA VFG");
         if (measure) timings.runMs = elapsedMs(runStart);
         inferenceRecorded = timing && eventRecord(inferenceEvents[1], stream) == 0;
-        const auto at = measure ? Clock::now() : Clock::time_point{};
-        transfer(wrappedOutput, generated, wrappedOutput);
-        const auto syncStart = measure ? Clock::now() : Clock::time_point{};
-        api.check(api.sync(stream), "Synchronize VFG output");
-        if (measure) {
-            timings.syncMs = elapsedMs(syncStart);
-            timings.midpointInteropMs = elapsedMs(at);
-        }
-        readInferenceTime();
     }
     void readInferenceTime() {
         float inferenceMs{};
@@ -216,19 +138,11 @@ struct Vfg {
             timings.inferenceMs = inferenceMs;
         }
     }
-    void transfer(NvImage* mapped, NvImage* source, NvImage* destination) {
-        api.check(api.map(mapped, stream), "Map D3D11/CUDA resource");
-        const int transferred = api.transfer(source, destination, 1.0f, stream, nullptr);
-        const int unmapped = api.unmap(mapped, stream);
-        api.check(transferred, "Copy VFG texture on GPU");
-        api.check(unmapped, "Unmap D3D11/CUDA resource");
-    }
     VfxApi api;
     CudaStream* stream{};
     NvEffect* effect{};
-    std::array<NvImage*, 2> inputs{}, wrapped{};
+    std::array<NvImage*, 2> inputs{};
     NvImage* generated{};
-    NvImage* wrappedOutput{};
     int (*eventRecord)(CudaEvent*, CudaStream*){};
     int (*eventElapsed)(float*, CudaEvent*, CudaEvent*){};
     int (*eventDestroy)(CudaEvent*){};
@@ -237,216 +151,224 @@ struct Vfg {
     bool measure{}, inferenceRecorded{};
 };
 
-constexpr char conversion[] = R"(
-Texture2D<float4> source : register(t0);
-Texture2D<float2> chroma : register(t1);
-Texture2D<float> chromaV : register(t2);
-SamplerState linearClamp : register(s0);
-cbuffer VideoColor : register(b0) { float kr; float kb; float black; float range; float primaries; };
-struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-Vertex Fullscreen(uint index : SV_VertexID) {
-    Vertex result;
-    result.uv = float2((index << 1) & 2, index & 2);
-    result.pos = float4(result.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return result;
-}
-float4 CopyRgb(Vertex input) : SV_Target { return float4(source.Sample(linearClamp, input.uv).rgb, 1); }
-float4 VideoRgb(Vertex input, float2 chromaSample) {
-    float luma = (source.Load(int3(int2(input.pos.xy), 0)).r * 255 - black) / range;
-    float2 uv = (chromaSample * 255 - 128) / (black == 0 ? 255 : 224);
-    float red = luma + 2 * (1 - kr) * uv.y;
-    float blue = luma + 2 * (1 - kb) * uv.x;
-    float green = (luma - red * kr - blue * kb) / (1 - kr - kb);
-    float3 rgb = float3(red, green, blue);
-    if (primaries != 0) {
-        // BT.709 and SMPTE 170M share the transfer curve. Change D65 primaries in linear light.
-        float3 a = abs(rgb);
-        float3 light = sign(rgb) * (a < .081 ? a / 4.5 : pow((a + .099) / 1.099, 1 / .45));
-        const float3x3 ntsc = float3x3(.939542064, .050181357, .010276579,
-                                        .017772223, .965792862, .016434914,
-                                       -.001621600,-.004369750, 1.005991350);
-        const float3x3 pal = float3x3(1.044043209, -.044043209, 0,
-                                      0, 1, 0,
-                                      0, .011793378, .988206622);
-        light = saturate(primaries == 1 ? mul(ntsc, light) : mul(pal, light));
-        rgb = light < .018 ? 4.5 * light : 1.099 * pow(light, .45) - .099;
-    }
-    return float4(saturate(rgb), 1);
-}
-float4 Nv12(Vertex input) : SV_Target {
-    return VideoRgb(input, chroma.SampleLevel(linearClamp, input.uv, 0));
-}
-float4 I420(Vertex input) : SV_Target {
-    return VideoRgb(input, float2(chroma.SampleLevel(linearClamp, input.uv, 0).r,
-                                  chromaV.SampleLevel(linearClamp, input.uv, 0)));
-}
-)";
+struct CudaContext;
+struct CudaModule;
+struct CudaFunction;
 
-ComPtr<ID3DBlob> compile(const char* entry, const char* target) {
-    ComPtr<ID3DBlob> output, errors;
-    const HRESULT status = D3DCompile(conversion, sizeof(conversion) - 1, "NVIDIA preview conversion", nullptr, nullptr,
-                                      entry, target, D3DCOMPILE_ENABLE_STRICTNESS, 0, &output, &errors);
-    if (FAILED(status) && errors) throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
-    checkHr(status, "Compile D3D11 color pass");
-    return output;
+void checkCuda(int status, const char* operation) {
+    if (status != 0) throw std::runtime_error(std::format("{} failed (CUDA {})", operation, status));
+}
 }
 
-struct Surface {
-    ComPtr<ID3D11Texture2D> texture;
-    ComPtr<ID3D11RenderTargetView> out;
-};
-
-Surface makeSurface(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format) {
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
-    desc.Format = format;
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-
-    Surface surface;
-    checkHr(device->CreateTexture2D(&desc, nullptr, &surface.texture), "Allocate processing texture");
-    checkHr(device->CreateRenderTargetView(surface.texture.Get(), nullptr, &surface.out), "Create processing RTV");
-    return surface;
-}
-
-}
-
-struct NvidiaPipeline::State {
-    State(ID3D11Device* gpu, ID3D11DeviceContext* immediate, const NvidiaOptions& requested)
-        : device(gpu), context(immediate), options(requested), vfg(requested.vfxDir) {
-        for (auto& canvas : anchors) canvas = makeSurface(device, options.inputWidth, options.inputHeight, rgba8);
-        midpoint = makeSurface(device, options.inputWidth, options.inputHeight, rgba8);
-        const auto vert = compile("Fullscreen", "vs_5_0");
-        checkHr(device->CreateVertexShader(vert->GetBufferPointer(), vert->GetBufferSize(), nullptr, &vertex), "Create NVIDIA vertex shader");
-        createPixel("CopyRgb", copy);
-        D3D11_SAMPLER_DESC samplerDesc{};
-        samplerDesc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-        samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
-        checkHr(device->CreateSamplerState(&samplerDesc, &sampler), "Create NVIDIA sampler");
-        vfg.initialize(device, anchors[0].texture.Get(), anchors[1].texture.Get(), midpoint.texture.Get(), options);
+struct CudaFramePipeline::State {
+    explicit State(const NvidiaOptions& options)
+        : vfg(std::filesystem::absolute(options.vfxDir)), width(options.inputWidth), height(options.inputHeight) {}
+    ~State() {
+        // NVENC must unregister its input before the CUDA allocation is released.
+        encoder.reset();
+        if (vfg.stream) vfg.api.sync(vfg.stream);
+        for (auto* event : events) if (event) vfg.eventDestroy(event);
+        if (colorModule) unloadModule(colorModule);
+        if (nv12) freePitch(nv12);
+        if (staging) freeStaging(staging);
     }
 
-    void createPixel(const char* entry, ComPtr<ID3D11PixelShader>& shader) {
-        const auto code = compile(entry, "ps_5_0");
-        checkHr(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader), "Create NVIDIA pixel shader");
+    void initialize(const NvidiaOptions& options) {
+        vfg.initializeEffect(0, options);
+        const auto currentContext = driver.symbol<int (*)(CudaContext**)>("cuCtxGetCurrent");
+        const auto streamContext = driver.symbol<int (*)(CudaStream*, CudaContext**)>("cuStreamGetCtx");
+        CudaContext* context{};
+        checkCuda(currentContext(&context), "Read CUDA primary context");
+        CudaContext* actual{};
+        checkCuda(streamContext(vfg.stream, &actual), "Read VFG CUDA stream context");
+        if (!context || actual != context) throw std::runtime_error("VFG CUDA stream uses a different context.");
+        const auto loadModule = driver.symbol<int (*)(CudaModule**, const void*)>("cuModuleLoadData");
+        unloadModule = driver.symbol<decltype(unloadModule)>("cuModuleUnload");
+        const auto function = driver.symbol<int (*)(CudaFunction**, CudaModule*, const char*)>("cuModuleGetFunction");
+        launch = driver.symbol<decltype(launch)>("cuLaunchKernel");
+        checkCuda(loadModule(&colorModule, cudaColorPtx), "Load CUDA color kernels");
+        checkCuda(function(&toRgba, colorModule, "inputToRgba"), "Load input CUDA color kernel");
+        checkCuda(function(&toNv12, colorModule, "rgbaToNv12"), "Load output CUDA color kernel");
+
+        const auto allocatePitch = driver.symbol<int (*)(std::uintptr_t*, size_t*, size_t, size_t, unsigned)>("cuMemAllocPitch_v2");
+        freePitch = driver.symbol<decltype(freePitch)>("cuMemFree_v2");
+        checkCuda(allocatePitch(&nv12, &nv12Pitch, width, height * 3 / 2, 4), "Allocate CUDA NV12 encoder input");
+        const auto& cuda = vfg.api.cuda;
+        hostAllocate = cuda.symbol<decltype(hostAllocate)>("cudaHostAlloc");
+        copy2DAsync = cuda.symbol<decltype(copy2DAsync)>("cudaMemcpy2DAsync");
+        freeStaging = cuda.symbol<decltype(freeStaging)>("cudaFreeHost");
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+        copy = cuda.symbol<decltype(copy)>("cudaMemcpy");
+#endif
+        copyAsync = cuda.symbol<decltype(copyAsync)>("cudaMemcpyAsync");
+        syncEvent = cuda.symbol<decltype(syncEvent)>("cudaEventSynchronize");
+        const auto eventCreate = cuda.symbol<int (*)(CudaEvent**)>("cudaEventCreate");
+        // The common YUV path needs only 1.5 bytes per pixel. A session grows once if it receives RGBA.
+        allocateUpload(inputFrameBytes(size_t(width) * height, nv12Input));
+#ifdef WEBVFG_FRAME_STAGE_CHECK
+        for (auto& event : events) checkCuda(eventCreate(&event), "Create CUDA timing event");
+#else
+        checkCuda(eventCreate(&events[5]), "Create NV12 completion event");
+#endif
+        encoder.emplace().initializeCuda(context, reinterpret_cast<void*>(nv12), static_cast<unsigned>(nv12Pitch),
+                                         width, height);
     }
 
-    void pass(ID3D11ShaderResourceView* input, ID3D11RenderTargetView* output, ID3D11PixelShader* shader, UINT width, UINT height,
-              ID3D11ShaderResourceView* chroma = nullptr, ID3D11ShaderResourceView* chromaV = nullptr,
-              ID3D11Buffer* constants = nullptr) {
-        context->ClearState();
-        const D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
-        context->RSSetViewports(1, &viewport);
-        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->VSSetShader(vertex.Get(), nullptr, 0);
-        context->PSSetShader(shader, nullptr, 0);
-        std::array<ID3D11ShaderResourceView*, 3> views{input, chroma, chromaV};
-        const UINT viewCount = chromaV ? 3 : 2;
-        context->PSSetShaderResources(0, viewCount, views.data());
-        if (constants) context->PSSetConstantBuffers(0, 1, &constants);
-        auto* state = sampler.Get();
-        context->PSSetSamplers(0, 1, &state);
-        context->OMSetRenderTargets(1, &output, nullptr);
-        context->Draw(3, 0);
-        context->OMSetRenderTargets(0, nullptr, nullptr);
-        views.fill(nullptr);
-        context->PSSetShaderResources(0, viewCount, views.data());
-    }
-
-    FramePair pushRgb(ID3D11ShaderResourceView* source) {
-        const unsigned next = 1 - current;
-        pass(source, anchors[next].out.Get(), copy.Get(), options.inputWidth, options.inputHeight);
-        return commit(next);
-    }
-
-    FramePair pushNv12(ID3D11Texture2D* source, unsigned color) {
-        if (planeSource.Get() != source) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            view.Texture2D.MipLevels = 1;
-            view.Format = DXGI_FORMAT_R8_UNORM;
-            checkHr(device->CreateShaderResourceView(source, &view, lumaPlane.ReleaseAndGetAddressOf()), "Create NV12 luma view");
-            view.Format = DXGI_FORMAT_R8G8_UNORM;
-            checkHr(device->CreateShaderResourceView(source, &view, chromaPlane.ReleaseAndGetAddressOf()), "Create NV12 chroma view");
-            planeSource = source;
+    void allocateUpload(size_t bytes) {
+        // Each group's color output and encoding finish before upload starts for the next group.
+        if (staging) {
+            checkCuda(freeStaging(staging), "Release CUDA upload staging");
+            staging = nullptr;
         }
-        return pushYuvPlanes(lumaPlane.Get(), chromaPlane.Get(), nullptr, color);
+        checkCuda(hostAllocate(&staging, bytes, 0), "Allocate CUDA upload staging");
+        inputCapacity = bytes;
     }
 
-    FramePair pushYuvPlanes(ID3D11ShaderResourceView* luma, ID3D11ShaderResourceView* chroma,
-                            ID3D11ShaderResourceView* chromaV, unsigned color) {
-        auto& shader = chromaV ? i420 : nv12;
-        if (!shader) createPixel(chromaV ? "I420" : "Nv12", shader);
-        const bool bt601 = (color & bt601Matrix) != 0;
-        const bool full = (color & fullRangeInput) != 0;
-        const auto primaries = (color & inputPrimaries) / smpte170mPrimaries;
-        auto& constants = videoConstants[primaries * 4 + full * 2 + bt601];
-        if (!constants) {
-            const std::array<float, 8> coefficients{bt601 ? .299f : .2126f, bt601 ? .114f : .0722f,
-                                                    full ? 0.f : 16.f, full ? 255.f : 219.f, float(primaries)};
-            D3D11_BUFFER_DESC params{};
-            params.ByteWidth = sizeof(coefficients);
-            params.Usage = D3D11_USAGE_IMMUTABLE;
-            params.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            const D3D11_SUBRESOURCE_DATA data{coefficients.data(), 0, 0};
-            checkHr(device->CreateBuffer(&params, &data, constants.ReleaseAndGetAddressOf()), "Create video color constants");
-        }
-        const unsigned next = 1 - current;
-        pass(luma, anchors[next].out.Get(), shader.Get(), options.inputWidth, options.inputHeight, chroma, chromaV, constants.Get());
-        return commit(next);
+    bool measureStages() const {
+#ifdef WEBVFG_FRAME_STAGE_CHECK
+        return vfg.measure;
+#else
+        return false;
+#endif
+    }
+    void mark(size_t index) const { checkCuda(vfg.eventRecord(events[index], vfg.stream), "Record CUDA event"); }
+    float eventTime(size_t start) const {
+        float ms{};
+        checkCuda(vfg.eventElapsed(&ms, events[start], events[start + 1]), "Read CUDA event duration");
+        return ms;
+    }
+    void runColor(CudaFunction* function, unsigned columns, unsigned rows, void** parameters) const {
+        constexpr unsigned blockWidth = 32, blockHeight = 8;
+        checkCuda(launch(function, (columns + blockWidth - 1) / blockWidth, (rows + blockHeight - 1) / blockHeight,
+                         1, blockWidth, blockHeight, 1, 0, vfg.stream, parameters, nullptr), "Launch CUDA color kernel");
     }
 
-    FramePair commit(unsigned next) {
-        vfg.upload(next);
-        const bool generate = havePrevious;
-        if (generate) {
-            if (boostEnabled) {
-                if (!boost) boost.emplace(device);
-                vfg.timings.boostRequested = boost->onPair();
-            }
-            vfg.generate(current, next);
-        }
-        current = next;
-        havePrevious = true;
-        return generate ? FramePair::midpointAndAnchor : FramePair::anchor;
-    }
-
-    ID3D11Device* device;
-    ID3D11DeviceContext* context;
-    NvidiaOptions options;
-    std::array<Surface, 2> anchors;
-    Surface midpoint;
-    ComPtr<ID3D11VertexShader> vertex;
-    ComPtr<ID3D11PixelShader> copy, nv12, i420;
-    ComPtr<ID3D11SamplerState> sampler;
-    std::array<ComPtr<ID3D11Buffer>, 12> videoConstants;
-    ComPtr<ID3D11Texture2D> planeSource;
-    ComPtr<ID3D11ShaderResourceView> lumaPlane, chromaPlane;
-    unsigned current{};
-    bool havePrevious{};
+    Library driver{libraryName(NvidiaLibrary::driver)};
     Vfg vfg;
-    bool boostEnabled{};
-    std::optional<PlaybackBoost> boost;
+    std::optional<LosslessHevc> encoder;
+    CudaModule* colorModule{};
+    CudaFunction *toRgba{}, *toNv12{};
+    void* staging{};
+    std::uintptr_t nv12{};
+    size_t nv12Pitch{};
+    size_t inputCapacity{};
+    unsigned width, height, current{};
+    bool havePrevious{};
+    CudaFrameTimings timings;
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+    std::vector<char> reference;
+    int (*copy)(void*, const void*, size_t, int){};
+#endif
+    std::array<CudaEvent*, 6> events{};
+    int (*unloadModule)(CudaModule*){};
+    int (*freePitch)(std::uintptr_t){};
+    int (*hostAllocate)(void**, size_t, unsigned){};
+    int (*freeStaging)(void*){};
+    int (*copy2DAsync)(void*, size_t, const void*, size_t, size_t, size_t, int, CudaStream*){};
+    int (*copyAsync)(void*, const void*, size_t, int, CudaStream*){};
+    int (*syncEvent)(CudaEvent*){};
+    int (*launch)(CudaFunction*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                  unsigned, CudaStream*, void**, void**){};
 };
 
-NvidiaPipeline::NvidiaPipeline(ID3D11Device* device, ID3D11DeviceContext* context, const NvidiaOptions& options)
-    : state_(std::make_unique<State>(device, context, options)) { }
-NvidiaPipeline::~NvidiaPipeline() = default;
-void NvidiaPipeline::reset() { state_->havePrevious = false; }
-FramePair NvidiaPipeline::pushRgb(ID3D11ShaderResourceView* source) { return state_->pushRgb(source); }
-FramePair NvidiaPipeline::pushNv12(ID3D11Texture2D* source, unsigned color) { return state_->pushNv12(source, color); }
-FramePair NvidiaPipeline::pushI420(ID3D11ShaderResourceView* y, ID3D11ShaderResourceView* u, ID3D11ShaderResourceView* v, unsigned color) {
-    return state_->pushYuvPlanes(y, u, v, color);
+CudaFramePipeline::CudaFramePipeline(const NvidiaOptions& options) : state_(std::make_unique<State>(options)) {
+    state_->initialize(options);
 }
-ID3D11Texture2D* NvidiaPipeline::sdrFrame(bool midpoint) const {
-    return midpoint ? state_->midpoint.texture.Get() : state_->anchors[state_->current].texture.Get();
+CudaFramePipeline::~CudaFramePipeline() = default;
+
+std::vector<std::byte> CudaFramePipeline::sequence() {
+    return state_->encoder->sequence();
 }
-void NvidiaPipeline::setGpuBoost(bool enabled) {
-    if (!enabled && state_->boostEnabled && state_->boost) state_->boost->disable();
-    state_->boostEnabled = enabled;
+
+std::uint32_t CudaFramePipeline::encode(bool keyframe, std::span<std::byte> destination,
+                                        EncodeTimings* timing, EncodeStageTimings* stages) {
+    return state_->encoder->encode(keyframe, destination, timing, stages);
 }
-void NvidiaPipeline::measureVfg(bool enabled) { state_->vfg.measure = enabled; }
-VfgTimings NvidiaPipeline::lastVfgTimings() const { return state_->vfg.timings; }
+
+void CudaFramePipeline::upload(const void* pixels, unsigned flags, bool measure) {
+    auto& s = *state_;
+    s.vfg.measure = measure;
+    s.vfg.timings = {};
+    s.vfg.inferenceRecorded = false;
+    s.timings = {};
+    const auto bytes = inputFrameBytes(size_t(s.width) * s.height, flags);
+    if (bytes > s.inputCapacity) s.allocateUpload(bytes);
+    std::memcpy(s.staging, pixels, bytes);
+    if (s.measureStages()) s.mark(0);
+    constexpr int hostToDevice = 1;
+    if (flags & yuvInput) {
+        // The previous NVENC map is closed. Read packed YUV before the same stream overwrites
+        // this surface with pitched NV12. The registered surface stays allocated for the session.
+        checkCuda(s.copyAsync(reinterpret_cast<void*>(s.nv12), s.staging, bytes, hostToDevice, s.vfg.stream),
+                  "Upload packed YUV on CUDA stream");
+    } else {
+        const auto& next = *s.vfg.inputs[1 - s.current];
+        const auto rowBytes = size_t(s.width) * 4;
+        checkCuda(s.copy2DAsync(next.pixels, next.pitch, s.staging, rowBytes, rowBytes, s.height, hostToDevice,
+                               s.vfg.stream), "Upload RGBA to the next VFG image");
+    }
+    if (s.measureStages()) s.mark(1);
+}
+
+FramePair CudaFramePipeline::generate(unsigned flags) {
+    auto& s = *state_;
+    const auto next = 1 - s.current;
+    auto& image = *s.vfg.inputs[next];
+    int layout = flags & nv12Input ? 2 : flags & i420Input ? 1 : 0;
+    int full = (flags & fullRangeInput) != 0;
+    int primaries = (flags & inputPrimaries) / smpte170mPrimaries;
+    float kr = flags & bt601Matrix ? .299f : .2126f, kb = flags & bt601Matrix ? .114f : .0722f;
+    void* args[]{&s.nv12, &image.pixels, &image.pitch, &s.width, &s.height, &layout, &full, &primaries, &kr, &kb};
+    if (s.measureStages()) s.mark(2);
+    s.runColor(s.toRgba, s.width, s.height, args);
+    if (s.measureStages()) s.mark(3);
+    const bool interpolate = s.havePrevious && !(flags & discontinuousInput);
+    if (interpolate) s.vfg.runMidpoint(s.current, next);
+    s.current = next;
+    s.havePrevious = true;
+    return interpolate ? FramePair::midpointAndAnchor : FramePair::anchor;
+}
+
+void CudaFramePipeline::convert(bool midpoint) {
+    auto& s = *state_;
+    auto& image = *(midpoint ? s.vfg.generated : s.vfg.inputs[s.current]);
+    auto pitch = static_cast<unsigned>(s.nv12Pitch);
+    void* args[]{&image.pixels, &image.pitch, &s.nv12, &pitch, &s.width, &s.height};
+    const auto submit = s.measureStages() ? Clock::now() : Clock::time_point{};
+    if (s.measureStages()) s.mark(4);
+    s.runColor(s.toNv12, s.width / 2, s.height / 2, args);
+    s.mark(5);
+    if (s.measureStages()) s.timings.outputColorCpuMs += elapsedMs(submit);
+    const auto wait = s.vfg.measure ? Clock::now() : Clock::time_point{};
+    checkCuda(s.syncEvent(s.events[5]), "Wait for CUDA NV12 before NVENC map");
+    if (s.vfg.measure) {
+        s.timings.outputReadyCpuMs += elapsedMs(wait);
+        if (midpoint) {
+            s.vfg.timings.syncMs = s.timings.outputReadyCpuMs;
+            s.vfg.readInferenceTime();
+        }
+    }
+    if (s.measureStages()) {
+        s.timings.outputColorCudaMs += s.eventTime(4);
+        if (s.timings.uploadCudaMs < 0) {
+            s.timings.uploadCudaMs = s.eventTime(0);
+            s.timings.inputColorCudaMs = s.eventTime(2);
+        }
+    }
+}
+
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+void CudaFramePipeline::writeReference(std::ostream& reference) {
+    auto& s = *state_;
+    const auto rows = s.height * 3 / 2;
+    s.reference.resize(s.nv12Pitch * rows);
+    constexpr int deviceToHost = 2;
+    checkCuda(s.copy(s.reference.data(), reinterpret_cast<void*>(s.nv12), s.reference.size(), deviceToHost), "Read CUDA NV12 reference");
+    for (unsigned row = 0; row < rows; ++row) reference.write(s.reference.data() + row * s.nv12Pitch, s.width);
+    if (!reference) throw std::runtime_error("Unable to write CUDA NV12 reference.");
+}
+
+#endif
+
+VfgTimings CudaFramePipeline::lastVfgTimings() const { return state_->vfg.timings; }
+CudaFrameTimings CudaFramePipeline::stageTimings() const { return state_->timings; }

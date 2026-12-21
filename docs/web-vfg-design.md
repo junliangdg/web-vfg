@@ -6,9 +6,9 @@
 
 - 在 Windows x64 上使用原版 Chrome 148 或更新版本实时对网页视频插帧，目标是源帧率的 2 倍。扩展读取原视频元素的已解码帧，保留原播放器的音频、控件、进度条和源地址。
 - 支持以 1× 播放、Chrome 可读取的非 DRM SDR 视频。弹窗可设置源分辨率上限（720P、1080P、1440P、2160P）和源帧率上限（24、30、45、60 FPS）。默认 1440P、45 FPS。长边、短边及帧率均包含边界，横屏和竖屏使用同一规则。
-- 在当前活动标签页自动选择主视频。阈值或清晰度改变、播放器重建或切换到其他已授权站点后重新检测。超限、失败或关闭增强时恢复原画面。增强开关、已启用站点、开启阈值、GPU Boost 和统计设置跨扩展重启保存。
+- 在当前活动标签页自动选择主视频。阈值或清晰度改变、播放器重建或切换到其他已授权站点后重新检测。超限、失败或关闭增强时恢复原画面。增强开关、已启用站点、开启阈值和统计设置跨扩展重启保存。
 - 使用有界异步上行维持取帧吞吐量。增强画面通过 NVENC 无损 HEVC 返回 Chrome。安装与播放使用随包提供的 C++ 后台和 NVIDIA 运行库，无需 Python。[安装指南](windows-package/README.zh-CN.md)
-- Windows x64 上的 NVIDIA Maxine VFX 插帧（VFG）要求 Ada Lovelace 或 Blackwell 架构的 GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。驱动需支持 VFG 和 NVENC 无损 HEVC。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
+- Windows x64 上的 NVIDIA Maxine VFX 插帧（VFG）要求 Ada Lovelace 或 Blackwell 架构的 GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。驱动需支持 CUDA 12.8 PTX 即时编译、VFG 和 NVENC 无损 HEVC。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
 ## 扩展弹窗
 
@@ -18,7 +18,7 @@
 
 播放区域单独显示检测、会话或权限状态。需要用户操作时显示对应入口，包括允许在当前站点增强、授权检测嵌入视频、允许本机连接、重试、切换视频或打开 Chrome 站点设置。主开关本身不会弹出权限请求。授权、启动或重试失败时显示原因，继续播放原视频。开关按后台实际保存的状态更新。
 
-源分辨率和源帧率上限各用一个四档滑块。刻度列出可选值，拖动时预览选中值，松开后保存，键盘每次选档时保存。视频统计用三个分段选项，GPU Boost 用开关。设置操作沿用现有存储和会话更新流程，失败时显示原因，并从后台重新读取实际保存的状态。弹窗随浏览器切换浅色和深色外观，所有操作支持键盘。
+源分辨率和源帧率上限各用一个四档滑块。刻度列出可选值，拖动时预览选中值，松开后保存，键盘每次选档时保存。视频统计用三个分段选项。设置操作沿用现有存储和会话更新流程，失败时显示原因，并从后台重新读取实际保存的状态。弹窗随浏览器切换浅色和深色外观，所有操作支持键盘。
 
 ## 架构
 
@@ -28,10 +28,10 @@
 | --- | --- |
 | [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。唯一帧链路是 ISOLATED 内容脚本到本机后台的双 WebSocket 直连。门槛采样和取帧共用一条 `requestVideoFrameCallback`。按 Host 能力原样上传标注完整的 BT.709/601 限范围或全范围 NV12 和 I420。NV12 优先使用两个共享读回槽，失败改用普通缓冲，冷却两秒后单次重试。孤立重复时间戳丢弃并断开帧对，保留帧率采样。标注不全、布局不兼容或缺少对应能力的可读 SDR 帧走 RGBA。 |
 | [C++ Host](../src/native_host.cpp) | `webvfg-native-host.exe` 在 IPv4 回环分别监听上行和 HEVC 下行 WebSocket。分配端口时排除 Chrome 默认限制的端口。两个握手各自校验当前视频文档的 Origin 和一次性短效票据。Host 收帧后写共享输入槽，经管道通知 GPU Worker，再从共享输出槽读取 HEVC 并封装成 fMP4。 |
-| [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 从共享内存取帧并上传 D3D11，按[输入色彩位](frame-pipeline.md)选择量程、矩阵和原色变换，再用 CUDA 互操作调用 NVIDIA Maxine VFG。连续输入可输出中间帧和当前帧，画面间断时重置帧对。D3D11 在 GPU 上把结果转换为全范围 BT.709 NV12。单个 NVENC 会话按序同步编码，将无损 HEVC 码流写入共享输出槽。 |
+| [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 在同一 CUDA 主上下文和 VFG 流上上传像素、按[输入色彩位](frame-pipeline.md)转色、调用 NVIDIA Maxine VFG，输出全范围 BT.709 NV12。连续输入按中间帧、当前帧的顺序编码，画面间断时重置帧对。单个 NVENC 会话使用同一上下文同步编码，将无损 HEVC 码流写入共享输出槽。 |
 | [网页回显](../chrome-extension/frame-player.js) | 扩展将 fMP4 片段追加到 MSE，由页面内独立静音 `<video>` 播放。显示增强画面时隐藏原视频的画面区域，原元素继续提供音频、控件和媒体时钟。 |
 
-弹窗的「GPU Boost」默认关闭，旧配置未设置时也保持关闭。用户开启后，仅在接通交流电并开始生成中间帧时，GPU Worker 才向驱动请求当前 D3D11 设备的 Boost，降低轻负载降频时的推理延迟，代价是整卡功耗可能上升。关闭开关、暂停插帧约一至两秒、切换至电池或退出时释放。切换应用于当前和后续增强会话，无需重建视频链路。驱动不支持时继续使用原路径，设置环境变量 `WEBVFG_DISABLE_GPU_BOOST=1` 后重新启动 Host 可禁用。[触发条件与诊断](frame-pipeline.md#vfg-等待诊断与优化约束)
+GPU 频率由驱动管理。旧版保存的 GPU Boost 偏好在升级后忽略。CUDA、VFG 或编码失败时结束该会话并恢复原视频。[帧处理与同步](frame-pipeline.md#vfg-等待诊断与优化约束)
 
 无损指 HEVC 往返保持编码输入的 NV12 像素值。取帧格式转换、VFG 生成和 RGB 到 NV12 转换属于编码之前的处理。
 

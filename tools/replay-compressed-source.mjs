@@ -72,7 +72,7 @@ async function run(source, independent, record) {
     }
   }
   try {
-    const config = await rpc('start', { width, height, gpuBoost: false });
+    const config = await rpc('start', { width, height });
     assert.ok(!config.error && !config.busy);
     up = socket(config.port, 'frames', config.directTicket);
     await once(up, 'open', { signal: AbortSignal.timeout(10000) });

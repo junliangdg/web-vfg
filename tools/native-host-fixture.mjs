@@ -4,11 +4,17 @@ import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-export async function nativeFixture(env) {
-  const hostPath = resolve('build/native-player/Release/webvfg-native-host.exe');
+const origin = 'http://127.0.0.1:18819';
+
+export function socket(port, path, ticket) {
+  const instance = new WebSocket(`ws://127.0.0.1:${port}/${path}?ticket=${ticket}`, { headers: { Origin: origin } });
+  instance.binaryType = 'arraybuffer';
+  return instance;
+}
+
+export async function nativeFixture(env, hostPath = resolve('build/native-player/Release/webvfg-native-host.exe')) {
   const [, extension] = (await readFile(hostPath.replace(/\.exe$/, '.txt'), 'utf8')).split(/\r?\n/);
   assert.ok(extension?.startsWith('chrome-extension://'), 'Expected the development native host sidecar.');
-  const origin = 'http://127.0.0.1:18819';
   const host = spawn(hostPath, [extension + '/'], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, ...env } });
   const closed = once(host, 'exit');
@@ -33,10 +39,5 @@ export async function nativeFixture(env) {
       host.stdin.write(Buffer.concat([length, body]));
     });
   }
-  const socket = (port, path, ticket) => {
-    const instance = new WebSocket(`ws://127.0.0.1:${port}/${path}?ticket=${ticket}`, { headers: { Origin: origin } });
-    instance.binaryType = 'arraybuffer';
-    return instance;
-  };
   return { host, closed, rpc, socket };
 }

@@ -8,10 +8,10 @@ import { nativeFixture } from './native-host-fixture.mjs';
 
 const [file, mode, output, seconds = '30', stats = 'detailed', pause = '0', packMode, recording, runIndex, pairing] = process.argv.slice(2);
 const fps = 60, width = 1280, height = 720, bytes = width * height * 3 / 2, count = fps * Number(seconds);
-if ((packMode && !['set', 'words', 'replay'].includes(packMode)) || !output || !['off', 'auto', 'default', 'toggle'].includes(mode) ||
-    (mode === 'toggle' && (count < 360 || stats !== 'detailed')) || !['off', 'detailed'].includes(stats) ||
+if ((packMode && !['set', 'words', 'replay'].includes(packMode)) || !output || !['off', 'default'].includes(mode) ||
+    !['off', 'detailed'].includes(stats) ||
     !Number.isSafeInteger(count) || count <= 0 || count % fps || !Number.isSafeInteger(Number(pause)) || Number(pause) < 0) {
-  throw Error('Usage: node tools/check-vfg-tail.mjs <720p.nv12> off|auto|default|toggle <report.json> [seconds] [detailed|off] [pauseSeconds] [set|words|replay recording.json runIndex baseline|current]');
+  throw Error('Usage: node tools/check-vfg-tail.mjs <720p.nv12> off|default <report.json> [seconds] [detailed|off] [pauseSeconds] [set|words|replay recording.json runIndex baseline|current]');
 }
 const pixels = await readFile(file);
 assert.ok(pixels.length && pixels.length % bytes === 0);
@@ -67,7 +67,7 @@ function tail(values) {
   return { p95: percentile(.95), p99: percentile(.99), max: percentile(1) };
 }
 try {
-  const config = await rpc('start', { width, height, gpuBoost: mode === 'default' ? undefined : mode === 'auto' });
+  const config = await rpc('start', { width, height });
   assert.ok(!config.error && !config.busy, JSON.stringify(config));
   up = socket(config.port, 'frames', config.directTicket);
   await once(up, 'open', { signal: AbortSignal.timeout(10000) });
@@ -122,19 +122,8 @@ try {
   await until(() => configured);
   let start = performance.now();
   let resumeIndex;
-  const changes = [];
-  const toggle = async (gpuBoost, sessionId = config.sessionId) => {
-    const response = await rpc('gpu-boost', { sessionId, gpuBoost });
-    assert.equal(response.sessionId, config.sessionId);
-    changes.push(groups.length);
-  };
   const inputs = frames?.length ?? count;
   for (let i = 0; i < inputs; i++) {
-    if (mode === 'toggle') {
-      if (i === count / 6) await toggle(true, 'stale-session');
-      if (i === count / 3) await toggle(true);
-      if (i === count * 2 / 3) await toggle(false);
-    }
     if (Number(pause) && i === count / 2) {
       // Hold the pipe open without changing source PTS, isolating the power transition from seek.
       await wait(Number(pause) * 1000);
@@ -170,19 +159,9 @@ try {
     assert.equal(row[0], group.packet);
     assert.equal(Number.isFinite(details.vfgRunMs), !group.reset);
     assert.equal(Number.isFinite(details.vfgSyncMs), !group.reset);
-    if (!group.reset) {
-      assert.equal(typeof details.vfgBoostRequested, 'boolean');
-      if (mode === 'off' || mode === 'default' || process.env.WEBVFG_DISABLE_GPU_BOOST === '1') {
-        assert.equal(details.vfgBoostRequested, false);
-      }
-    }
-  }
-  if (mode === 'toggle') {
-    const [, enabled, disabled] = changes;
-    const boosted = row => row[10].vfgBoostRequested;
-    assert.ok(!trace.slice(0, enabled).some(boosted), 'Boost enabled without consent');
-    assert.ok(trace.slice(enabled, disabled).some(boosted), 'Toggle test requires a supported GPU on AC power');
-    assert.ok(!trace.slice(disabled + fps).some(boosted), 'Boost remained active after disabling');
+    assert.equal(row[5], null);
+    assert.equal(row[7], null);
+    assert.equal(Number.isFinite(row[6]), !group.reset);
   }
   const pairs = groups.filter(group => !group.reset);
   if (measurePack) assert.equal(packTimes.length, accepted);
@@ -199,11 +178,10 @@ try {
     pairs: pairs.length, overBudget: pairs.filter(group => group.vfgMs > 1000 / fps).length,
     resumeVfgMs: groups[resumeIndex]?.vfgMs,
     measuredPairs: trace.filter(row => Number.isFinite(row[10].vfgRunMs)).length,
-    boostRequested: trace.length ? trace.filter(row => row[10].vfgBoostRequested).length : null,
     vfg: tail(pairs.map(group => group.vfgMs)), run: tail(trace.map(row => row[10].vfgRunMs)),
     cuda: tail(trace.map(row => row[6])), sync: tail(trace.map(row => row[10].vfgSyncMs)),
     ack: tail(groups.map(group => group.ackMs)), rtt: tail(groups.map(group => group.rttMs)) };
-  await writeFile(output, JSON.stringify({ summary, counters, timeOrigin: performance.timeOrigin, changes, groups, trace }));
+  await writeFile(output, JSON.stringify({ summary, counters, timeOrigin: performance.timeOrigin, groups, trace }));
   console.log(JSON.stringify(summary));
 } finally {
   session.stop();

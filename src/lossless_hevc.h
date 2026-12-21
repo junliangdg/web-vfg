@@ -1,8 +1,7 @@
 #pragma once
 
-#include "frame_ipc.h"
-
-#include <d3d11.h>
+#include "frame_timings.h"
+#include "platform.h"
 #include <nvEncodeAPI.h>
 
 #include <chrono>
@@ -23,24 +22,22 @@ public:
         if (bits_) api_.nvEncDestroyBitstreamBuffer(encoder_, bits_);
         if (resource_) api_.nvEncUnregisterResource(encoder_, resource_);
         if (encoder_) api_.nvEncDestroyEncoder(encoder_);
-        if (library_) FreeLibrary(library_);
     }
 
-    void initialize(ID3D11Device* device, ID3D11Texture2D* texture, UINT width, UINT height) {
-        library_ = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!library_) throw std::runtime_error("NVIDIA NVENC driver library unavailable.");
+    void initializeCuda(void* context, void* pixels, uint32_t pitch, uint32_t width, uint32_t height) {
+        width_ = width;
+        height_ = height;
         using CreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
-        const auto create = reinterpret_cast<CreateInstance>(GetProcAddress(library_, "NvEncodeAPICreateInstance"));
-        if (!create) throw std::runtime_error("NVIDIA NVENC driver API unavailable.");
+        const auto create = library_.symbol<CreateInstance>("NvEncodeAPICreateInstance");
         api_.version = NV_ENCODE_API_FUNCTION_LIST_VER;
         checkStatus(create(&api_), "Load NVENC API");
 
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS session{};
         session.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         session.apiVersion = NVENCAPI_VERSION;
-        session.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
-        session.device = device;
-        checkStatus(api_.nvEncOpenEncodeSessionEx(&session, &encoder_), "Open NVENC D3D11 session");
+        session.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+        session.device = context;
+        checkStatus(api_.nvEncOpenEncodeSessionEx(&session, &encoder_), "Open NVENC session");
 
         NV_ENC_CAPS_PARAM caps{};
         caps.version = NV_ENC_CAPS_PARAM_VER;
@@ -89,17 +86,30 @@ public:
         init.frameRateDen = 1;
         init.enablePTD = 1;
         init.encodeConfig = &config;
-        checkStatus(api_.nvEncInitializeEncoder(encoder_, &init), "Initialize NVENC lossless HEVC");
+        // P4 lossless can leave a second NVENC idle. Let the driver choose the strip count at UHD.
+        caps.capsToQuery = NV_ENC_CAPS_NUM_ENCODER_ENGINES;
+        int engines{};
+        if (width == 3840 && height == 2160 &&
+            api_.nvEncGetEncodeCaps(encoder_, NV_ENC_CODEC_HEVC_GUID, &caps, &engines) == NV_ENC_SUCCESS && engines > 1) {
+            init.splitEncodeMode = NV_ENC_SPLIT_AUTO_FORCED_MODE;
+        }
+        auto status = api_.nvEncInitializeEncoder(encoder_, &init);
+        if (status != NV_ENC_SUCCESS && init.splitEncodeMode == NV_ENC_SPLIT_AUTO_FORCED_MODE) {
+            init.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE;
+            status = api_.nvEncInitializeEncoder(encoder_, &init);
+        }
+        checkStatus(status, "Initialize NVENC lossless HEVC");
 
         NV_ENC_REGISTER_RESOURCE reg{};
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        reg.resourceToRegister = texture;
+        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        reg.resourceToRegister = pixels;
+        reg.pitch = pitch;
         reg.width = width;
         reg.height = height;
         reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-        checkStatus(api_.nvEncRegisterResource(encoder_, &reg), "Register the NV12 GPU texture");
+        checkStatus(api_.nvEncRegisterResource(encoder_, &reg), "Register the NV12 GPU resource");
         resource_ = reg.registeredResource;
 
         NV_ENC_CREATE_BITSTREAM_BUFFER createBits{};
@@ -121,32 +131,37 @@ public:
         return bytes;
     }
 
-    std::uint32_t encode(UINT width, UINT height, bool keyframe, std::span<std::byte> destination,
-                         BitstreamDescriptor* timing) {
+    std::uint32_t encode(bool keyframe, std::span<std::byte> destination,
+                         EncodeTimings* timing, EncodeStageTimings* stages = nullptr) {
+        const auto mapping = stages ? Clock::now() : Clock::time_point{};
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = resource_;
-        checkStatus(api_.nvEncMapInputResource(encoder_, &map), "Map NVENC texture");
+        checkStatus(api_.nvEncMapInputResource(encoder_, &map), "Map NVENC input resource");
+        if (stages) stages->mapMs += elapsedMs(mapping);
 
         NV_ENC_LOCK_BITSTREAM result{};
         bool locked = false;
         try {
             NV_ENC_PIC_PARAMS pic{};
             pic.version = NV_ENC_PIC_PARAMS_VER;
-            pic.inputWidth = width;
-            pic.inputHeight = height;
+            pic.inputWidth = width_;
+            pic.inputHeight = height_;
             pic.inputBuffer = map.mappedResource;
             pic.bufferFmt = map.mappedBufferFmt;
             pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
             pic.outputBitstream = bits_;
             if (keyframe) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+            const auto submitting = stages ? Clock::now() : Clock::time_point{};
             checkStatus(api_.nvEncEncodePicture(encoder_, &pic), "Encode lossless HEVC frame");
+            if (stages) stages->submitMs += elapsedMs(submitting);
 
             result.version = NV_ENC_LOCK_BITSTREAM_VER;
             result.outputBitstream = bits_;
-            const auto waiting = timing ? Clock::now() : Clock::time_point{};
+            const auto waiting = timing || stages ? Clock::now() : Clock::time_point{};
             checkStatus(api_.nvEncLockBitstream(encoder_, &result), "Read NVENC bitstream");
             locked = true;
+            if (stages) stages->lockMs += elapsedMs(waiting);
             if (timing) {
                 const auto lockedAt = Clock::now();
                 timing->lockedAt = lockedAt.time_since_epoch().count();
@@ -155,22 +170,29 @@ public:
 
             if (!result.bitstreamSizeInBytes || result.bitstreamSizeInBytes > destination.size())
                 throw std::runtime_error("NVENC bitstream exceeds its shared slot.");
+            const auto copying = stages ? Clock::now() : Clock::time_point{};
             std::memcpy(destination.data(), result.bitstreamBufferPtr, result.bitstreamSizeInBytes);
+            if (stages) stages->copyMs += elapsedMs(copying);
             if (timing) timing->copiedAt = Clock::now().time_since_epoch().count();
         } catch (...) {
             if (locked) api_.nvEncUnlockBitstream(encoder_, bits_);
             api_.nvEncUnmapInputResource(encoder_, map.mappedResource);
             throw;
         }
+        const auto recycling = stages ? Clock::now() : Clock::time_point{};
         const auto unlocked = api_.nvEncUnlockBitstream(encoder_, bits_);
         const auto unmapped = api_.nvEncUnmapInputResource(encoder_, map.mappedResource);
         checkStatus(unlocked, "Unlock NVENC bitstream");
-        checkStatus(unmapped, "Unmap NVENC texture");
+        checkStatus(unmapped, "Unmap NVENC input resource");
+        if (stages) stages->recycleMs += elapsedMs(recycling);
         return result.bitstreamSizeInBytes;
     }
 
 private:
     using Clock = std::chrono::steady_clock;
+    static float elapsedMs(Clock::time_point start) {
+        return std::chrono::duration<float, std::milli>(Clock::now() - start).count();
+    }
 
     void checkStatus(NVENCSTATUS status, const char* operation) const {
         if (status == NV_ENC_SUCCESS) return;
@@ -178,8 +200,9 @@ private:
         throw std::runtime_error(std::format("{} failed ({}): {}", operation, int(status), detail ? detail : ""));
     }
 
-    HMODULE library_{};
+    platform::Library library_{platform::libraryName(platform::NvidiaLibrary::encoder)};
     NV_ENCODE_API_FUNCTION_LIST api_{};
+    std::uint32_t width_{}, height_{};
     void* encoder_{};
     NV_ENC_REGISTERED_PTR resource_{};
     NV_ENC_OUTPUT_PTR bits_{};

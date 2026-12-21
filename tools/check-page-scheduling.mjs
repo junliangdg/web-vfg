@@ -127,7 +127,7 @@ try {
     },
     async onPage({ call, origin, index }) {
       if (sessionId) await rpc('stop', { sessionId });
-      const config = await rpc('start', { origin, width: 1280, height: 720, gpuBoost: false });
+      const config = await rpc('start', { origin, width: 1280, height: 720 });
       assert.ok(config.sessionId && !config.busy && config.directTicket && config.outputTicket);
       sessionId = config.sessionId;
       const direct = { port: config.port, ticket: config.directTicket, outputPort: config.outputPort, outputTicket: config.outputTicket };
