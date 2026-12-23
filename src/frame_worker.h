@@ -19,7 +19,7 @@ public:
     std::vector<std::uint8_t> start(const std::filesystem::path& root, unsigned width, unsigned height);
     bool running();
     void cancel();
-    bool copyPixels(std::uint32_t slot, std::span<const std::uint8_t> pixels);
+    std::span<std::uint8_t> inputBuffer(std::uint32_t slot, std::size_t length);
     bool releaseSecondView();
     std::span<const std::uint8_t> pixels(std::uint32_t slot, std::size_t length) const;
 

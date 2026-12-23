@@ -137,8 +137,11 @@ async function checkSyntheticSession() {
   await picture(1024, 576, 2, 1 / 30, 2);
   await picture(1024, 576, 3, 4, 1);
   await picture(1024, 576, 2, 4 + 1 / 30, 2);
-  await configure(800, 450, 2);
-  await picture(800, 450, 1, 0, 1);
+  // The next header can arrive before the resize finishes. It belongs to the new mapping.
+  sendConfig(800, 450, 2);
+  sendPicture(800, 450, 1, 0);
+  await receiveConfig(800, 450, 2);
+  await receivePicture(0, 1);
   await picture(800, 450, 0, 1 / 30, 2);
   await picture(800, 450, 2, 2 / 30, 2);
   await disconnect(up);

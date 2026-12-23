@@ -36,6 +36,8 @@ const traceTasks = traceChrome && process.env.WEBVFG_UPLINK_TRACE_TASK_FLOW === 
 const traceNetwork = traceChrome || process.env.WEBVFG_UPLINK_NETLOG === '1';
 const unguardedReadback = process.env.WEBVFG_UPLINK_UNGUARDED_READBACK === '1';
 const deferredSend = process.env.WEBVFG_UPLINK_DEFER_SEND === '1';
+const readbackSlots = Number(process.env.WEBVFG_BENCH_READBACK_SLOTS ?? 2);
+assert.ok([1, 2].includes(readbackSlots), 'Use one or two readback slots.');
 const leadOverride = process.env.WEBVFG_MSE_TARGET_MS;
 const startupOverride = process.env.WEBVFG_MSE_STARTUP_MS;
 const expectedTransport = 'direct';
@@ -242,12 +244,17 @@ try {
   const version = await command('Browser.getVersion');
   const gpuInfo = (await command('SystemInfo.getInfo')).gpu;
   for (const feature of ['disable_vp_super_resolution', 'disable_vp_auto_hdr']) assert.ok(gpuInfo.driverBugWorkarounds.includes(feature));
-  if (checkPixels || sampleNv12 || deferredSend || unguardedReadback || leadOverride !== undefined || startupOverride !== undefined) {
+  if (readbackSlots === 1 || checkPixels || sampleNv12 || deferredSend || unguardedReadback || leadOverride !== undefined || startupOverride !== undefined) {
     const instrumented = join(dir, 'test-extension');
     await cp(extensionPath, instrumented, { recursive: true });
     extensionPath = instrumented;
     const playerPath = join(extensionPath, 'frame-player.js');
     let player = (await readFile(playerPath, 'utf8')).replaceAll('\r\n', '\n');
+    if (readbackSlots === 1) {
+      const marker = 'const readbackConcurrency = 2;';
+      assert.ok(player.includes(marker));
+      player = player.replace(marker, 'const readbackConcurrency = 1;');
+    }
     if (unguardedReadback) {
       const marker = 'const protectUplinkReadback = true;';
       assert.ok(player.includes(marker));
@@ -470,6 +477,7 @@ ${marker}`);
   await writeFile(join(dir, 'run.json'), JSON.stringify({ version, sourceFps, url, sample: youtube ? url : resolve(file), selection, gpuPid, fromQpc, untilQpc,
     sourceWindow: youtube ? [16, 24] : undefined, expectedTransport, loopbackPermission, strictCsp: strictCsp && !youtube,
     anchor: traceMse ? anchor : undefined, chromeUplinkAnchor: traceChrome ? anchor : undefined, deferredSend, unguardedReadback,
+    readbackSlots, testUpload: process.env.WEBVFG_TEST_UPLOAD,
     leadOverride: leadOverride === undefined ? null : Number(leadOverride),
     startupOverride: startupOverride === undefined ? null : Number(startupOverride), media, start, finish }));
   assert.equal(finish.status, undefined);

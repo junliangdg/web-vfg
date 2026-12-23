@@ -435,6 +435,93 @@ node tools/check-frame-pipeline.mjs
 
 2026-12-19，Chrome 159 加载开发扩展，验证工具栏弹窗入口、弹窗标识、扩展管理页的 48 像素图标和全部清单图标的解码。开发构建、策略与帧流水线回归、Windows 发行打包均通过。ZIP 内的清单图标路径和五种 PNG 尺寸均与开发构建一致。
 
+## 直收后的接纳与回包长尾
+
+4K 第 10 至 11 秒定向追踪先核对排队中前一任务占用的时间，再分两次读取统计 GPU 进程线程 CPU 时间和墙钟时间。用相同样片、双槽、共享槽直收和相同源 PTS 比较原样追加与有界错开追加。另保留 Host 全部工作，仅在回显端停止追加用于归因。检查实际触发、帧序、接纳、回包、追加、等待和 Windows 显示，分轮核对同方向收益。无回显的对照不参与产品性能排序。只在稳定改善且没有下游退化时才考虑合入，并补做恢复回归。
+
+2026-12-23 [一次 Chrome 定向追踪](frame-pipeline-experiments.md#4k30-后台读回与增强解码竞争)按 ABCCBA 重载六轮。A/B 各 538 组，C 在 [8.5, 14.5) 秒共 360 组，均核对 NV12、直收、包序、ACK 与回包。A/B 还检查追加组、tick 和 Windows 显示。每轮结束核对前台窗口，最后通过弹窗关闭增强，确认原地址、音频和控件恢复。未测 4K60、面板光学延迟或驱动内部栅栏。未合入候选，未另测候选慢消费者、seek、重配和断线。工具回归通过以下命令及 `node tools/check-frame-pipeline.mjs`、`node tools/check-mvp-policy.mjs`、`node tools/check-display-frames.mjs` 和 `git diff --check`。重算此前八轮，原有全部组数、画面数、分段分位数、等待与显示汇总保持一致。
+
+```powershell
+node tools/check-4k-readback.mjs
+node tools/analyze-4k-pipeline.mjs build/p0-read/live/A1 build/p0-read/live/A6
+node tools/analyze-4k-pipeline.mjs build/p0-read/live/B2 build/p0-read/live/B5
+node tools/analyze-4k-pipeline.mjs --receive-only build/p0-read/live/C3 build/p0-read/live/C4
+```
+
+本机 `build/p0-read/live/trace.json` 按六个页面标记拆分，`split.cjs` 生成各目录的 `mse-trace.json` 与同级日志。`compare.mjs`、`loads.cjs`、`budget.cjs` 依次复算引擎计数与配对显示、前序码量、固定时序预算。`--receive-only` 仅适用本次从 7.5 秒起停止追加的隔离报告，排空后要求没有增强解码输出和对应追加记录。工具按前后时间及线程验证嵌套关系，拒绝重复时间戳及非双平面任务，码量匹配歧义时不计该次字节数。`planeOther` 是两次墙钟耗时减线程 CPU 的差，不能当作精确的设备执行时间。
+
+2026-12-23 [4K30 分段复核与三项隔离对照](frame-pipeline-experiments.md#4k30-读回重叠播放预留与下行长尾)未改生产。以下命令只读已有本地样片报告，按是否开启追踪分批输出 JSON。只保留以 `-A` 结尾的四个目录可单查现行版本。每轮需 `run.json`，追踪轮另需 `mse-trace.json`。`webvfg-display-clock` 还需目录内 PresentMon v1 格式 `present.csv` 与目录同级同名 `.log`，拒绝丢事件和播放重置。`webvfg-mse-clock` 不用于 Windows 显示关联。
+
+```powershell
+node tools/analyze-4k-pipeline.mjs build/ack-live/live-1-A build/ack-live/live-2-B build/ack-live/live-3-B build/ack-live/live-4-A build/ack-live/plain-1-B build/ack-live/plain-2-A build/ack-live/plain-3-A build/ack-live/plain-4-B
+node tools/check-display-frames.mjs build/screen-probe2 build/screen-ab build/screen-load
+```
+
+八轮共 2,141 组，按旧报告逐组复算读回、组包、同步发送、回包、追加与 1,266 张唯一匹配显示的 P50、P95、P99、最大值，误差均在 0.001 ms 内。通过 4K 合成匹配和错尺寸拒绝、九轮历史 720p 显示关联、`node --check tools/analyze-4k-pipeline.mjs`、`node tools/check-frame-pipeline.mjs`、`node tools/check-mvp-policy.mjs`、`node tools/check-display-frames.mjs` 与 `git diff --check`。隔离 Release Host 已构建并用真实 GPU 回放。未新增 Chrome 测量，未对未采用的候选实测 Chrome 背压、seek、重配、断线恢复或显示。
+
+4K 阶段归因沿用八轮 Chrome 报告中的同一源 PTS 窗口，分列追踪与普通轮。按组复算开始发送至完整回包，以及从源回调到追加和显示的时间。分开报告最慢 1% 的实际阶段用时与总体分位数。固定已记录输入做隔离 A/B，注明哪些排队、字节水位、解码与呈现无法由记录重建。回放需校验基线和帧序，等待不足、额外丢弃、跨轮结果不一致或收益仅有模型推算时不改生产。仅在候选通过筛选且需实际调度确认时补测 Chrome。
+
+2026-12-23 [Chrome 八轮实播](frame-pipeline-experiments.md#4k30-chrome-发送调度实播复核)后撤回低积压 ACK 让行。新增 4K 低于 128 KiB 一字节时连续发送两帧、顺序归还两份额度的检查。回退后开发扩展 15 个文件均与实播 A 相同。通过 `cmake --preset windows-dev`、`cmake --build --preset windows-release`、`node tools/check-frame-pipeline.mjs`、`node tools/check-mvp-policy.mjs`、`node tools/check-display-frames.mjs` 和 `git diff --check`。
+
+本机 `build/ack-live/` 保存 A、B 扩展副本、哈希、测试脚本和原始报告。基于 `tools/measure-uplink.mjs` 选择副本，追踪轮用 PresentMon v1 与 Chrome 时钟标记对齐，匹配器仅把增强尺寸从 720p 调为 4K。无追踪轮使用默认 v2。复测用新前缀执行 `pwsh -NoProfile -File build/ack-live/run.ps1 retryTrace ABBA 1` 和 `pwsh -NoProfile -File build/ack-live/run.ps1 retryPlain BAAB 0`。对原始报告运行同目录的 `inspect.mjs`，参数为各轮子目录名，再运行 `node build/ack-live/summary.cjs live plain` 和 `node build/ack-live/paired.cjs`。普通轮另用仓库 `tools/summarize-uplink.mjs` 汇总。测试仅覆盖本地样片和本机显示配置。
+
+Chrome 实播复核只改变组包前的 ACK 让行，以同一 4K30 样片、双槽、直收 Host、注册上传和相同播放设置交错 A/B。A 关闭此项，B 为当前版本。按源 PTS 取相同区间，检查触发次数、发送及源回调到 ACK、完整回包、收到到追加完成、源回调至显示、显示间隔和丢帧。Windows 显示以增强视频 tick 与 PresentMon 唯一匹配的事件为准，另列预计呈现。只有 ACK 或端到端收益可复现，且回包 P99、追加和显示没有明显回退才保留。否则仅撤回这次让行，保留双槽、原有两档水位及直收。
+
+4K 低积压发送调度按正反序复测，核对从源回调开始的耗时，防止把等待移到计时范围外。ACK P95 需多批下降，完整回包 P95/P99 无超出基线波动的持续退化，帧序、接纳和追加无损。检查提前收到 ACK、没有 ACK、队列积压、双槽乱序、过期、seek、重配及断开的唤醒和清理。保留原有两档字节水位与等待预算。
+
+以当前直收为基线。组包核对随机字节、特殊位型、首尾边界、非对齐和帧头，按同一输入交错比较 720p、1440p、4K 的同步复制，再单独用页面脚本回放评估发送让行。仅在复制收益可重复、没有额外丢帧或显著延迟回退时采用。下行比较初期与稳态，沿用下行背压验收，另核对异步带负载客户端和 4K，收益仅见于一种客户端时不合入。所有候选先离线测试，入选后再跑相应生产回归。
+
+2026-12-23 [正反序复核](frame-pipeline-experiments.md#同步组包发送让行与首次积压复核)后仅采用低积压单组在途的让行。三批 4K30 共 4,800 组，逐组接纳、回包序号、张数、tick、模拟追加和最终额度归零通过。组包边界检查六份脚本各 130 例通过。隔离 Host Release 构建通过，四批 5,760 组核对同批输入哈希、逐组码量和返回顺序。未替换生产 Host。
+
+本机隔离夹具和二进制保留在构建目录，命令从仓库根目录运行。复测时每批用新目录名，避免混入旧报告。
+
+- 页面用 `pwsh -NoProfile -File build/p1-opt/pages.ps1 retry1 AIIA 12`，另跑 `retry2 IAAI 12` 和 `retry3 AIIA 16`。运行 `node build/p1-opt/summary.cjs retry1 retry2 retry3` 和 `node build/p1-opt/page-check.cjs retry1 retry2 retry3`。A 和 I 分别使用本机保留的改动前后脚本。字节检查用 `node build/p1-opt/bytes.cjs`。
+- Host 用 `pwsh -NoProfile -File build/p1-opt/run.ps1 retry4 BDDB 360 plain 1440`，另跑反序 DBBD 和 2160 高度 BDDB。带负载复核用 `pwsh -NoProfile -File build/p1-opt/net.ps1 retry7 BDDB 360 50 1440`。分别用同目录的 `check.cjs` 与 `net.cjs` 汇总。
+
+合入后 `node tools/check-frame-pipeline.mjs`、`node tools/check-mvp-policy.mjs` 和 `cmake --preset windows-dev` 通过。覆盖 ACK 提前唤醒、无 ACK 定时重查、旧回包未到、慢追加、过期复用、seek、断线及原有双槽乱序和重配。开发扩展脚本与源码逐字节一致。未启动 Chrome，真实读回、浏览器定时器、MSE 解码、合成与原画面恢复未实测。
+
+用同一 Worker、输入、帧率和额度反序复测，TCP 诊断与普通轮分开。逐组核对 ACK、返回张数、长度和实际发送速率。按单调时钟统计 4K 超过 33 ms 的 ACK 与同步发送重叠时长，检查接纳 P95 和排除重叠后的剩余时间，再用限制追帧及独立异步客户端复核。1440p 分开统计预热、首个下行深度达到二前后和全稳态，核对超过 40 ms 的回包是否伴随写入等待及接收窗口限制。候选沿用[下行背压验收](#4k30-客户端调度与下行背压)，保留未通过项。
+
+2026-12-23 完成[长尾对照](frame-pipeline-experiments.md#直收后两处长尾的归因)。沿用[下行背压复测](#4k30-客户端调度与下行背压)的页面额度、输入复用和独立下行。默认 `tools/measure-frame-stages.mjs` 追帧间隔下限仍为半个源帧周期。另在单独进程设 `WEBVFG_REPLAY_MIN_INTERVAL_MS=26`，将计划发送时刻锚定到起点并限制追帧，检查报告中的 `sentFps` 和 `cadence`。实际间隔还包括准备输入的时间。该开关只影响离线工具。两种节奏分开报告。
+
+TCP 轮运行 `node tools/summarize-replay-tcp.mjs DIR`。`transport.json` 中 `sendToAdmission` 计发送到入槽，`ackOutsideSend` 是接纳到回调扣除同步发送重叠后的剩余时长。`tails` 给出首次下行深度达到二的组号、超过 33 ms 的 ACK 和超过 40 ms 的回包及其相关等待次数。阈值用于复查本次两类慢组。8 轮共 2160 条稳态记录重算通过，旧字段逐条一致，接纳与 ACK 时段之和与单调时钟总长一致。4 轮反序候选的新增间隔及慢 ACK 计数经逐组复算一致。
+
+两版 Host、隔离候选的 Node 和 .NET 回放均按序完成，300 或 360 组分别返回 599 或 719 张，各批逐组输出长度一致。异步读取每次最多 64 KiB，带负载轮仅在非末块模拟处理。跨客户端收益未通过，候选留在构建目录中，未对候选做慢消费者、跳转、重配或断线发行验收。本次没有实测 Chrome 和屏幕呈现。
+
+## WebSocket 直收与背压下的读回
+
+用相同 NV12 样片和 CUDA 直传版 Worker 离线比较改动前后的 Host。统计直收与缓冲组数、接纳、复制、ACK、回包及输入缓冲容量。核对正常及跨分片的帧头、像素、消息结束、非法长度、半包断线、控制屏障、槽复用、慢下行和恢复。接纳前不能发布半帧或发 ACK，所有交付按序，直收和缓冲的像素相同。
+
+页面用同一回调时间线模拟 ACK、回显追加和 WebSocket 字节积压，核对实际发起的读回数、丢弃、解阻后 PTS、过期、跳转、重配、断开与资源释放。无积压时保留两次并行读回和原有帧序。协议、授权及原画面恢复保持不变。离线计时不代表 Chrome 实显。
+
+2026-12-23 通过 `cmake --preset windows-dev`、`cmake --build --preset windows-release`、`node tools/check-mvp-policy.mjs` 和 `node tools/check-frame-pipeline.mjs`。页面覆盖双槽乱序完成、接纳和追加额度、字节积压无新回调时重试、过期、seek、重配和断线。离线 [A/B 结果和长尾](frame-pipeline-experiments.md#websocket-直收与读回背压) 使用下节同一注册版 Worker，按下节离线环境运行 `tools/measure-frame-stages.mjs`，分别指定改动前后 Host，每轮 300 组。诊断版开启 `WEBVFG_HOST_BUFFER_STUDY`，按 `hostTrace[].directInput` 区分直收和复制。没有该字段的旧版不按零耗时推断路径。
+
+- `node tools/check-frame-input.mjs` 通过。帧头跨分片、后续像素分片、空 FIN、少一字节、多一字节、未发 FIN 就断开和重新建连均符合预期。
+- `tools/check-worker-session.mjs` 的合成和双样片测试通过，包括重配后立即发送新尺寸、暂停 TCP 下行 750 ms、双向跳转、分别断开两条连接和重启。诊断版第二槽视图释放四次并复用。另用 `build/p1-direct/final/queued.mjs` 在重配期间送入第一张 NV12，跟踪确认首张缓冲、后续直收，13 张入槽 SHA-256 全部符合源像素。
+- `tools/check-native-colors.mjs` 的 24 组入口哈希、色条和无损 HEVC 回读通过。1440p 和 4K 各解码前 32 张，与编码前逐字节相同，逐帧哈希也和此前 CUDA 直传版一致。本轮未进行 Chrome 实播，原画面恢复和实显仅保留既有实播记录。
+
+## 共享输入直传与读回并发
+
+先用未修改的 Release 及扩展在原版 Chrome 实播本机带音轨的 4K30，记录版本、样片、源 PTS 区间、实际输入布局、接纳和漏帧、读回与上行、Worker 上传、回包、追加、预计呈现和 PresentMon。确认硬解、增强可见以及关闭后原播放器恢复。再以相同设置对照双槽暂存、双槽直传、单槽直传。交错复测，按相同区间看 P95/P99、接纳和实显间隔，不能只凭读回 P95 切换默认并发。另用同一 NV12 输入离线复核直传是否命中、暂存回退及上传开销。
+
+检查 NV12、I420、RGBA、原帧和插帧像素，以及慢消费、seek、重配、断线、重连和槽释放。校验握手、帧序、`accepted` 和追加额度。注册失败时原路径应可用，未完成的 CUDA 读取不得与下一次写槽重叠。
+
+2026-12-23 完成[三组实播和离线交错验证](frame-pipeline-experiments.md#共享输入直传与单槽读回)。开发版 Worker 支持进程环境变量 `WEBVFG_TEST_UPLOAD`。不设置时按实际注册结果选择，`registered` 要求注册成功，`staged` 跳过注册并走回退分支。发行构建不含测试选择。浏览器基准的 `WEBVFG_BENCH_READBACK_SLOTS=1` 只改测试目录内的副本，默认 2。每次使用新目录，固定样片和 PTS。下例在独立测试 PowerShell 中运行，实播仅在需要测量 Chrome 时进行。
+
+```powershell
+$env:WEBVFG_BENCH_STRICT_CSP = '1'
+$env:WEBVFG_TEST_UPLOAD = 'registered'
+foreach ($slots in 2,1) {
+    $env:WEBVFG_BENCH_READBACK_SLOTS = "$slots"
+    node tools/measure-uplink.mjs build/4K30FPS.mp4 build/sdk-cache/PresentMon-2.6.0-x64.exe "build/direct-$slots" 30
+}
+node tools/summarize-uplink.mjs build/direct-2 build/direct-1
+```
+
+离线按[当前离线复测](#当前离线复测)准备计时版和输入。两种上传各跑 `check-worker-session.mjs` 的合成和样片会话、`check-native-colors.mjs`、`measure-frame-stages.mjs` 的像素轮。性能轮设置 `WEBVFG_REPLAY_REUSE_INPUT`、`WEBVFG_REPLAY_PAGE_CREDITS`、`WEBVFG_REPLAY_SEPARATE_RECEIVER` 为 1，按暂存、直传、直传、暂存运行同一计时版各 180 组，按模式合并各轮去掉前 30 组后的样本。出现离群时反序复测。
+
+本次开发版配置与 Release 构建、MVP 和帧链路回归通过，包含单槽保留最新等待帧、共享缓冲复用和 seek 丢弃旧读回。另以 `WEBVFG_PACKAGE=ON` 构建 Release Worker，核对二进制中包含注册和注销函数名，且不含 `WEBVFG_TEST_UPLOAD`。两种上传均通过合成 NV12/RGBA 切换、24 组颜色、无损往返、前后跳转、排队重配、4K 停读 750 ms、分别断开上下行及重连。计时版直传在 800×450 释放第二槽视图并重用四次。1440p、4K 每档前 32 张含插值的编码前后 NV12 一致，直传与暂存逐张哈希相同。未人为制造系统资源不足，验证的是强制暂存。实播只做必要的三轮，未做外站、多显卡或长时间测试。
+
 ## CUDA 生产链路验收
 
 开发、分阶段计时及发行版均使用同一套 CUDA 帧处理。检查 Worker 导入表、离线包内容、无 NVRTC 运行库的启动、无 D3D / DXGI 和 Boost 模块依赖、旧偏好兼容及 Unicode 目录启动。普通构建关闭分阶段日志，打包构建还关闭编码前像素导出。转色源文件修改后应重新生成 PTX。

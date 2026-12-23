@@ -3,7 +3,6 @@
 
 #include <windows.h>
 
-#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -174,15 +173,15 @@ void FrameWorker::read(std::span<std::uint8_t> bytes) {
     }
 }
 
-bool FrameWorker::copyPixels(std::uint32_t slot, std::span<const std::uint8_t> source) {
+std::span<std::uint8_t> FrameWorker::inputBuffer(std::uint32_t slot, std::size_t length) {
+    if (slot >= sharedInputSlots || length > slotBytes_) return {};
     if (slot && !process_->secondView) {
         // A view must start at an allocation boundary even for unaligned slot strides.
         process_->secondView = static_cast<std::uint8_t*>(MapViewOfFile(process_->inputMapping, FILE_MAP_WRITE, 0,
             static_cast<DWORD>(slotBytes_ - process_->viewOffset), slotBytes_ + process_->viewOffset));
-        if (!process_->secondView) return false;
+        if (!process_->secondView) return {};
     }
-    std::memcpy(slot ? process_->secondView + process_->viewOffset : process_->pixels, source.data(), source.size());
-    return true;
+    return {slot ? process_->secondView + process_->viewOffset : process_->pixels, length};
 }
 
 std::span<const std::uint8_t> FrameWorker::pixels(std::uint32_t slot, std::size_t length) const {

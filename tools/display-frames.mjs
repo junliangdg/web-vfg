@@ -1,4 +1,4 @@
-// For the local fixture only: limited-range source, full-range 720p HEVC
+// For the local fixture only: limited-range source, full-range HEVC
 // output, a single continuous playback epoch and one visible video surface.
 import assert from 'node:assert/strict';
 
@@ -6,7 +6,6 @@ const round = n => +n.toFixed(3);
 const tickOf = stamp => Math.round(stamp * .09);
 const one = rows => rows.length === 1 ? rows[0] : undefined;
 const frameStamp = e => Number(/timestamp:(\d+) /.exec(e.args?.frame)?.[1]);
-const full = e => e.args?.frame?.includes('range:FULL') && e.args.frame.includes('natural_size:1280x720 ');
 
 function parsePresents(csv, gpuPid) {
   const [header, ...lines] = csv.trim().split(/\r?\n/);
@@ -30,7 +29,8 @@ function parsePresents(csv, gpuPid) {
   }).sort((a, b) => a.ts - b.ts);
 }
 
-export function displayFrames(run, { events, gpuPid, log = '' }, csv) {
+export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '1280x720') {
+  const full = e => e.args?.frame?.includes('range:FULL') && e.args.frame.includes('natural_size:' + size + ' ');
   assert.ok(!/lost|dropped events/i.test(log) && !run.delta.resets, 'Incomplete trace or playback discontinuity');
   const mark = one(events.filter(e => e.name === 'webvfg-display-clock'));
   assert.ok(mark && Number.isFinite(run.anchorTime), 'Missing or ambiguous page clock');

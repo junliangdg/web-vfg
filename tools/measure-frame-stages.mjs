@@ -15,6 +15,8 @@ import { nativeFixture } from './native-host-fixture.mjs';
 const [hostFile, inputFile, output, lines, groupLimit = '360', ffmpeg] = process.argv.slice(2);
 const height = Number(lines), width = height === 1440 ? 2560 : 3840;
 const period = 1000 / 30, warmup = 30, count = Number(groupLimit), total = count, frameSize = width * height * 3 / 2;
+const minIntervalMs = Number(process.env.WEBVFG_REPLAY_MIN_INTERVAL_MS ?? period / 2);
+assert.ok(minIntervalMs >= period / 2 && minIntervalMs <= period, 'Expected a catch-up interval of half to one frame');
 assert.ok(hostFile && inputFile && output && [1440, 2160].includes(height) && Number.isSafeInteger(count) && count > warmup,
   'Usage: node tools/measure-frame-stages.mjs HOST INPUT.nv12 NEW_REPORT_DIR 1440|2160 [groups [ffmpeg-for-pixel-check]]');
 const tcpModule = process.env.WEBVFG_REPLAY_TCP;
@@ -144,6 +146,7 @@ try {
           arrivedAtHost: ingress[i][1], admittedAtHost: ingress[i][2], writeFinishedAtHost: details.writeDoneEpoch,
           hostSendQueueMs: details.hostSendQueueMs, hostOutputQueueDepth: details.outputQueueDepth,
           read: row[9] ?? undefined, socketTiming: details.socketTiming, inputSlot: details.inputSlot,
+          directInput: details.directInput,
           buffers: details.buffers });
       }
       return;
@@ -198,8 +201,9 @@ try {
     up.send(packet);
     if (tcp) groups[i].sendReturned = nowMs();
     groups[i].sendMs = performance.now() - sent;
-    // Allow timer jitter to cancel out while bounding catch-up after backpressure.
-    due = Math.max(due + period, sent + period / 2);
+    // With a tighter catch-up limit, keep the 30 Hz target anchored across late timers.
+    const target = minIntervalMs > period / 2 ? origin + (i + 1) * period : due + period;
+    due = Math.max(target, sent + minIntervalMs);
   }
   await waitFor(() => accepted === total && received === total && hostTrace.length === total - total % 12);
   receiver?.off('message', receive);
@@ -247,6 +251,16 @@ try {
   for (const name of ['hostQueueMs', 'hostInputCopyMs', 'hostWorkerQueueMs']) {
     stages[name] = stats(hostTrace.slice(warmup).map(group => group[name]));
   }
+  // performance.now() is shared by both boundaries here. Never subtract Host wall time from it.
+  const intervals = groups.slice(warmup + 1).map((group, i) => group.sent - groups[warmup + i].sent);
+  const afterNextSend = intervals.filter((gap, i) => {
+    const { ackMs } = groups[warmup + i];
+    return ackMs > 33 && ackMs >= gap;
+  });
+  intervals.sort((a, b) => a - b);
+  const cadence = { minMs: intervals[0] ?? null, p05Ms: intervals[Math.ceil(intervals.length * .05) - 1] ?? null,
+    ackOver33: groups.slice(warmup).filter(group => group.ackMs > 33).length,
+    ackOver33AfterNextSendStarted: afterNextSend.length };
   const sentFps = (count - warmup - 1) * 1000 / (groups.at(-1).sent - groups[warmup].sent);
   let pixels;
   if (fragments) {
@@ -267,7 +281,7 @@ try {
     }
     pixels = { pictures: 32, bytes: reference.length, hashes };
   }
-  report = { width, height, fps: 30, sentFps, inputFrames, sha256: createHash('sha256').update(input).digest('hex'),
+  report = { width, height, fps: 30, sentFps, minIntervalMs, cadence, inputFrames, sha256: createHash('sha256').update(input).digest('hex'),
     warmup, steadyFrom, steadyUntil, accepted: count, received: count, pictures: 2 * count - 1, drainGroups: 0,
     stages, groups, hostTrace, pixels, reuseInput, separateReceiver, pageCredits, largeWindow, gcEvents };
 } finally {

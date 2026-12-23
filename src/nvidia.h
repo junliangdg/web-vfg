@@ -19,10 +19,12 @@ enum class FramePair { anchor, midpointAndAnchor };
 
 class CudaFramePipeline {
 public:
-    explicit CudaFramePipeline(const NvidiaOptions& options);
+    // The shared mapping must outlive this pipeline, including on error.
+    CudaFramePipeline(const NvidiaOptions& options, std::span<std::byte> sharedInput);
     ~CudaFramePipeline();
 
     std::vector<std::byte> sequence();
+    bool usesRegisteredInput() const;
     void upload(const void* pixels, unsigned flags, bool measure);
     FramePair generate(unsigned flags);
     void convert(bool midpoint);

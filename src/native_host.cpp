@@ -37,6 +37,7 @@ constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
 constexpr std::size_t socketReadChunk = 256 * 1024;
 constexpr std::size_t inputQueueLimit = 4;
 constexpr std::size_t inputHeaderSize = 12;
+constexpr std::size_t maxControlSize = 256;
 constexpr std::size_t outputHeaderSize = 56;
 constexpr std::size_t handshakeHeaderLimit = 64 * 1024;
 constexpr std::string_view uploadPrefix = "/frames?ticket=";
@@ -138,18 +139,22 @@ tcp::acceptor listenForChrome(asio::io_context& context, bool upload) {
     throw std::runtime_error("Unable to allocate a Chrome-compatible loopback port.");
 }
 
-struct AdmittedFrame {
+struct InputFrame {
     std::uint32_t slot, flags;
     double pts;
     std::size_t pixelBytes;
     Clock::time_point copyStart, copiedAt;
     double admitted;
+    bool direct{};
 };
 
 struct Input {
     beast::flat_buffer buffer{maxPacket};
+    std::span<std::uint8_t> directPixels;
+    std::size_t bytesRead{};
+    std::uint8_t overflow{};
     bool text{};
-    std::optional<AdmittedFrame> frame;
+    std::optional<InputFrame> frame;
     double arrived{};
     Clock::time_point received;
     Clock::time_point readArmed, firstChunk, lastChunk;
@@ -212,7 +217,7 @@ public:
 
     void cancel() { worker_.cancel(); }
 
-    AdmittedFrame admit(const Input& input, std::uint32_t slot) {
+    InputFrame parseHeader(const Input& input, std::uint32_t slot) const {
         const auto buffer = input.buffer.data();
         const auto data = static_cast<const std::uint8_t*>(buffer.data());
         if (!pixelCount_ || buffer.size() < inputHeaderSize)
@@ -220,15 +225,34 @@ public:
         const std::span packet{data, buffer.size()};
         const auto flags = load<std::uint32_t>(packet, 0);
         const auto pts = load<double>(packet, 4);
-        const auto pixels = packet.subspan(inputHeaderSize);
-        if (!validInputFlags(flags) || !std::isfinite(pts) || std::abs(pts) > 1e9 ||
-            pixels.size() != inputFrameBytes(pixelCount_, flags))
+        if (!validInputFlags(flags) || !std::isfinite(pts) || std::abs(pts) > 1e9)
             throw HostError("invalid_frame", "Invalid video frame format or size.");
+        return {slot, flags, pts, inputFrameBytes(pixelCount_, flags), {}, {}, 0};
+    }
 
-        const auto copyStart = Clock::now();
-        if (!worker_.copyPixels(slot, pixels))
+    std::span<std::uint8_t> inputBuffer(const InputFrame& frame) {
+        auto target = worker_.inputBuffer(frame.slot, frame.pixelBytes);
+        if (target.empty())
             throw HostError("frame_processing_failed", "Unable to map the second input slot.");
-        return {slot, flags, pts, pixels.size(), copyStart, Clock::now(), epoch()};
+        return target;
+    }
+
+    void admit(Input& input, std::uint32_t slot) {
+        if (!input.frame) input.frame = parseHeader(input, slot);
+        auto& frame = *input.frame;
+        if (input.bytesRead != inputHeaderSize + frame.pixelBytes)
+            throw HostError("invalid_frame", "Invalid video frame format or size.");
+        frame.copyStart = Clock::now();
+        if (input.directPixels.empty()) {
+            const auto data = static_cast<const std::uint8_t*>(input.buffer.data().data());
+            std::memcpy(inputBuffer(frame).data(), data + inputHeaderSize, frame.pixelBytes);
+            frame.copiedAt = Clock::now();
+        } else {
+            frame.direct = true;
+            frame.copiedAt = frame.copyStart;
+            input.directPixels = {};
+        }
+        frame.admitted = epoch();
     }
 
     EncodedFrame encode(const Input& input, std::uint32_t outputSlot, std::uint32_t group,
@@ -287,6 +311,7 @@ public:
                 {"bitstreamRecoveryMs", result.bitstreamRecoveryMs}, {"bitstreamDeliveryMs", result.bitstreamDeliveryMs},
                 {"encodeWaitMs", result.encodeWaitMs}});
             auto& details = output.stages.back().as_object();
+            details["directInput"] = frame.direct;
 #ifdef WEBVFG_HOST_BUFFER_STUDY
             details["inputSlot"] = frame.slot;
             if (input.readChunks) {
@@ -306,7 +331,7 @@ public:
 
     Output configure(const Input& input) {
         const auto buffer = input.buffer.data();
-        if (buffer.size() > 256) throw HostError("invalid_configuration", "Frame configuration is too large.");
+        if (buffer.size() > maxControlSize) throw HostError("invalid_configuration", "Frame configuration is too large.");
         const std::string_view message(static_cast<const char*>(buffer.data()), buffer.size());
         boost::system::error_code parseError;
         const auto data = json::parse(message, parseError, {}, {.max_depth = 8});
@@ -497,12 +522,13 @@ private:
 
     void admit() {
         while (!closedFlag_ && !failing_ && !processingControl_ && !pending_.empty() && !pending_.front()->text) {
-            const auto slot = std::ranges::find(inputSlots_, false);
+            const auto& next = pending_.front();
+            const auto slot = next->frame ? inputSlots_.begin() + next->frame->slot : std::ranges::find(inputSlots_, false);
             if (slot == inputSlots_.end()) return;
             auto input = std::move(pending_.front());
             pending_.pop();
             try {
-                input->frame = processor_.admit(*input, static_cast<std::uint32_t>(slot - inputSlots_.begin()));
+                processor_.admit(*input, static_cast<std::uint32_t>(slot - inputSlots_.begin()));
             } catch (const HostError& error) {
                 return fail(error.code, error.what());
             }
@@ -569,19 +595,47 @@ private:
         readChunk(input);
     }
 
+    void reserveInput(Input& input) {
+        // No earlier message may still need admission or replace the mapping.
+        // The next read cannot begin until this message ends.
+        if (processingControl_ || !pending_.empty()) return;
+        const auto slot = std::ranges::find(inputSlots_, false);
+        if (slot == inputSlots_.end()) return;
+        input.frame = processor_.parseHeader(input, static_cast<std::uint32_t>(slot - inputSlots_.begin()));
+        input.directPixels = processor_.inputBuffer(*input.frame);
+        *slot = true;
+    }
+
+    asio::mutable_buffer nextChunk(Input& input) {
+        if (!input.directPixels.empty()) {
+            const auto remaining = input.directPixels.subspan(input.bytesRead - inputHeaderSize);
+            // A fragmented message can end with an empty FIN. Never read past the slot.
+            if (remaining.empty()) return asio::buffer(&input.overflow, 1);
+            return asio::buffer(remaining.data(), std::min(socketReadChunk, remaining.size()));
+        }
+        auto end = maxPacket;
+        if (input.bytesRead < inputHeaderSize) end = inputHeaderSize;
+        else if (socket_.got_text() && input.bytesRead < maxControlSize) end = maxControlSize;
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        const auto capacity = input.buffer.capacity();
+#endif
+        const auto chunk = input.buffer.prepare(std::min(socketReadChunk, end - input.bytesRead));
+#ifdef WEBVFG_HOST_BUFFER_STUDY
+        inputBufferBytes_ += input.buffer.capacity() - capacity;
+#endif
+        return chunk;
+    }
+
     void readChunk(const std::shared_ptr<Input>& input) {
-        if (input->buffer.size() == maxPacket) return close();
-#ifdef WEBVFG_HOST_BUFFER_STUDY
-        const auto capacity = input->buffer.capacity();
-#endif
-        const auto chunk = input->buffer.prepare(std::min(socketReadChunk, maxPacket - input->buffer.size()));
-#ifdef WEBVFG_HOST_BUFFER_STUDY
-        inputBufferBytes_ += input->buffer.capacity() - capacity;
-#endif
+        if (input->bytesRead == maxPacket) return close();
+        const auto chunk = nextChunk(*input);
         socket_.async_read_some(chunk, [self = shared_from_this(), input](beast::error_code error, std::size_t size) {
             if (self->closedFlag_ || self->failing_) return;
             if (error) return self->close();
-            input->buffer.commit(size);
+            input->bytesRead += size;
+            if (input->directPixels.empty()) input->buffer.commit(size);
+            else if (input->bytesRead > inputHeaderSize + input->directPixels.size())
+                return self->fail("invalid_frame", "Invalid video frame format or size.");
             if (self->traceSocketReads_ && size) {
                 const auto completed = Clock::now();
                 if (input->readChunks++ == 0) input->firstChunk = completed;
@@ -590,12 +644,21 @@ private:
                     input->longestReadGap = std::max(input->longestReadGap, gap);
                     if (gap >= 2 && input->readGaps.size() < 32) {
                         const auto offset = std::chrono::duration<double, std::milli>(completed - input->firstChunk).count();
-                        input->readGaps.emplace_back(json::array{offset, gap, input->buffer.size() - size, input->buffer.size()});
+                        input->readGaps.emplace_back(json::array{offset, gap, input->bytesRead - size, input->bytesRead});
                     }
                 }
                 input->lastChunk = completed;
             }
-            if (!self->socket_.is_message_done()) return self->readChunk(input);
+            if (!self->socket_.is_message_done()) {
+                if (size && input->bytesRead == inputHeaderSize && self->socket_.got_binary()) {
+                    try {
+                        self->reserveInput(*input);
+                    } catch (const HostError& failure) {
+                        return self->fail(failure.code, failure.what());
+                    }
+                }
+                return self->readChunk(input);
+            }
             self->reading_ = false;
             input->received = Clock::now();
             input->arrived = epoch();

@@ -221,6 +221,34 @@ for (const [frame, capabilities, flags, reason] of [
   assert.equal(page.openFrames, 0);
 }
 
+// The single-slot measurement must retain only the latest waiting frame and
+// must still discard an in-flight copy when playback seeks.
+{
+  const player = script.replace('const readbackConcurrency = 2;', 'const readbackConcurrency = 1;');
+  const single = fixture('granted', { player });
+  const { session, connected } = startPage(single);
+  const { upload } = configurePage(single);
+  await connected;
+  single.frame(10);
+  single.frame(11);
+  single.frame(12);
+  assert.equal(single.copies.length, 1);
+  assert.equal(single.openFrames, 2);
+  single.copies[0]();
+  await flush();
+  assert.equal(single.copyTargets[1].buffer, single.copyTargets[0].buffer);
+  single.copies[1]();
+  await flush();
+  assert.deepEqual(uploaded(upload).map(packet => Math.round(timestamp(packet) * 60)), [10, 12]);
+  single.frame(13);
+  single.video.dispatchEvent(new Event('seeking'));
+  single.copies[2]();
+  await flush();
+  assert.equal(uploaded(upload).length, 2);
+  session.stop();
+  assert.equal(single.openFrames, 0);
+}
+
 const page = fixture();
 const { connected } = startPage(page);
 const { upload, output } = configurePage(page);
@@ -388,6 +416,84 @@ assert.equal(qhdCounters.queueDrops, 0);
   assert.equal(JSON.parse(fourK.document.documentElement.dataset.webVfgLastReport).counters.expiredDrops, 1);
 }
 
+// Below the soft watermark a pending ACK alone must not delay a 4K send.
+{
+  const page = fixture('granted', { width: 3840, height: 2160, fps: 30 });
+  const { session, connected } = startPage(page, { longSide: 3840, shortSide: 2160, frameRate: 60 }, 'detailed');
+  const { upload } = configurePage(page);
+  await connected;
+  for (const index of [10, 11]) {
+    page.frame(index);
+    page.copies.at(-1)();
+    await flush();
+    upload.bufferedAmount = 128 * 1024 - 1;
+  }
+  assert.deepEqual(uploaded(upload).map(timestamp), [10 / 30, 11 / 30]);
+  assert.equal(page.report().recent.pendingAdmissions, 2);
+  for (const packet of uploaded(upload)) upload.receive({ accepted: timestamp(packet) });
+  assert.equal(page.report().recent.pendingAdmissions, 0);
+  assert.equal(page.openFrames, 0);
+  session.stop();
+}
+
+// Hold ACKs until the uplink credit is exhausted. Only the newest unread frame survives.
+{
+  const page = fixture('granted', { fps: 30 });
+  const { session, connected } = startPage(page);
+  const { upload } = configurePage(page);
+  await connected;
+  for (let index = 10; index < 14; index++) {
+    page.frame(index);
+    page.copies.at(-1)();
+    await flush();
+  }
+  for (let index = 14; index < 24; index++) page.frame(index);
+  assert.equal(page.copies.length, 4);
+  assert.equal(page.openFrames, 1);
+  upload.receive({ accepted: 10 / 30 });
+  assert.equal(page.copies.length, 5);
+  page.copies.at(-1)();
+  await flush();
+  assert.deepEqual(uploaded(upload).map(timestamp), [10, 11, 12, 13, 23].map(index => index / 30));
+  page.frame(24);
+  page.video.dispatchEvent(new Event('seeking'));
+  assert.equal(page.openFrames, 0);
+  upload.receive({ accepted: 11 / 30 });
+  assert.equal(page.copies.length, 5);
+  session.stop();
+}
+
+// A quiet socket has no drain event. Retry without a new source callback, and expire stale frames.
+{
+  const page = fixture('granted', { fps: 30 });
+  const { session, connected } = startPage(page);
+  const { upload } = configurePage(page);
+  await connected;
+  upload.bufferedAmount = 100;
+  page.frame(10);
+  page.advance(4);
+  page.timeout();
+  assert.equal(page.copies.length, 0);
+  upload.bufferedAmount = 0;
+  page.advance(4);
+  page.timeout();
+  assert.equal(page.copies.length, 1);
+  page.copies[0]();
+  await flush();
+  assert.deepEqual(uploaded(upload).map(timestamp), [10 / 30]);
+  upload.bufferedAmount = 100;
+  page.frame(11);
+  page.advance(41);
+  page.timeout();
+  assert.equal(page.openFrames, 0);
+  assert.equal(page.copies.length, 1);
+  page.frame(13);
+  assert.equal(page.openFrames, 1);
+  upload.onclose({ code: 1006 });
+  assert.equal(page.openFrames, 0);
+  session.stop();
+}
+
 const slow = fixture('granted', { fps: 30, slowMse: true });
 const slowSession = startPage(slow, undefined, 'detailed');
 const slowSockets = configurePage(slow);
@@ -395,7 +501,7 @@ await slowSession.connected;
 await flush();
 const stalledBuffer = slow.sourceBuffer;
 stalledBuffer.finish();
-for (let index = 10; index < 20; index++) {
+for (let index = 10; index < 18; index++) {
   slow.frame(index);
   slow.copyTargets.at(-1).fill(index);
   slow.copies.at(-1)();
@@ -406,9 +512,18 @@ for (let index = 10; index < 20; index++) {
     slowSockets.output.receive(fragmentFor(packet, index * 3000, index));
   }
 }
+slow.frame(18);
+slow.frame(19);
+assert.equal(slow.copies.length, 8);
+assert.equal(slow.openFrames, 1);
 assert.equal(uploaded(slowSockets.upload).length, 8);
 assert.deepEqual(stalledBuffer.appended, [undefined, 10]);
 stalledBuffer.finish();
+assert.equal(slow.copies.length, 9);
+slow.copyTargets.at(-1).fill(19);
+slow.copies.at(-1)();
+await flush();
+assert.equal(slow.openFrames, 0);
 assert.equal(Math.round(timestamp(uploaded(slowSockets.upload).at(-1)) * 30), 19);
 assert.deepEqual([...new Uint8Array(uploaded(slowSockets.upload).at(-1), 12)], Array(24).fill(19));
 // One dropped input between frames 17 and 19, with stable cadence and matching scene.
@@ -427,7 +542,7 @@ assert.equal(slow.report().recent.counts.received, 0);
 assert.deepEqual(slow.report().profile.blocking, {});
 
 for (let index = 20; index < 30; index++) slow.frame(index);
-assert.equal(slow.copies.length, 11);
+assert.equal(slow.copies.length, 10);
 assert.equal(slow.openFrames, 1);
 const obsoleteCopy = slow.copies.at(-1);
 slow.video.videoWidth = 6;
@@ -1186,9 +1301,11 @@ for (const mode of ['compact', 'detailed']) {
   const stats = profile.blocking.socketBackpressureDrops;
   assert.equal(stats.expired, 1);
   assert.ok(stats.maxMs >= 50 && stats.totalMs === stats.maxMs);
+  assert.equal(page.copies.length, 2);
+  assert.equal(page.openFrames, 1);
   session.stop();
-  page.copies[2]();
   await flush();
+  assert.equal(page.openFrames, 0);
 }
 
 // An approval for a specific cadence must not survive new limits or a sample reset.

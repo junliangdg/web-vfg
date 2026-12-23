@@ -1566,9 +1566,13 @@
       for (const ready of [...readbacks]) if (ready.complete) releaseReadback(ready);
     }
 
-    function expired(now) {
+    function remainingAge(now) {
       const limit = width * height >= 3840 * 2160 ? 90 : Math.min(40, (frameInterval() || 1000 / 60) * 1.5);
-      return performance.now() - now > limit;
+      return limit - (performance.now() - now);
+    }
+
+    function expired(now) {
+      return remainingAge(now) < 0;
     }
 
     function deferReadback() {
@@ -1578,12 +1582,18 @@
       return interval >= 31 && interval <= 36;
     }
 
-    function retryReadback() {
+    function retryReadback(delay = 1) {
       if (readbackRetry !== undefined) return;
       readbackRetry = setTimeout(() => {
         readbackRetry = undefined;
         drainCapture();
-      }, 1);
+      }, delay);
+    }
+
+    function waitForCredit(reason, remaining) {
+      // ACK and updateend wake the queue. WebSocket has no bufferedAmount drain event.
+      const expiry = Math.max(1, Math.floor(remaining) + 1);
+      retryReadback(reason === 'socketBackpressureDrops' ? Math.min(4, expiry) : expiry);
     }
 
     function deferPack(ready, backlog) {
@@ -1650,11 +1660,16 @@
         }
       }
       if (!active || !readWaiting || !waitingInput || readbacks.length >= readbackConcurrency) return;
-      if (waitingInput.readbackUntil > performance.now() && deferReadback()) return retryReadback();
       clearTimeout(readbackRetry);
       readbackRetry = undefined;
       const { frame, now, metadata, wrapped, segment } = waitingInput;
-      const tooOld = expired(now);
+      const remaining = remainingAge(now);
+      const tooOld = remaining < 0;
+      if (!tooOld) {
+        const blocked = sendBlock();
+        if (blocked) return waitForCredit(blocked, remaining);
+        if (waitingInput.readbackUntil > performance.now() && deferReadback()) return retryReadback();
+      }
       finishBlock(waitingInput, tooOld);
       waitingInput = undefined;
       if (tooOld) {
@@ -1718,7 +1733,7 @@
         if (video.mediaKeys) stop(t('sourceProtectedStop'));
         return;
       }
-      const blocked = readbacks.length >= readbackConcurrency ? 'copyBusyDrops' : undefined;
+      const blocked = readbacks.length >= readbackConcurrency ? 'copyBusyDrops' : sendBlock();
       const waitToRead = !blocked && !retained && deferReadback();
       if (waitingInput) {
         countCaptureDrop(waitingInput.blocked);
@@ -1731,6 +1746,8 @@
         if (waitToRead) {
           counters.uplinkReadbackWaits++;
           retryReadback();
+        } else if (blocked !== 'copyBusyDrops') {
+          waitForCredit(blocked, remainingAge(now));
         }
         counters.bufferedFrames++;
         return;

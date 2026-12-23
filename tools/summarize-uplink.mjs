@@ -326,6 +326,7 @@ async function runStats(dir) {
   }));
   return {
     dir, transport: finish.report.transport, sourceFps, size: finish.size,
+    readbackSlots: run.readbackSlots, testUpload: run.testUpload,
     targetLeadMs: run.leadOverride ?? finish.report.media.targetLeadMs,
     startupLeadMs: finish.report.media.startupLeadMs,
     captureCounters: delta, stageFps, outputFps, inputFormats, recent: finish.report.recent, epochBlocking: profile.blocking,
@@ -379,6 +380,7 @@ async function runStats(dir) {
       captureToHost: tail(transport.map(row => row.captureToBackendMs)),
       socketToHost: tail(transport.map(row => row.socketToBackendMs)),
       hostInputQueue: tail(sends.map(row => row[3])),
+      workerUploadSubmit: tail(sends.map(row => row[4])),
       hostGroupWork: tail(transport.map(row => row.nativeMs)),
       groupEncodeSpans: tail(transport.map(row => row.encodeMs?.reduce((sum, ms) => sum + ms, 0))),
       vfg: tail(sends.map(row => row[2])),

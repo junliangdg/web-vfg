@@ -77,12 +77,15 @@ for (let i = report.warmup; i < report.groups.length; i++) {
   const unknown = previous - t.write - empty - pending;
   assert.ok(unknown >= -0.01 && g.messageAt >= previous && upload);
   const sending = report.groups[lowerBound(report.groups, group => group.sendReturned > t.write)];
+  // ACKs always run on the sender loop, even with a separate video receiver.
+  const ackReturn = g.ackAt - t.admitted;
+  const ackSendOverlap = sendOverlapMs(t.admitted, g.ackAt);
   groups.push({ group: i+1, ack: g.ackMs, prepare: g.sendAt - g.preparation,
     sendCall: g.sendReturned - g.sendAt, beforeWrite: g.writeCall - g.sendAt,
     toFirst: t.first - g.writeCall, readSpan: t.received - t.first, maxReadGap: host.read.maxChunkGapMs,
     submitToCallback: g.writeCallback - g.writeCall, submitToTcpOut: upload.end - g.writeCall,
-    admission: t.admitted - t.received, ackReturn: g.ackAt - t.admitted,
-    ackSendOverlap: sendOverlapMs(t.admitted, g.ackAt), sendToWrite: t.write - g.sendAt,
+    admission: t.admitted - t.received, sendToAdmission: t.admitted - g.sendAt,
+    ackReturn, ackSendOverlap, ackOutsideSend: ackReturn - ackSendOverlap, sendToWrite: t.write - g.sendAt,
     sendRemainingAtWrite: sending && sending.sendAt <= t.write ? sending.sendReturned - t.write : 0,
     reply: g.replyMs, queue: t.write - t.muxed, write: t.done - t.write,
     firstData: reads[first][0] - t.write, lastData: previous - t.write, longest,
@@ -93,10 +96,18 @@ const byAck = groups.toSorted((a, b) => a.ack - b.ack);
 const byReply = groups.toSorted((a, b) => b.reply - a.reply);
 const stats = Object.fromEntries(Object.keys(groups[0]).slice(1).map(key => [key,
   [.5,.95,.99,1].map(p => quantile(groups.map(s => s[key]),p))]));
-const result = { separateReceiver: Boolean(report.separateReceiver), samples: samples.length,
+const firstBacklog = report.hostTrace.findIndex(row => row.hostOutputQueueDepth >= 2) + 1;
+const slowAcks = groups.filter(g => g.ack > 33);
+const slowReplies = groups.filter(g => g.reply > 40);
+const tails = { firstBacklog: firstBacklog || null, ackOver33: slowAcks.length,
+  ackOverlapOver10: slowAcks.filter(g => g.ackSendOverlap > 10).length,
+  replyOver40: slowReplies.length, replyWriteOver10: slowReplies.filter(g => g.write > 10).length,
+  replyWindowOver10: slowReplies.filter(g => g.rwin > 10).length,
+  replyAfterBacklog: firstBacklog ? slowReplies.filter(g => g.group > firstBacklog).length : null };
+const result = { separateReceiver: Boolean(report.separateReceiver), samples: samples.length, tails,
   periodMs: [.5,.95,.99,1].map(p => quantile(gaps,p)), stats,
   ackP95: byAck[Math.ceil(byAck.length * .95)-1], slowAck: byAck.slice(-5), slowReply: byReply.slice(0,5), groups };
 await writeFile(join(directory, 'transport.json'), JSON.stringify(result, null, 2));
-console.log(JSON.stringify({ period: result.periodMs, ackP95: result.ackP95, slowReply: byReply[0],
+console.log(JSON.stringify({ period: result.periodMs, tails, ackP95: result.ackP95, slowReply: byReply[0],
   p95: Object.fromEntries(Object.entries(stats).map(([key, values]) => [key, values[1]])) },
   (_,value) => typeof value === 'number' ? +value.toFixed(3) : value));

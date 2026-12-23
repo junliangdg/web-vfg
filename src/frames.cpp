@@ -69,7 +69,18 @@ private:
 #endif
 
 void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappingName) {
-    CudaFramePipeline pipeline(options);
+    const auto slotBytes = sharedInputSlotBytes(options.inputWidth, options.inputHeight);
+    platform::SharedFrameMemory shared(mappingName, sharedInputSlots * slotBytes);
+    std::span inputMapping(shared.data(), sharedInputSlots * slotBytes);
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+    const auto testUpload = platform::environmentPath("WEBVFG_TEST_UPLOAD");
+    if (testUpload == "staged") inputMapping = {};
+#endif
+    CudaFramePipeline pipeline(options, inputMapping);
+    const bool direct = pipeline.usesRegisteredInput();
+#ifdef WEBVFG_HEVC_PIXEL_CHECK
+    if (testUpload == "registered" && !direct) throw std::runtime_error("CUDA input registration failed.");
+#endif
 #ifdef WEBVFG_FRAME_STAGE_CHECK
     FrameStageLog stageLog;
     const bool measureStages = stageLog.enabled();
@@ -86,8 +97,6 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         referenceFrames = 32;
     }
 #endif
-    const auto slotBytes = sharedInputSlotBytes(options.inputWidth, options.inputHeight);
-    platform::SharedFrameMemory shared(mappingName, sharedInputSlots * slotBytes);
     const auto outputName = mappingName + "-HEVC";
     platform::SharedFrameMemory bitstream(outputName, sharedOutputSlots * sharedOutputSlotBytes);
     std::array<std::uint32_t, 3> outputSize{frameIpcSignature, options.inputWidth, options.inputHeight};
@@ -109,9 +118,8 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         const bool measure = (flags & frameProfileFlag) != 0 || measureStages;
         pipeline.upload(inputPixels, flags, measure);
         const auto uploadMs = measure ? milliseconds(vfgAt) : -1.0f;
-        // The in-flight upload reads only Worker-owned staging memory.
         FrameNotice consumed{FrameNoticeKind::inputConsumed, request.group, slot};
-        if (!send(out, &consumed, sizeof(consumed))) return;
+        if (!direct && !send(out, &consumed, sizeof(consumed))) return;
         const auto pair = pipeline.generate(flags);
         const float vfgMs = milliseconds(vfgAt);
         const uint32_t count = pair == FramePair::midpointAndAnchor ? 2 : 1;
@@ -125,6 +133,9 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         for (uint32_t index = 0; index < count; ++index) {
             const auto encodeAt = Clock::now();
             pipeline.convert(count == 2 && index == 0);
+            // convert waits for the first NV12 output on the upload stream. The DMA
+            // has finished reading this slot, even for an anchor-only group.
+            if (direct && index == 0 && !send(out, &consumed, sizeof(consumed))) return;
 #ifdef WEBVFG_HEVC_PIXEL_CHECK
             if (referenceFrames) {
                 pipeline.writeReference(reference);

@@ -167,13 +167,14 @@ struct CudaFramePipeline::State {
         // NVENC must unregister its input before the CUDA allocation is released.
         encoder.reset();
         if (vfg.stream) vfg.api.sync(vfg.stream);
+        if (registeredInput) unregisterHost(registeredInput);
         for (auto* event : events) if (event) vfg.eventDestroy(event);
         if (colorModule) unloadModule(colorModule);
         if (nv12) freePitch(nv12);
         if (staging) freeStaging(staging);
     }
 
-    void initialize(const NvidiaOptions& options) {
+    void initialize(const NvidiaOptions& options, std::span<std::byte> sharedInput) {
         vfg.initializeEffect(0, options);
         const auto currentContext = driver.symbol<int (*)(CudaContext**)>("cuCtxGetCurrent");
         const auto streamContext = driver.symbol<int (*)(CudaStream*, CudaContext**)>("cuStreamGetCtx");
@@ -203,8 +204,16 @@ struct CudaFramePipeline::State {
         copyAsync = cuda.symbol<decltype(copyAsync)>("cudaMemcpyAsync");
         syncEvent = cuda.symbol<decltype(syncEvent)>("cudaEventSynchronize");
         const auto eventCreate = cuda.symbol<int (*)(CudaEvent**)>("cudaEventCreate");
-        // The common YUV path needs only 1.5 bytes per pixel. A session grows once if it receives RGBA.
-        allocateUpload(inputFrameBytes(size_t(width) * height, nv12Input));
+        // Register the whole mapping once. Adjacent slots can share a page boundary.
+        const auto registerHost = cuda.symbol<int (*)(void*, size_t, unsigned)>("cudaHostRegister");
+        unregisterHost = cuda.symbol<decltype(unregisterHost)>("cudaHostUnregister");
+        if (!sharedInput.empty() && registerHost(sharedInput.data(), sharedInput.size(), 0) == 0) {
+            registeredInput = sharedInput.data();
+        } else {
+            // Page locking can fail under memory pressure. Retain the smaller staging path.
+            if (!sharedInput.empty()) cuda.symbol<int (*)()>("cudaGetLastError")();
+            allocateUpload(inputFrameBytes(size_t(width) * height, nv12Input));
+        }
 #ifdef WEBVFG_FRAME_STAGE_CHECK
         for (auto& event : events) checkCuda(eventCreate(&event), "Create CUDA timing event");
 #else
@@ -249,6 +258,7 @@ struct CudaFramePipeline::State {
     CudaModule* colorModule{};
     CudaFunction *toRgba{}, *toNv12{};
     void* staging{};
+    void* registeredInput{};
     std::uintptr_t nv12{};
     size_t nv12Pitch{};
     size_t inputCapacity{};
@@ -264,6 +274,7 @@ struct CudaFramePipeline::State {
     int (*freePitch)(std::uintptr_t){};
     int (*hostAllocate)(void**, size_t, unsigned){};
     int (*freeStaging)(void*){};
+    int (*unregisterHost)(void*){};
     int (*copy2DAsync)(void*, size_t, const void*, size_t, size_t, size_t, int, CudaStream*){};
     int (*copyAsync)(void*, const void*, size_t, int, CudaStream*){};
     int (*syncEvent)(CudaEvent*){};
@@ -271,10 +282,13 @@ struct CudaFramePipeline::State {
                   unsigned, CudaStream*, void**, void**){};
 };
 
-CudaFramePipeline::CudaFramePipeline(const NvidiaOptions& options) : state_(std::make_unique<State>(options)) {
-    state_->initialize(options);
+CudaFramePipeline::CudaFramePipeline(const NvidiaOptions& options, std::span<std::byte> sharedInput)
+    : state_(std::make_unique<State>(options)) {
+    state_->initialize(options, sharedInput);
 }
 CudaFramePipeline::~CudaFramePipeline() = default;
+
+bool CudaFramePipeline::usesRegisteredInput() const { return state_->registeredInput != nullptr; }
 
 std::vector<std::byte> CudaFramePipeline::sequence() {
     return state_->encoder->sequence();
@@ -292,19 +306,22 @@ void CudaFramePipeline::upload(const void* pixels, unsigned flags, bool measure)
     s.vfg.inferenceRecorded = false;
     s.timings = {};
     const auto bytes = inputFrameBytes(size_t(s.width) * s.height, flags);
-    if (bytes > s.inputCapacity) s.allocateUpload(bytes);
-    std::memcpy(s.staging, pixels, bytes);
+    if (!s.registeredInput) {
+        if (bytes > s.inputCapacity) s.allocateUpload(bytes);
+        std::memcpy(s.staging, pixels, bytes);
+        pixels = s.staging;
+    }
     if (s.measureStages()) s.mark(0);
     constexpr int hostToDevice = 1;
     if (flags & yuvInput) {
         // The previous NVENC map is closed. Read packed YUV before the same stream overwrites
         // this surface with pitched NV12. The registered surface stays allocated for the session.
-        checkCuda(s.copyAsync(reinterpret_cast<void*>(s.nv12), s.staging, bytes, hostToDevice, s.vfg.stream),
+        checkCuda(s.copyAsync(reinterpret_cast<void*>(s.nv12), pixels, bytes, hostToDevice, s.vfg.stream),
                   "Upload packed YUV on CUDA stream");
     } else {
         const auto& next = *s.vfg.inputs[1 - s.current];
         const auto rowBytes = size_t(s.width) * 4;
-        checkCuda(s.copy2DAsync(next.pixels, next.pitch, s.staging, rowBytes, rowBytes, s.height, hostToDevice,
+        checkCuda(s.copy2DAsync(next.pixels, next.pitch, pixels, rowBytes, rowBytes, s.height, hostToDevice,
                                s.vfg.stream), "Upload RGBA to the next VFG image");
     }
     if (s.measureStages()) s.mark(1);
