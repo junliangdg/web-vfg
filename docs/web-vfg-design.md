@@ -31,7 +31,7 @@
 | [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 优先从 CUDA 注册的共享输入槽直接上传像素，注册失败时使用私有页锁定缓冲。在同一 CUDA 主上下文和 VFG 流上按[输入色彩位](frame-pipeline.md)转色、调用 NVIDIA Maxine VFG，输出全范围 BT.709 NV12。连续输入仅编码中间帧，画面间断时重置帧对，仅在[已确认连续的 4K60 短缺口](frame-pipeline.md#短缺口后的-hevc-参考延续)后允许延续参考，其他断点下次编码强制 IDR。单个 NVENC 会话使用同一上下文同步编码，将无损 HEVC 码流写入共享输出槽。 |
 | [网页回显](../chrome-extension/frame-player.js) | 所有合格尺寸统一使用[生成轨](frame-pipeline.md#回显选择与恢复)。本地保留原帧或归一化快照，VideoDecoder 解码插帧，按媒体时间交替写入 MediaStreamTrackGenerator。独立静音视频显示增强画面，原元素保留音频、控件和媒体时钟。 |
 
-GPU 频率由驱动管理。旧版保存的 GPU Boost 偏好在升级后忽略。CUDA、VFG 或编码失败时结束该会话并恢复原视频。[帧处理与同步](frame-pipeline.md#vfg-等待诊断与优化约束)
+Worker 按补齐后的输入像素数选择 VFG 质量。达到 3840 × 2160 像素时用 Low 降低推理耗时，其余用 Medium。横竖屏和各帧率采用相同门槛。降档会改变插帧细节，原帧仍由页面直接写轨。GPU 频率由驱动管理。旧版保存的 GPU Boost 偏好在升级后忽略。CUDA、VFG 或编码失败时结束该会话并恢复原视频。[帧处理与同步](frame-pipeline.md#vfg-等待诊断与优化约束)
 
 无损指 HEVC 往返保持编码输入的 NV12 像素值。取帧格式转换、VFG 生成和 RGB 到 NV12 转换属于编码之前的处理。
 

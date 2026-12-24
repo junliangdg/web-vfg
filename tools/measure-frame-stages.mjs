@@ -14,12 +14,18 @@ import { nativeFixture } from './native-host-fixture.mjs';
 
 const [hostFile, inputFile, output, lines, groupLimit = '360', ffmpeg] = process.argv.slice(2);
 const height = Number(lines), width = height === 1440 ? 2560 : 3840;
-const period = 1000 / 30, warmup = 30, count = Number(groupLimit), total = count, frameSize = width * height * 3 / 2;
+const fps = Number(process.env.WEBVFG_REPLAY_FPS ?? 30);
+assert.ok(fps === 30 || fps === 60, 'WEBVFG_REPLAY_FPS must be 30 or 60');
+const period = 1000 / fps, warmup = 30, count = Number(groupLimit), total = count, frameSize = width * height * 3 / 2;
 const minIntervalMs = Number(process.env.WEBVFG_REPLAY_MIN_INTERVAL_MS ?? period / 2);
 assert.ok(minIntervalMs >= period / 2 && minIntervalMs <= period, 'Expected a catch-up interval of half to one frame');
 assert.ok(hostFile && inputFile && output && [1440, 2160].includes(height) && Number.isSafeInteger(count) && count > warmup,
   'Usage: node tools/measure-frame-stages.mjs HOST INPUT.nv12 NEW_REPORT_DIR 1440|2160 [groups [ffmpeg-for-pixel-check]]');
 const tcpModule = process.env.WEBVFG_REPLAY_TCP;
+// Native masking keeps a 12 MiB send below one 60 Hz period. TCP tracing needs Undici sockets.
+const wsPath = process.env.WEBVFG_REPLAY_WS;
+assert.ok(!wsPath || !tcpModule, 'WEBVFG_REPLAY_WS is incompatible with Undici TCP tracing');
+const UploadSocket = wsPath ? createRequire(import.meta.url)(resolve(wsPath)) : WebSocket;
 assert.ok(!tcpModule || count % 12 === 0, 'TCP tracing needs complete batches of 12 Host records');
 const input = await readFile(inputFile);
 assert.ok(input.length >= frameSize && input.length % frameSize === 0);
@@ -72,7 +78,7 @@ try {
   const session = await rpc('start', { width, height });
   assert.ok(!session.error && !session.busy, JSON.stringify(session));
   if (tcp) connected.subscribe(remember);
-  up = socket(session.port, 'frames', session.directTicket);
+  up = socket(session.port, 'frames', session.directTicket, UploadSocket);
   await event(up, 'open');
   if (separateReceiver) {
     receiver = new Worker(new URL('./replay-downlink.mjs', import.meta.url), { workerData: {
@@ -158,7 +164,7 @@ try {
     const pictures = received ? 2 : 1, duration = packet.getUint32(52, true);
     assert.equal(packet.getUint32(32, true), pictures - 1);
     assert.equal(packet.getUint32(48, true), tick);
-    if (received) assert.equal(duration, 1500);
+    assert.equal(duration, received ? 90000 / (2 * fps) : 1500);
     tick += pictures * duration;
     group.replyMs = receivedAt - group.sent;
     group.notifyMs = notified - receivedAt;
@@ -190,7 +196,7 @@ try {
     const start = (i % inputFrames) * frameSize;
     const preparation = tcp ? nowMs() : undefined;
     const packet = reuseInput ? inputPool[i % inputPool.length] : Buffer.allocUnsafe(12 + frameSize);
-    const pts = i / 30;
+    const pts = i / fps;
     packet.writeUInt32LE(i === 0 ? 3 : 2);
     packet.writeDoubleLE(pts, 4);
     input.copy(packet, 12, start, start + frameSize);
@@ -201,7 +207,7 @@ try {
     up.send(packet);
     if (tcp) groups[i].sendReturned = nowMs();
     groups[i].sendMs = performance.now() - sent;
-    // With a tighter catch-up limit, keep the 30 Hz target anchored across late timers.
+    // With a tighter catch-up limit, keep the target anchored across late timers.
     const target = minIntervalMs > period / 2 ? origin + (i + 1) * period : due + period;
     due = Math.max(target, sent + minIntervalMs);
   }
@@ -281,9 +287,9 @@ try {
     }
     pixels = { pictures: 32, bytes: reference.length, hashes };
   }
-  report = { width, height, fps: 30, sentFps, minIntervalMs, cadence, inputFrames, sha256: createHash('sha256').update(input).digest('hex'),
+  report = { width, height, fps, sentFps, minIntervalMs, cadence, inputFrames, sha256: createHash('sha256').update(input).digest('hex'),
     warmup, steadyFrom, steadyUntil, accepted: count, received: count, pictures: count - 1, drainGroups: 0,
-    stages, groups, hostTrace, pixels, reuseInput, separateReceiver, pageCredits, largeWindow, gcEvents };
+    stages, groups, hostTrace, pixels, reuseInput, separateReceiver, pageCredits, largeWindow, uploadClient: wsPath ? 'ws' : 'undici', gcEvents };
 } finally {
   if (tcpStarted) tcp.finish();
   if (tcp) connected.unsubscribe(remember);

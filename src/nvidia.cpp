@@ -30,6 +30,7 @@ struct CudaStream;
 struct CudaEvent;
 constexpr int nvRgba = 6;
 constexpr int nvU8 = 1;
+constexpr unsigned qualityLow = 0;
 constexpr unsigned qualityMedium = 1;
 constexpr unsigned nvInterleaved = 0;
 constexpr unsigned nvCuda = 1;
@@ -111,7 +112,9 @@ struct Vfg {
         api.check(api.setStream(effect, "CudaStream", stream), "Bind NVIDIA effect stream");
         api.check(api.setU32(effect, "InputWidth", width), "Set VFG input width");
         api.check(api.setU32(effect, "InputHeight", height), "Set VFG input height");
-        api.check(api.setU32(effect, "Mode", qualityMedium), "Set VFG quality");
+        // Prewarm and cold start both know the padded dimensions before the first frame arrives.
+        const auto quality = width * height >= 3840U * 2160U ? qualityLow : qualityMedium;
+        api.check(api.setU32(effect, "Mode", quality), "Set VFG quality");
         api.check(api.load(effect), "Load NVIDIA VFG model");
         api.check(api.setU32(effect, "FrameMultiplier", 2), "Set VFG multiplier");
         for (auto& image : inputs) allocate(image, width, height);

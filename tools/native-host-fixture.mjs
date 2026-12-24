@@ -6,8 +6,8 @@ import { resolve } from 'node:path';
 
 const origin = 'http://127.0.0.1:18819';
 
-export function socket(port, path, ticket) {
-  const instance = new WebSocket(`ws://127.0.0.1:${port}/${path}?ticket=${ticket}`, { headers: { Origin: origin } });
+export function socket(port, path, ticket, Socket = WebSocket) {
+  const instance = new Socket(`ws://127.0.0.1:${port}/${path}?ticket=${ticket}`, { headers: { Origin: origin } });
   instance.binaryType = 'arraybuffer';
   return instance;
 }

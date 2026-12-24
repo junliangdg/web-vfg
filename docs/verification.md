@@ -834,6 +834,35 @@ node tools/summarize-uplink.mjs build/direct-2 build/direct-1
 
 本次开发版配置与 Release 构建、MVP 和帧链路回归通过，包含单槽保留最新等待帧、共享缓冲复用和 seek 丢弃旧读回。另以 `WEBVFG_PACKAGE=ON` 构建 Release Worker，核对二进制中包含注册和注销函数名，且不含 `WEBVFG_TEST_UPLOAD`。两种上传均通过合成 NV12/RGBA 切换、24 组颜色、无损往返、前后跳转、排队重配、4K 停读 750 ms、分别断开上下行及重连。计时版直传在 800×450 释放第二槽视图并重用四次。1440p、4K 每档前 32 张含插值的编码前后 NV12 一致，直传与暂存逐张哈希相同。未人为制造系统资源不足，验证的是强制暂存。实播只做必要的三轮，未做外站、多显卡或长时间测试。
 
+## 4K60 Worker 耗时对照
+
+用同一段 3840×2160 60 FPS BT.709 NV12 逐帧通过双 WebSocket 回放。固定显卡、驱动和接收方式，预热 30 组后交错 A/B/B/A，分开测上传、输入转色、VFG、输出转色 CUDA 事件及 NVENC 锁流、复制、整组墙钟。要求改动阶段耗时可重复下降，复核整组分位数、超周期比例、发送速率、ACK、回包尾部和码量。每轮 N 组须按序接纳并返回 N 组、N−1 张插帧，连续组每张 750 tick。单独核对前 32 张编码前后逐字节相同。同模型转色须与基线相同，降档另评估像素变化和适用范围。保留默认 30 FPS 回归。离线回放不覆盖 Chrome 读回竞争、丢采与实显。
+
+2026-12-24，[交错回放和画质结果](frame-pipeline-experiments.md#4k60-worker-分段与-vfg-选档)记录了两档 60 FPS 的 6240/6240 组接纳、完整回包、超周期计数和整卡采样。默认和计时版 Release 构建通过。运行 `node tools/check-mvp-policy.mjs`、`node tools/check-frame-pipeline.mjs`、`node tools/check-frame-input.mjs` 和 `node tools/check-worker-session.mjs HOST [1440p.nv12 2160p.nv12]`（合成和样片各一次）通过。含握手与授权、分片、ACK、IDR、慢下行、前后跳转、重配、任一路断线、进程退出和重启。未测真实 Chrome 的原视频恢复和实显，未覆盖其他 GPU 和驱动。
+
+默认 Release 在 `check-native-colors.mjs` 普通和 `--midpoint` 两轮颜色最大误差均为 0。FFmpeg 解码前 32 张与编码前逐字节相同，注册直传 4K60 共 398131200 字节、1440p60 共 176947200 字节。相同 4K 输入改用暂存和默认 30 FPS 后与直传的 32 张哈希相同。报告在 `build/host60/` 的 colors、colorsQ、pxB、pxQB、pxStaged。跨版本比较哈希应固定 VFG 档位，旧 Medium 结果不作为 Low 的逐字节参照。
+
+最终仅对 4K 启用 Low 后重新构建，反序 4K60 复测 2400/2400 组，Worker 整组 P95 从 13.62 降到 11.69 ms，完整回包 P95 从 28.40 降到 25.60 ms。pxU、pxQU 均通过 32 张无损往返，分别逐帧匹配 pxB 的 4K Low 和 pxQA 的 1440p Medium。重跑两档跨模型重配、慢下行、跳转、断线和重启、页面流水线及策略回归通过。
+
+### 复现 60 FPS 离线回放
+
+按[当前离线复测](#当前离线复测)分别准备基线和候选计时版。工具默认仍用 30 FPS 和 Node 内置 WebSocket。本机内置上行同步发送 4K NV12 的 P50 为 18.75 ms，只达到 47.93 FPS。以下仅对离线发送端使用带原生掩码的 ws。与依赖 Undici 的 `WEBVFG_REPLAY_TCP` 分开运行。以报告的 `sentFps` 核对实际节奏。每轮更换报告目录。
+
+```powershell
+$report = 'build/worker60-recheck'
+npm install --prefix $report --ignore-scripts --no-audit --no-fund ws@8.23.4 bufferutil@4.3.0
+& $ffmpeg -v error -ss 75 -i build/4K60FPS.mp4 -an -frames:v 120 -pix_fmt nv12 -f rawvideo "$report/scene.nv12"
+$env:WEBVFG_REPLAY_WS = "$report/node_modules/ws"
+$env:WEBVFG_REPLAY_FPS = '60'
+$env:WEBVFG_REPLAY_MIN_INTERVAL_MS = '9'
+$env:WEBVFG_REPLAY_REUSE_INPUT = '1'
+$env:WEBVFG_REPLAY_SEPARATE_RECEIVER = '1'
+$env:WEBVFG_REPLAY_PAGE_CREDITS = '1'
+$env:WEBVFG_TEST_UPLOAD = 'registered'
+node tools/measure-frame-stages.mjs $bench "$report/scene.nv12" "$report/run1" 2160 960
+Remove-Item Env:WEBVFG_REPLAY_WS,Env:WEBVFG_REPLAY_FPS,Env:WEBVFG_REPLAY_MIN_INTERVAL_MS,Env:WEBVFG_REPLAY_REUSE_INPUT,Env:WEBVFG_REPLAY_SEPARATE_RECEIVER,Env:WEBVFG_REPLAY_PAGE_CREDITS,Env:WEBVFG_TEST_UPLOAD
+```
+
 ## CUDA 生产链路验收
 
 开发、分阶段计时及发行版均使用同一套 CUDA 帧处理。检查 Worker 导入表、离线包内容、无 NVRTC 运行库的启动、无 D3D / DXGI 和 Boost 模块依赖、旧偏好兼容及 Unicode 目录启动。普通构建关闭分阶段日志，打包构建还关闭编码前像素导出。转色源文件修改后应重新生成 PTX。
