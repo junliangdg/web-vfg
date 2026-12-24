@@ -887,7 +887,7 @@
   },
   "statsDisplayLatency": { "message": "Capture → expected display" },
   "statsDownload": { "message": "Download" },
-  "statsEncode": { "message": "Convert + encode" },
+  "statsEncode": { "message": "Conversion to encode completion" },
   "statsEnhanced": { "message": "Enhanced video" },
   "statsFrames": {
     "message": "$value$ frames",
@@ -901,8 +901,8 @@
       "value": { "content": "$1" }
     }
   },
-  "statsHostInput": { "message": "Input queue" },
-  "statsHostOutput": { "message": "Output queue" },
+  "statsHostInput": { "message": "Admission wait" },
+  "statsHostOutput": { "message": "Send queue" },
   "statsOneFrame": {
     "message": "$value$ frame",
     "placeholders": {
@@ -984,8 +984,8 @@
   "statsTrackWritten": { "message": "Track writes $value$", "placeholders": { "value": { "content": "$1" } } },
   "statsTrackMisses": { "message": "Missed midpoints $value$", "placeholders": { "value": { "content": "$1" } } },
   "statsTrackTarget": { "message": "Target delay $value$ ms", "placeholders": { "value": { "content": "$1" } } },
-  "statsTrackWrite": { "message": "Reply to track write" },
-  "statsAfterWrite": { "message": "Write to estimated display" },
+  "statsTrackWrite": { "message": "Reply → source write done" },
+  "statsAfterWrite": { "message": "Submit → expected display" },
   "statsCompositor": {
     "message": "Compositor submissions $value$",
     "placeholders": {
@@ -1012,19 +1012,20 @@
       "value": { "content": "$1" }
     }
   },
-  "statsSparseNote": { "message": "* <20 samples" },
+  "statsLatencyLegend": { "message": "(n) samples · — no samples · ≈ clock estimate · * fewer than 20" },
+  "statsLatencyPercentiles": { "message": "Each P95 is calculated separately." },
   "statsUpload": { "message": "Upload" },
-  "statsVfg": { "message": "GPU upload + VFG" },
+  "statsVfg": { "message": "VFG stream time" },
   "statsWaiting": { "message": "Waiting for source playback…" },
   "statsCallbackBasis": { "message": " (valid callbacks)" },
   "statsCaptureCoverage": {
     "message": "Capture coverage $coverage$ · $seconds$ s",
     "placeholders": { "seconds": { "content": "$1" }, "coverage": { "content": "$2" } }
   },
-  "statsCaptureStage": { "message": "Input" },
+  "statsCaptureStage": { "message": "Readback and upload" },
   "statsCompositorBasis": { "message": " (compositor)" },
-  "statsDeliveryStage": { "message": "Playback" },
-  "statsHostStage": { "message": "Host" },
+  "statsDeliveryStage": { "message": "Download and playback" },
+  "statsHostStage": { "message": "Local processing" },
   "statsInputFallback": {
     "message": "RGBA fallback ($reason$)",
     "placeholders": { "reason": { "content": "$1" } }
@@ -1056,7 +1057,7 @@
     "message": "Last $value$ s · rates per second",
     "placeholders": { "value": { "content": "$1" } }
   },
-  "statsLatencyHeading": { "message": "Latency P95 (ms) · samples in parentheses · last 5 s" },
+  "statsLatencyHeading": { "message": "Latency P95 (ms) · last 5 s" },
   "statsUploadRates": {
     "message": "Sent $sent$ → Host ACK $accepted$ groups/s",
     "placeholders": { "sent": { "content": "$1" }, "accepted": { "content": "$2" } }

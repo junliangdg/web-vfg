@@ -1066,14 +1066,13 @@
 
       const latencyStage = section(details, 'statsLatencyHeading');
       const latencies = new Map();
-      const latencyItem = (row, key) => {
-        const item = append(row, { display: 'flex', gap: '4px', 'align-items': 'baseline' });
-        const label = append(item);
-        label.textContent = t(key);
-        latencies.set(key, { label, value: append(item, { 'white-space': 'nowrap' }),
-          count: append(item, { ...muted, 'white-space': 'nowrap' }) });
+      const latencyItem = (row, key, primary = false) => {
+        const item = append(row, { display: 'flex', gap: '4px', 'align-items': 'baseline', 'max-width': '100%' });
+        append(item, { 'min-width': '0', ...(primary ? emphasis : {}) }).textContent = t(key);
+        const reading = append(item, { display: 'flex', gap: '4px', 'white-space': 'nowrap', 'flex-shrink': '0' });
+        latencies.set(key, { value: append(reading, primary ? emphasis : {}), count: append(reading, muted) });
       };
-      latencyItem(latencyStage, 'statsDisplayLatency');
+      latencyItem(latencyStage, 'statsDisplayLatency', true);
       for (const [title, keys] of [
         ['statsCaptureStage', ['statsReadback', 'statsUpload']],
         ['statsHostStage', ['statsHostInput', 'statsVfg', 'statsEncode', 'statsHostOutput']],
@@ -1083,10 +1082,10 @@
         append(row, emphasis).textContent = t(title);
         for (const key of keys) latencyItem(row, key);
       }
-      const sparseNote = append(latencyStage, muted);
-      sparseNote.textContent = t('statsSparseNote');
+      append(latencyStage, { ...muted, 'margin-top': '3px' }).textContent = t('statsLatencyLegend');
+      append(latencyStage, muted).textContent = t('statsLatencyPercentiles');
       return { sourceSummary, outputSummary, pictureNote, windowLabel, rates, uploadRates, compositor, outputRate,
-        outputDrops, outputMisses, trackMisses, trackLead, details, drops, coverage, inputFallback, latencies, sparseNote };
+        outputDrops, outputMisses, trackMisses, trackLead, details, drops, coverage, inputFallback, latencies };
     }
 
     const sourcePlayingForStats = () => enabled() && video.isConnected && !video.ended && video.readyState >= 2;
@@ -1195,7 +1194,6 @@
       const fps = key => (change(key) / elapsed).toFixed(1);
       const since = now - 5000;
       const recent = (rows, time = 'at') => rows.filter(row => row.epoch === epoch && row[time] >= since);
-      let sparse = false;
       const latency = (key, rows, sample, estimated = false) => {
         const values = rows.map(sample).filter(value => Number.isFinite(value) && value >= 0).sort((a, b) => a - b);
         const size = values.length;
@@ -1205,7 +1203,6 @@
         const milliseconds = !estimated && p95 > 0 && p95 < .1 ? '<0.1' : p95?.toFixed(1);
         value.textContent = size ? `${estimated ? '≈' : ''}${milliseconds}` : '—';
         count.textContent = size ? `(${size})${few ? '*' : ''}` : '';
-        sparse ||= few;
       };
       const capture = recent(profile.capture, 'sentAt');
       const transport = recent(profile.transport).filter(row => row.first);
@@ -1252,13 +1249,12 @@
       latency('statsReadback', capture, row => row.copyMs);
       latency('statsUpload', transport, row => row.hostReceivedAt - row.uploadSocketAt, true);
       latency('statsHostInput', host, row => row[3]);
-      latency('statsVfg', transport, row => row.vfgMs);
-      latency('statsEncode', transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0));
+      latency('statsVfg', host, row => row[6]);
+      latency('statsEncode', transport, row => row.encodeMs[0]);
       latency('statsHostOutput', transport, row => row.backendQueueMs);
       latency('statsDownload', transport, row => row.receiveSocketAt - row.hostSendAt, true);
       latency('statsTrackWrite', recent(profile.appends), row => row.at - row.receivedAt);
       latency('statsAfterWrite', presented, row => row.appendToDisplayMs);
-      detailedStats.sparseNote.style.setProperty('display', sparse ? 'block' : 'none', 'important');
       detailedStats.details.style.setProperty('display', 'block', 'important');
       statsWindow = current;
     }

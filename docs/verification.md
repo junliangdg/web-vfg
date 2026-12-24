@@ -2,11 +2,39 @@
 
 现行产品行为、协议和恢复规则见[规格与设计](web-vfg-design.md)。验证按改动范围选取，交付时记录实际执行的检查、结果、测试环境和未验证项。
 
+## 双原帧差值回传隔离试验
+
+固定同一 4K60 样片和时间窗，现行 HEVC 与 CUDA 定宽、Rice 交错实播，分别记录接纳、配对、回包字节和长尾、还原耗时、写轨、实显间隔及可匹配的取帧到显示延迟。两候选分别逐字节比较至少 32 张编码前和还原的 NV12，核对帧序、断点、额度、慢消费者、seek、重配、断线与原视频恢复。初筛目标为压缩含回读及浏览器还原各 P95 不超过 2 ms，Worker P95 不超过 7 ms，同帧平均载荷不超过 HEVC 的 1.5 倍。只有实播完整回包和实显长尾重复改善且接纳、配对、显示连续性与恢复均无退化才考虑合入。未通过的实现保留在隔离目录。
+
+2026-12-24 [离线与 12 轮实播](frame-pipeline-experiments.md#4k60-双原帧预测的定宽和-rice-回传)未达合入条件。隔离目录 build/delta，基线 7cc4ed3。H/F/R 分别为 HEVC、定宽、Rice。使用同一套 windows-dev 和 windows-release 预设在 lab 配置并构建 Host、Worker，NVRTC 编译 CUDA，Zig 0.14.1 编译 WASM SIMD。生产 check-mvp-policy、check-frame-pipeline、check-frame-input 均通过。各目录遵循以下约定。
+
+- final-* 保存 4K60 离线六轮，verify-* 保存逐帧导出。H 用 FFmpeg 解码，F/R 使用扩展相同的 WASM。每种 32 张、398131200 字节与编码前完全相同，三者编码前也完全相同。截断包、非法索引拒绝。两候选分别通过 4K 回环 750 ms 停读、前后跳、排队同尺寸重配、单独断开上下行、Worker 退出并重启。仅支持 3840×2160，未测跨尺寸增强。
+- live-* 和 light-* 保存两段严格 CSP 实播。每轮使用独立 Chrome 配置、临时测试注册，验证源视频、音频、控件和关闭增强恢复。没有未匹配的轨道回调。分析以媒体 PTS 为边界，逐轮结果在 live-summary.json，三路同 PTS 交集在 paired.json。显示匹配采用三路共有的生成轨入队事件，详见实验记录。
+- validation-1-F 和 validation-2-R 为独立功能轮。分别从 Chrome 生成帧 VideoFrame.copyTo() 读取全范围 NV12，前 32 张逐帧 SHA-256 与 Worker 编码前相同。720 ms 慢写下验证队列峰值八组和恢复，暂停后无旧引用，向后跳、同尺寸重配及断下行恢复原画面，清理后保留帧和在途参考均为零。早期 recover 轮重配覆盖了参考文件，checks 轮峰值只到七组。最终先比对再重配，未填满时可再次注入慢写，保留八组门槛。参考文件重配后会重写，以 frame-hashes.json、verified.json 和 cleanup.json 为准。
+
+隔离复跑说明和源码保存在本机 build/delta/README.md 与 build/delta-study.zip。构建目录不参与版本控制，生产协议和默认行为保持不变。
+
+## WebGPU Rice 隔离对照
+
+先在严格 CSP 下验证 GPU 中间 NV12 和 NV12 交接各至少 32 张全范围 BT.709 帧，与 CUDA 编码前逐帧比对。画布交接另核对 RGB 呈现、生成轨时间戳以及是否发起显式 GPU 回读。检查慢写、暂停、跳转、同尺寸重配、断线、设备故障与旧代资源结算。
+
+用同一 4K60 样片、同一时间窗、前台 Chrome 和 PresentMon 把可用路径与现行 HEVC 交错实播。逐轮核对接纳、配对、有序回包与生成轨写入，比较载荷、GPU 提交、还原可用、完整回包、匹配实显延迟和超过 30 ms 的实显间隔。分别记录 API 显式读回与追踪发现的内部拷贝。候选须通过功能验收并重复改善端到端结果才考虑合入。
+
+实测见 [12 轮实播](frame-pipeline-experiments.md#4k60-webgpu-rice-还原)。隔离源和汇总位于 `build/delta/webgpu`，含现有 `rice-v1` Release Host 和补充脚本的复现步骤见该目录 README。`gpu-recovery-1-V`、`gpu-recovery-2-G` 均在禁止页面 Worker 和 iframe 的测试页完成 32 帧 SHA-256 比对，再验证 720 ms 慢写和八组峰值、暂停清零、seek、同尺寸重配、设备销毁后重建、下行断线及原视频恢复。额外的 `gpu-color-1-V` 保存 RGB 对比。`gpu-heavy-*` 和 `gpu-light-*` 保存 A/B。画布实显受 Windows 合成模式切换影响，像素和生成轨顺序通过的结果不代表实显延迟已校验。未测试其他 GPU、跨分辨率和长期播放。生产仍使用 HEVC。
+
+## 裸 NV12 回显隔离试验
+
+使用独立 Windows Release Host、Worker 和扩展，核对双连接握手、ACK、生成帧长度、无生成帧回包、帧序和额度。用真实 Chrome 在禁止页面 Worker、iframe 和普通页面联网的 CSP 下跑 4K60 样片。对至少 32 张生成帧比较 Worker CUDA 参考和浏览器 `VideoFrame.copyTo()` 的 NV12 哈希，核对全范围 BT.709 和生成轨实际写入。检查慢下行、慢写、暂停、seek、重配、两条连接分别断开和原视频恢复。性能仅报告采集至回包、浏览器构造和写轨等可直接核对的指标，无需采集 Windows 实显。
+
+`build/raw-nv12-study` 的隔离构建已通过 `windows-dev` 配置、`windows-release` Host/Worker 构建、`check-mvp-policy.mjs`、`check-frame-pipeline.mjs`、`check-frame-input.mjs` 和原生双连接测试。浏览器功能轮的 `verified.json`、`frame-hashes.json`、`csp.json`、`recovery.json` 与 `cleanup.json` 保存 32 张像素比对、原始 CSP 阻断、慢写与回退证据。另有同场景的四轮 [HEVC 对照](frame-pipeline-experiments.md#4k60-裸-nv12-回显)，未采集屏幕实显，生产保留 HEVC。可复跑源码位于 `build/raw-nv12-study.zip`。
+
 ## 面板帧率统计
 
 验收使用同一批增强回调的时间和呈现序号。60 FPS 源每秒提交 120 张增强帧、收到 100 次有效回调时，简洁档显示 `60 → 120 FPS`。详细档顶部显示源分辨率、前后帧率及合成提交口径，回显组分列 120、100 和 20 张漏采。注入缺失、非法、重复及倒退序号时，简洁档用相同格式显示有效回调速率。详细档顶部标明回调口径并解释原因，合成提交与漏采显示 `—`，待窗口恢复可靠后回到合成口径。独立注入浏览器丢帧、过滤回调与未匹配 tick 验证计数。
 
-验证详细档按源与上行、增强回显、延迟排序。注入 插帧超时、目标预留和写轨后至预计呈现的样本，核对计数窗口、样本数及跨播放段清空。重复时间戳、门槛过滤和取帧细分数据仍可从报告读取。检查等待首帧、原画面回退、暂停、后台、换源、seek、重配、切换档位以及中英文。简洁档不额外启用诊断、读播放质量或改变上行和回显。用 Chrome 320 CSS px 播放器检查标题、指标换行和全屏定位。与同段 Windows 显示比较只用于说明统计口径。
+验证详细档按源与上行、增强回显、延迟排序。注入 插帧超时、目标预留和写轨后至预计呈现的样本，核对计数窗口、样本数及跨播放段清空。重复时间戳、门槛过滤和取帧细分数据仍可从报告读取。检查等待首帧、原画面回退、暂停、后台、换源、seek、重配、切换档位以及中英文。简洁档不额外启用诊断、读播放质量或改变上行和回显。用 Chrome 320 CSS px 播放器检查标题、指标换行和全屏定位。与同段 Windows 显示比较只用于说明统计口径。核对延迟区按读回与上行、本机处理、下行与回显排列，接纳和提交写轨标签与实际计时起止一致。检查 `—`、`≈`、`*` 的提示，并在 320 CSS px 宽度检查读数和样本数同行及面板无横向溢出。
+
+本轮通过 `check-frame-pipeline.mjs`、`check-mvp-policy.mjs` 和 27 个历史统计窗口回放。用无头 Chrome 布局生产面板生成的模拟数据，在中英文 320、960 CSS px 播放器内测得面板分别为 304、520 CSS px。四种布局均无横向溢出，各 8 项有样本读数的数值与样本数同行。真实播放和原生全屏定位未复测。
 
 ### 2026-12-19 面板离线 A/B
 
@@ -834,6 +862,14 @@ node tools/summarize-uplink.mjs build/direct-2 build/direct-1
 
 本次开发版配置与 Release 构建、MVP 和帧链路回归通过，包含单槽保留最新等待帧、共享缓冲复用和 seek 丢弃旧读回。另以 `WEBVFG_PACKAGE=ON` 构建 Release Worker，核对二进制中包含注册和注销函数名，且不含 `WEBVFG_TEST_UPLOAD`。两种上传均通过合成 NV12/RGBA 切换、24 组颜色、无损往返、前后跳转、排队重配、4K 停读 750 ms、分别断开上下行及重连。计时版直传在 800×450 释放第二槽视图并重用四次。1440p、4K 每档前 32 张含插值的编码前后 NV12 一致，直传与暂存逐张哈希相同。未人为制造系统资源不足，验证的是强制暂存。实播只做必要的三轮，未做外站、多显卡或长时间测试。
 
+## 同步 NVENC 重叠对照
+
+对照当前 4K Low 同步单组版，固定 4K60 样片、发送节奏、双路 WebSocket、接纳及下行额度。正常 60 FPS 交错 A/B/B/A，另用等平均帧率的成对突发验证有积压时的重叠。预热 30 组，逐组核对序号、ACK、时间戳、N−1 张插帧和完整回包，确认新组开始早于前组解除锁流。比较接纳到 Worker 开始、收齐到开始下行、发送到完整回包 P50/P95/P99 和超周期计数。正常负载下完整回包和处理长尾需可重复改善，不能仅凭排队减少或突发收益合入。检查基线与候选编码前后像素、慢下行、seek、重配及断线重启。未测 Chrome 实显须单列。
+
+2026-12-24 [对照结果](frame-pipeline-experiments.md#4k60-同步-nvenc-与下一组-cuda-重叠)未达到合入条件。按[60 FPS 回放方法](#复现-60-fps-离线回放)在本机 build/host60 复测，A 使用 U 目录中的 4K Low，B 使用 O 的独立 Host 和 Worker，分别用各自的开发侧车文件。正常节奏用 tools/measure-frame-stages.mjs 和 9 ms 最短追帧间隔。scene.nv12 为 [75,77) 秒，noA/noB 两批 ABBA、BAAB 各轮 960 组。light.nv12 为 [5,7) 秒，lightA/lightB 按 ABBA 各轮 720 组。突发轮 boA/boB 使用 scene.nv12，BAAB 各轮 600 组。用隔离副本 overlap/tools/measure-frame-stages.mjs，每个偶数下标按起点加下标乘源周期发送，下一张仅等额度，PTS 仍相隔 1/60 秒。overlap/src 保留试验源码，overstages 为计时构建。ov.cjs、combine.cjs 可按目录名用加号合并各轮 summary.json 和 stages.csv。previousLockMs 是前组锁流返回时刻减本组上传开始时刻的正部，previousFenceMs 是写输出表面前等候的墙钟。
+
+另跑 pixSync、pixOverlap 成对突发和 pixStagedO 暂存上传，每轮 120 组，前 32 张插帧的 398131200 字节经 FFmpeg 解码与各自编码前相同且跨版本逐帧哈希一致。隔离 Host 通过 check-frame-input.mjs、check-worker-session.mjs 的合成及双分辨率样片回归，含分片、ACK、空组、断点、IDR、前后 seek、排队重配、暂停下行 750 ms、任一路断开与重启。tools/midpoint-study/check-reference-pixels.mjs 的 4K 短缺口参考、连续重置和从各 IDR 重新解码通过。未注入驱动挂死，未测试 Chrome 读回竞争、实显、音画同步或页面原视频恢复。
+
 ## 4K60 Worker 耗时对照
 
 用同一段 3840×2160 60 FPS BT.709 NV12 逐帧通过双 WebSocket 回放。固定显卡、驱动和接收方式，预热 30 组后交错 A/B/B/A，分开测上传、输入转色、VFG、输出转色 CUDA 事件及 NVENC 锁流、复制、整组墙钟。要求改动阶段耗时可重复下降，复核整组分位数、超周期比例、发送速率、ACK、回包尾部和码量。每轮 N 组须按序接纳并返回 N 组、N−1 张插帧，连续组每张 750 tick。单独核对前 32 张编码前后逐字节相同。同模型转色须与基线相同，降档另评估像素变化和适用范围。保留默认 30 FPS 回归。离线回放不覆盖 Chrome 读回竞争、丢采与实显。
@@ -865,9 +901,19 @@ Remove-Item Env:WEBVFG_REPLAY_WS,Env:WEBVFG_REPLAY_FPS,Env:WEBVFG_REPLAY_MIN_INT
 
 ## CUDA 生产链路验收
 
+详细面板用例分别注入 VFG 提交墙钟、CUDA 事件读数和插帧转色至编码完成耗时。中英文均应使用当前段匹配回包的 CUDA 事件，缺失读数显示 `—`。仅完成头的组不得计入编码 P95 或样本数。确认简洁档和关闭档沿用现有采样行为，断点、重配和解码失败沿用原画面恢复流程。
+
+本轮通过 `check-frame-pipeline.mjs` 的中英文面板用例、`check-mvp-policy.mjs` 和 `check-stats-replay.mjs` 的 27 个历史统计窗口。现有 Release Host 与实际 GPU 回放 12 组 1024×576 NV12，诊断包号与回包全部匹配。首组无 CUDA VFG 事件或编码图像，后 11 组都有 CUDA 事件值和正的转色至编码完成耗时。Chrome 实播和窄播放器布局未复测。
+
 开发、分阶段计时及发行版均使用同一套 CUDA 帧处理。检查 Worker 导入表、离线包内容、无 NVRTC 运行库的启动、无 D3D / DXGI 和 Boost 模块依赖、旧偏好兼容及 Unicode 目录启动。普通构建关闭分阶段日志，打包构建还关闭编码前像素导出。转色源文件修改后应重新生成 PTX。
 
 两档样片分别核对前 32 张 NV12 的编码前后字节、旧 CUDA 哈希及混合基线误差。检查 NV12、I420、RGBA、非对齐行距、格式切换、双槽归还再用、慢消费者、seek、重配及断线恢复。用同样片、驱动自动调频交错复测并记录实测时钟，保持既有 P95/P99 和内存门槛，保留超线项。发行包解压后用独立目录启动，核对帧序和恢复。浏览器实显与多设备覆盖另记。
+
+### CUDA Worker 构建目标整理
+
+隔离目录 `build/host-structure-review` 的开发计时配置和 `build/host-structure-package` 的发行配置均通过 Windows x64 Release 构建，均从 CUDA 源码生成 PTX。两种配置生成的 Host 链接输入均已移除 `crypt32.lib`。开发版输出阶段计时 CSV，并通过帧输入分片、ACK、帧序、空组、IDR，以及 1440p/4K 慢下行、前后 seek、排队重配、两路分别断开和重启检查。发行配置通过 NV12/RGBA 合成会话、重配和重连。
+
+`check-native-colors.mjs` 普通与 `--midpoint` 两轮的颜色最大误差均为 0，合计 105,947,136 字节编码前后相同。独立 NVENC 探针在 1440p 和 4K 共验证 32 张、287,539,200 字节。`check-frame-pipeline.mjs` 和 `check-mvp-policy.mjs` 通过。Chrome 实播、性能 A/B 和发行 ZIP 安装未复测。
 
 ### 当前离线复测
 

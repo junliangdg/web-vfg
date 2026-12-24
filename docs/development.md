@@ -8,6 +8,8 @@ CMake 配置自动准备编译所需的 Boost 1.89 和固定版本的 `nvEncodeA
 
 Host、Worker 和工具使用 C++20 标准入口 `main`。帧协议、CUDA 转色、VFG 和 NVENC 通过平台接口访问系统。Windows 的参数转码、动态库加载、二进制管道、命名映射和子进程生命周期由 `src/platform/` 实现。当前构建和安装面向 Windows x64 / MSVC。内部协议为 VFGB，升级和回滚时请整套替换 Host、Worker 和扩展。版本不匹配时初始化失败，页面恢复原视频。[平台接口](../src/platform.h) · [内部协议](../src/frame_ipc.h)
 
+`vfg-frames` 目标同时编译 Worker 入口和 CUDA 流水线，负责生成并嵌入转色 PTX。分阶段计时与像素导出在这个目标配置，独立 NVENC 探针继续复用同一编码器实现。Native Host 通过共享槽和 IPC 与 Worker 协作。[CMake 目标](../CMakeLists.txt)
+
 默认开发构建使用 CMake 下载并校验固定版本的 NVIDIA 官方 wheel，再提取 VFX 运行库和许可文件。已有完整运行库时直接复用。离线时可将原名 wheel 放入 `build/sdk-cache`，也可用 `cmake -D "VFX_WHEEL=<wheel路径>" -P cmake/PrepareVfx.cmake` 指定预先取得的副本。`cmake -D VFX_CACHE_ONLY=ON -P cmake/PrepareVfx.cmake` 只准备缓存。只编译时可在配置中指定 `-DWEBVFG_PREPARE_VFX_RUNTIME=OFF`，跳过运行库准备。
 
 [开发预设](../CMakePresets.json)使用本机 Visual Studio 的 x64 工具链，Debug 和 Release 共用 `build/native-player`。注册脚本默认使用 Release 产物。个人 SDK 路径可通过继承 `windows-dev` 的 `CMakeUserPresets.json` 预设设置。

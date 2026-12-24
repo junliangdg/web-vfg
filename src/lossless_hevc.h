@@ -81,7 +81,7 @@ public:
         init.encodeWidth = init.darWidth = width;
         init.encodeHeight = init.darHeight = height;
         // Let NVENC choose an HEVC level that can carry the 2× output of a 60 FPS source.
-        // The MP4 fragment timestamps still follow the actual source cadence.
+        // The timestamps sent to the browser still follow the actual source cadence.
         init.frameRateNum = 120;
         init.frameRateDen = 1;
         init.enablePTD = 1;

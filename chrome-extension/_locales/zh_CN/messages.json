@@ -887,7 +887,7 @@
   },
   "statsDisplayLatency": { "message": "取帧 → Chrome 预计呈现" },
   "statsDownload": { "message": "下行" },
-  "statsEncode": { "message": "转色与编码" },
+  "statsEncode": { "message": "转色至编码完成" },
   "statsEnhanced": { "message": "增强画面" },
   "statsFrames": {
     "message": "$value$ 帧",
@@ -901,7 +901,7 @@
       "value": { "content": "$1" }
     }
   },
-  "statsHostInput": { "message": "输入排队" },
+  "statsHostInput": { "message": "接纳等待" },
   "statsHostOutput": { "message": "下行排队" },
   "statsOneFrame": {
     "message": "$value$ 帧",
@@ -984,8 +984,8 @@
   "statsTrackWritten": { "message": "生成轨已写入 $value$", "placeholders": { "value": { "content": "$1" } } },
   "statsTrackMisses": { "message": "插帧超时 $value$", "placeholders": { "value": { "content": "$1" } } },
   "statsTrackTarget": { "message": "目标预留 $value$ ms", "placeholders": { "value": { "content": "$1" } } },
-  "statsTrackWrite": { "message": "回包至写轨完成" },
-  "statsAfterWrite": { "message": "写轨至预计呈现" },
+  "statsTrackWrite": { "message": "回包 → 原帧写完" },
+  "statsAfterWrite": { "message": "提交 → 预计呈现" },
   "statsCompositor": {
     "message": "合成提交 $value$",
     "placeholders": {
@@ -1012,19 +1012,20 @@
       "value": { "content": "$1" }
     }
   },
-  "statsSparseNote": { "message": "* 样本 <20" },
+  "statsLatencyLegend": { "message": "括号内为样本数 · — 无样本 · ≈ 时钟估算 · * 少于 20 个" },
+  "statsLatencyPercentiles": { "message": "各项 P95 独立计算。" },
   "statsUpload": { "message": "上行" },
-  "statsVfg": { "message": "GPU 上传与 VFG" },
+  "statsVfg": { "message": "VFG 流耗时" },
   "statsWaiting": { "message": "等待原视频播放…" },
   "statsCallbackBasis": { "message": "（有效回调）" },
   "statsCaptureCoverage": {
     "message": "取帧覆盖率 $coverage$ · 近 $seconds$ 秒",
     "placeholders": { "seconds": { "content": "$1" }, "coverage": { "content": "$2" } }
   },
-  "statsCaptureStage": { "message": "输入" },
+  "statsCaptureStage": { "message": "读回与上行" },
   "statsCompositorBasis": { "message": "（合成提交）" },
-  "statsDeliveryStage": { "message": "回显" },
-  "statsHostStage": { "message": "Host" },
+  "statsDeliveryStage": { "message": "下行与回显" },
+  "statsHostStage": { "message": "本机处理" },
   "statsInputFallback": {
     "message": "RGBA 回退（$reason$）",
     "placeholders": { "reason": { "content": "$1" } }
@@ -1056,7 +1057,7 @@
     "message": "近 $value$ 秒 · 速率按秒",
     "placeholders": { "value": { "content": "$1" } }
   },
-  "statsLatencyHeading": { "message": "延迟 P95（ms）· 括号内为样本数 · 近 5 秒" },
+  "statsLatencyHeading": { "message": "延迟 P95（ms）· 近 5 秒" },
   "statsUploadRates": {
     "message": "上行 $sent$ → Host 接纳 $accepted$ 组/秒",
     "placeholders": { "sent": { "content": "$1" }, "accepted": { "content": "$2" } }

@@ -881,6 +881,58 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.stop();
 }
 
+// Detailed CUDA statistics use matched event samples and exclude completion-only groups.
+for (const locale of ['zh-CN', 'en-US']) {
+  const zh = locale === 'zh-CN';
+  const page = fixture('granted', { locale });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload, output } = configurePage(page);
+  await connected;
+  const vfg = zh ? 'VFG 流耗时' : 'VFG stream time';
+  const encode = zh ? '转色至编码完成' : 'Conversion to encode completion';
+  let tick = 0;
+  async function reply(index, at, packetId, encodeMs) {
+    page.frame(index, page.video, at);
+    page.copies.pop()();
+    await flush();
+    const input = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(input) });
+    const packet = fragmentFor(input, tick);
+    const header = new DataView(packet);
+    header.setFloat64(12, at + 1005, true);
+    header.setFloat64(20, at + 1003, true);
+    header.setUint32(28, packetId, true);
+    header.setFloat32(36, 99, true); // CPU submission, not the CUDA event duration.
+    header.setFloat32(40, encodeMs, true);
+    page.advance(8);
+    output.receive(packet);
+    await flush();
+    const pictures = 1 + header.getUint32(32, true);
+    for (let picture = 0; picture < pictures; picture++, tick += 1500) page.presentOutput(tick, at + 8 + picture);
+  }
+  const stats = () => page.panel.innerText;
+  await reply(10, 200, 1, 0);
+  output.receive({ sendTrace: [[1, 0, 99, 2, 0, null, null], [99, 0, 99, 2, 0, null, 200]] });
+  page.render(1200);
+  assert.ok(stats().includes(vfg + '\n—'), stats());
+  assert.ok(stats().includes(encode + '\n—'), stats());
+  await reply(11, 1210, 2, 8);
+  await reply(12, 1227, 3, 11);
+  output.receive({ sendTrace: [[2, 0, 99, 2, 0, null, null], [3, 0, 99, 2, 0, null, 3.5]] });
+  page.render(2240);
+  assert.ok(stats().includes(vfg + '\n3.5\n(1)*'), stats());
+  assert.ok(stats().includes(encode + '\n11.0\n(2)*'), stats());
+  const lines = stats().split('\n');
+  const headings = zh ? ['读回与上行', '本机处理', '下行与回显'] :
+    ['Readback and upload', 'Local processing', 'Download and playback'];
+  assert.deepEqual(lines.filter(line => headings.includes(line)), headings);
+  assert.ok(stats().includes(zh ? '接纳等待' : 'Admission wait'), stats());
+  assert.ok(stats().includes(zh ? '提交 → 预计呈现' : 'Submit → expected display'), stats());
+  assert.ok(stats().includes('≈3.0'), stats());
+  assert.ok(stats().includes(zh ? '— 无样本 · ≈ 时钟估算' : '— no samples · ≈ clock estimate'), stats());
+  session.stop();
+}
+
 // Observe the two rates and two counts independently, including damaged ordinal sequences.
 for (const locale of ['zh-CN', 'en-US']) for (const mode of ['compact', 'detailed']) {
   const zh = locale === 'zh-CN';
@@ -1167,8 +1219,8 @@ for (const mode of ['compact', 'detailed']) {
   const { counters } = page.report();
   assert.match(page.panel.innerText, /插帧超时 0/);
   assert.match(page.panel.innerText, /目标预留 [0-9]+ ms/);
-  assert.match(page.panel.innerText, /回包至写轨完成/);
-  assert.match(page.panel.innerText, /写轨至预计呈现/);
+  assert.match(page.panel.innerText, /回包 → 原帧写完/);
+  assert.match(page.panel.innerText, /提交 → 预计呈现/);
   assert.equal(counters.outputCallbackMisses, 20);
   assert.equal(counters.outputPtsGaps, 20);
   assert.equal(counters.appendedSynthetic, 60);

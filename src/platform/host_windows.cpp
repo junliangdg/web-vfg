@@ -4,7 +4,6 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <bcrypt.h>
-#include <wincrypt.h>
 #ifdef WEBVFG_HOST_BUFFER_STUDY
 #include <mstcpip.h>
 #endif
@@ -37,18 +36,6 @@ std::string randomHex() {
 bool runtimeAvailable(const std::filesystem::path& root) {
     return std::filesystem::is_regular_file(root / "build/native-player/Release/vfg-frames.exe") &&
            std::filesystem::is_regular_file(root / "build/sdk-cache/nvvfx/libs" / libraryName(NvidiaLibrary::generation));
-}
-
-std::string base64(std::span<const std::uint8_t> bytes) {
-    const DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
-    DWORD length{};
-    if (!CryptBinaryToStringA(bytes.data(), static_cast<DWORD>(bytes.size()), flags, nullptr, &length))
-        throw std::runtime_error("Unable to encode the HEVC initialization segment.");
-    std::string result(length, '\0');
-    if (!CryptBinaryToStringA(bytes.data(), static_cast<DWORD>(bytes.size()), flags, result.data(), &length))
-        throw std::runtime_error("Unable to encode the HEVC initialization segment.");
-    result.resize(length);
-    return result;
 }
 
 std::string pixelDigest(std::span<const std::uint8_t> pixels) {
