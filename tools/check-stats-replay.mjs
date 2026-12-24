@@ -18,7 +18,9 @@ async function replay(events, player, mode) {
   up.open();
   const down = page.sockets[1];
   down.open();
-  down.receive({ inputWidth: 1280, inputHeight: 720, generation: 1, pixelFormat: 'hevc-lossless',
+  const generated = JSON.parse(up.sent[0]).output === 'midpoint-v1';
+  down.receive({ inputWidth: 1280, inputHeight: 720, width: 1280, height: 720, generation: 1,
+    pixelFormat: generated ? 'hevc-midpoint-v1' : 'hevc-lossless', annexB: generated, mime: 'video/mp4; codecs="hvc1.1.6.L156.90"',
     asyncUplink: true, nv12: true, init: '', returnDiagnostics: true });
   await connected;
   await flush();
@@ -36,8 +38,9 @@ async function replay(events, player, mode) {
       const count = packet.getUint32(0, true) & 1 ? 1 : 2;
       up.receive({ accepted: packet.getFloat64(4, true) });
       packet = undefined;
-      const fragment = new ArrayBuffer(57), header = new DataView(fragment);
-      header.setUint32(32, count, true);
+      const fragment = new ArrayBuffer(generated ? (count > 1 ? 62 : 56) : 57), header = new DataView(fragment);
+      if (generated && count > 1) new Uint8Array(fragment, 56).set([0,0,0,1,64,1]);
+      header.setUint32(32, count - Number(generated), true);
       header.setUint32(48, nextTick, true);
       header.setUint32(52, 750, true);
       nextTick += count * 750;
@@ -78,8 +81,11 @@ async function replay(events, player, mode) {
   assert.equal(counters.outputCallbackMisses, counters.compositorSubmitted - cursor);
   assert.equal(counters.queueDrops + page.openFrames, 0);
   if (mode === 'compact') assert.equal(profile, undefined);
+  // Only the legacy wire format includes local anchors in received.
+  const { received, ...comparable } = counters;
   session.stop();
-  return { counters, windows };
+  assert.equal(counters.received, generated ? counters.appendedSynthetic : counters.appended);
+  return { counters: comparable, windows };
 }
 
 for (const dir of dirs) {

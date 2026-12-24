@@ -327,7 +327,7 @@ void CudaFramePipeline::upload(const void* pixels, unsigned flags, bool measure)
     if (s.measureStages()) s.mark(1);
 }
 
-FramePair CudaFramePipeline::generate(unsigned flags) {
+bool CudaFramePipeline::generateMidpoint(unsigned flags) {
     auto& s = *state_;
     const auto next = 1 - s.current;
     auto& image = *s.vfg.inputs[next];
@@ -343,24 +343,24 @@ FramePair CudaFramePipeline::generate(unsigned flags) {
     if (interpolate) s.vfg.runMidpoint(s.current, next);
     s.current = next;
     s.havePrevious = true;
-    return interpolate ? FramePair::midpointAndAnchor : FramePair::anchor;
+    return interpolate;
 }
 
-void CudaFramePipeline::convert(bool midpoint) {
+void CudaFramePipeline::finishGroup(bool hasMidpoint) {
     auto& s = *state_;
-    auto& image = *(midpoint ? s.vfg.generated : s.vfg.inputs[s.current]);
+    auto& image = *s.vfg.generated;
     auto pitch = static_cast<unsigned>(s.nv12Pitch);
     void* args[]{&image.pixels, &image.pitch, &s.nv12, &pitch, &s.width, &s.height};
     const auto submit = s.measureStages() ? Clock::now() : Clock::time_point{};
     if (s.measureStages()) s.mark(4);
-    s.runColor(s.toNv12, s.width / 2, s.height / 2, args);
+    if (hasMidpoint) s.runColor(s.toNv12, s.width / 2, s.height / 2, args);
     s.mark(5);
     if (s.measureStages()) s.timings.outputColorCpuMs += elapsedMs(submit);
     const auto wait = s.vfg.measure ? Clock::now() : Clock::time_point{};
-    checkCuda(s.syncEvent(s.events[5]), "Wait for CUDA NV12 before NVENC map");
+    checkCuda(s.syncEvent(s.events[5]), "Wait for CUDA frame group completion");
     if (s.vfg.measure) {
         s.timings.outputReadyCpuMs += elapsedMs(wait);
-        if (midpoint) {
+        if (hasMidpoint) {
             s.vfg.timings.syncMs = s.timings.outputReadyCpuMs;
             s.vfg.readInferenceTime();
         }

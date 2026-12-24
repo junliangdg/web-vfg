@@ -107,6 +107,10 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         !send(out, sequence.data(), sequenceSize)) return;
 
     FrameRequest request;
+    // Only one skipped group may retain a valid encoder reference.
+    enum class Reference { empty, current, skipped };
+    auto referenceState = Reference::empty;
+    std::uint32_t referenceLayout{};
     while (std::fread(&request, sizeof(request), 1, stdin) == 1) {
         const auto slot = request.inputSlot;
         const auto flags = request.flags;
@@ -120,9 +124,9 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         const auto uploadMs = measure ? milliseconds(vfgAt) : -1.0f;
         FrameNotice consumed{FrameNoticeKind::inputConsumed, request.group, slot};
         if (!direct && !send(out, &consumed, sizeof(consumed))) return;
-        const auto pair = pipeline.generate(flags);
+        const bool hasMidpoint = pipeline.generateMidpoint(flags);
         const float vfgMs = milliseconds(vfgAt);
-        const uint32_t count = pair == FramePair::midpointAndAnchor ? 2 : 1;
+        const uint32_t count = hasMidpoint ? 1u : 0u;
         auto* bitstreamCursor = bitstream.data() + outputSlot * sharedOutputSlotBytes;
         EncodeStageTimings* encodeStages = nullptr;
 #ifdef WEBVFG_FRAME_STAGE_CHECK
@@ -130,53 +134,56 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         stageTimings.uploadMs = uploadMs;
         if (measureStages) encodeStages = &stageTimings.encode;
 #endif
-        for (uint32_t index = 0; index < count; ++index) {
-            const auto encodeAt = Clock::now();
-            pipeline.convert(count == 2 && index == 0);
-            // convert waits for the first NV12 output on the upload stream. The DMA
-            // has finished reading this slot, even for an anchor-only group.
-            if (direct && index == 0 && !send(out, &consumed, sizeof(consumed))) return;
+        const auto encodeAt = Clock::now();
+        pipeline.finishGroup(hasMidpoint);
+        // The input DMA fence is required even for a group with no midpoint.
+        if (direct && !send(out, &consumed, sizeof(consumed))) return;
 #ifdef WEBVFG_HEVC_PIXEL_CHECK
-            if (referenceFrames) {
-                pipeline.writeReference(reference);
-                if (!--referenceFrames) reference.close();
-            }
-#endif
-            const auto vfg = pipeline.lastVfgTimings();
-            BitstreamDescriptor descriptor{};
-            descriptor.startedAt = vfgAt.time_since_epoch().count();
-            descriptor.vfgMs = vfgMs;
-            descriptor.uploadMs = uploadMs;
-            descriptor.inferenceMs = vfg.inferenceMs;
-            descriptor.runMs = vfg.runMs;
-            descriptor.syncMs = vfg.syncMs;
-            descriptor.count = count;
-            descriptor.index = index;
-            const bool keyframe = (flags & discontinuousInput) && index == 0;
-            EncodeTimings timing;
-            descriptor.size = pipeline.encode(keyframe, {bitstreamCursor, maxRgbaFrameBytes},
-                                              measure ? &timing : nullptr, encodeStages);
-            descriptor.lockedAt = timing.lockedAt;
-            descriptor.copiedAt = timing.copiedAt;
-            descriptor.waitMs = timing.waitMs;
-            descriptor.encodeMs = milliseconds(encodeAt);
-#ifdef WEBVFG_FRAME_STAGE_CHECK
-            if (measureStages) {
-                stageTimings.outputPathMs += descriptor.encodeMs;
-                if (index + 1 == count) {
-                    stageTimings.groupMs = milliseconds(vfgAt);
-                    stageTimings.vfg = vfg;
-                    stageTimings.cuda = pipeline.stageTimings();
-                    stageLog.finish(request.group, count, stageTimings);
-                }
-            }
-#endif
-            bitstreamCursor += descriptor.size;
-            std::atomic_thread_fence(std::memory_order_release);
-            FrameNotice ready{FrameNoticeKind::pictureReady, request.group, outputSlot};
-            if (!send(out, &ready, sizeof(ready)) ||
-                !send(out, &descriptor, sizeof(descriptor))) return;
+        if (count && referenceFrames) {
+            pipeline.writeReference(reference);
+            if (!--referenceFrames) reference.close();
         }
+#endif
+        const auto vfg = pipeline.lastVfgTimings();
+        BitstreamDescriptor descriptor{};
+        descriptor.startedAt = vfgAt.time_since_epoch().count();
+        descriptor.vfgMs = vfgMs;
+        descriptor.uploadMs = uploadMs;
+        descriptor.inferenceMs = vfg.inferenceMs;
+        descriptor.runMs = vfg.runMs;
+        descriptor.syncMs = vfg.syncMs;
+        descriptor.count = count;
+        EncodeTimings timing{};
+        const auto layout = flags & (yuvInput | inputColor);
+        if (count) {
+            const bool keep = referenceState == Reference::skipped && (flags & gapReferenceInput) &&
+                              layout == referenceLayout;
+            const bool needIdr = referenceState != Reference::current && !keep;
+            descriptor.size = pipeline.encode(needIdr, {bitstreamCursor, maxRgbaFrameBytes},
+                                              measure ? &timing : nullptr, encodeStages);
+            referenceLayout = layout;
+            referenceState = Reference::current;
+        } else {
+            referenceState = referenceState == Reference::current && layout == referenceLayout
+                ? Reference::skipped : Reference::empty;
+        }
+        descriptor.lockedAt = timing.lockedAt;
+        descriptor.copiedAt = timing.copiedAt;
+        descriptor.waitMs = timing.waitMs;
+        descriptor.encodeMs = hasMidpoint ? milliseconds(encodeAt) : 0.0f;
+#ifdef WEBVFG_FRAME_STAGE_CHECK
+        if (measureStages) {
+            stageTimings.outputPathMs = milliseconds(encodeAt);
+            stageTimings.groupMs = milliseconds(vfgAt);
+            stageTimings.vfg = vfg;
+            stageTimings.cuda = pipeline.stageTimings();
+            stageLog.finish(request.group, count, stageTimings);
+        }
+#endif
+        std::atomic_thread_fence(std::memory_order_release);
+        FrameNotice ready{FrameNoticeKind::pictureReady, request.group, outputSlot};
+        if (!send(out, &ready, sizeof(ready)) ||
+            !send(out, &descriptor, sizeof(descriptor))) return;
     }
 }
 }

@@ -156,8 +156,8 @@
   "handshakeValidated": {
     "message": "The native host validated the handshake, but the connection broke before it completed."
   },
-  "hevcFragmentInvalid": {
-    "message": "The native host sent an invalid HEVC segment."
+  "hevcPacketInvalid": {
+    "message": "The native host sent an invalid HEVC packet."
   },
   "hlsChildPlaylist": {
     "message": "HLS child playlist"
@@ -446,31 +446,8 @@
   "missingSockets": {
     "message": "The native host did not provide both WebSocket endpoints. Update the native host."
   },
-  "mseBacklog": {
-    "message": "The MSE playback queue filled up."
-  },
-  "mseCspBlocked": {
-    "message": "The page’s media-src CSP blocks the blob URL used for HEVC playback."
-  },
-  "mseDecodeFailed": {
-    "message": "Chrome could not decode the HEVC video."
-  },
-  "msePlaybackFailed": {
-    "message": "HEVC playback failed. The original video keeps playing."
-  },
-  "msePlaybackFailedWithReason": {
-    "message": "HEVC playback failed. $arg1$ The original video keeps playing.",
-    "placeholders": {
-      "arg1": {
-        "content": "$1"
-      }
-    }
-  },
-  "mseRejectedFragment": {
-    "message": "MSE rejected an HEVC segment."
-  },
-  "mseUnsupported": {
-    "message": "Chrome does not support lossless HEVC Main playback through MSE."
+  "trackPlaybackFailed": {
+    "message": "The generated video track is unavailable. The original video keeps playing."
   },
   "operationUnsupported": {
     "message": "This operation is unsupported."
@@ -888,7 +865,6 @@
       "value": { "content": "$1" }
     }
   },
-  "statsAppend": { "message": "MSE append" },
   "statsCallbackMisses": {
     "message": "Missed callbacks $value$",
     "placeholders": {
@@ -958,7 +934,7 @@
   },
   "statsP95": { "message": "Latency P95 (ms) · 5 s sample window" },
   "statsPipeline": {
-    "message": "Upload $value$ · ISOLATED dual WebSocket · HEVC/MSE",
+    "message": "Upload $value$ · ISOLATED dual WebSocket · HEVC generated track",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -984,6 +960,7 @@
   "statsDispatch": { "message": "Source callback delay" },
   "statsCaptureSync": { "message": "Synchronous capture" },
   "statsCopyCall": { "message": "Sent frames · synchronous copyTo" },
+  "rgba_trackColor": { "message": "Match track colors" },
   "rgba_geometry": { "message": "Size or crop mismatch" },
   "rgba_format": { "message": "Unsupported source format" },
   "rgba_hostLayout": { "message": "Host lacks source format" },
@@ -999,17 +976,16 @@
     }
   },
   "statsReceived": {
-    "message": "Received $value$",
+    "message": "Midpoints received $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
   },
-  "statsAppended": {
-    "message": "MSE appended $value$",
-    "placeholders": {
-      "value": { "content": "$1" }
-    }
-  },
+  "statsTrackWritten": { "message": "Track writes $value$", "placeholders": { "value": { "content": "$1" } } },
+  "statsTrackMisses": { "message": "Missed midpoints $value$", "placeholders": { "value": { "content": "$1" } } },
+  "statsTrackTarget": { "message": "Target delay $value$ ms", "placeholders": { "value": { "content": "$1" } } },
+  "statsTrackWrite": { "message": "Reply to track write" },
+  "statsAfterWrite": { "message": "Write to estimated display" },
   "statsCompositor": {
     "message": "Compositor submissions $value$",
     "placeholders": {
@@ -1040,7 +1016,6 @@
   "statsUpload": { "message": "Upload" },
   "statsVfg": { "message": "GPU upload + VFG" },
   "statsWaiting": { "message": "Waiting for source playback…" },
-  "statsAfterAppend": { "message": "Append → expected display" },
   "statsCallbackBasis": { "message": " (valid callbacks)" },
   "statsCaptureCoverage": {
     "message": "Capture coverage $coverage$ · $seconds$ s",
@@ -1055,14 +1030,6 @@
     "placeholders": { "reason": { "content": "$1" } }
   },
   "statsInputStage": { "message": "Source and upload" },
-  "statsMseLead": {
-    "message": "Buffer lead $value$ ms",
-    "placeholders": { "value": { "content": "$1" } }
-  },
-  "statsMseWaits": {
-    "message": "MSE waits $value$",
-    "placeholders": { "value": { "content": "$1" } }
-  },
   "statsOrdinalBaseline": { "message": "No presentation sequence baseline at the start of this window." },
   "statsOrdinalInvalid": { "message": "Presentation sequence numbers are missing or invalid." },
   "statsOrdinalReset": { "message": "Presentation sequence numbers repeated or went backwards." },

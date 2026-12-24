@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fixture, flush, startPage } from '../frame-player-fixture.mjs';
+const player = readFileSync('chrome-extension/frame-player.js', 'utf8');
+assert.doesNotMatch(player, /new MediaSource|function mseOutput|useCompleteOutput/);
+const limits = { longSide: 3840, shortSide: 2160, frameRate: 60 };
+const mime = 'video/mp4; codecs="hvc1.1.6.L156.90"';
+const configs = socket => socket.sent.filter(p => typeof p === 'string').map(p => JSON.parse(p)).filter(p => p.type === 'configure');
+function configure(up, down, overrides) {
+  const { generation, width, height, output } = configs(up).at(-1);
+  assert.equal(output, 'midpoint-v1');
+  down.receive({ generation, inputWidth: width, inputHeight: height, width, height, nv12: true, i420Input: true,
+    asyncUplink: true, yuvColorV1: true, pixelFormat: 'hevc-midpoint-v1', annexB: true, mime,
+    ...(configs(up).at(-1).gapReferenceV1 && {gapReferenceV1:true}), ...overrides });
+}
+function reply(pair, tick = 0) {
+  const bytes = new ArrayBuffer(pair ? 62 : 56), view = new DataView(bytes);
+  view.setUint32(32, Number(pair), true);
+  view.setUint32(48, tick, true);
+  view.setUint32(52, 1500, true);
+  if (pair) new Uint8Array(bytes, 56).set([0,0,0,1,64,1]);
+  return bytes;
+}
+async function submit(page, up, index) {
+  const before = page.copies.length;
+  page.frame(index);
+  assert.equal(page.copies.length, before + 1);
+  page.copies.at(-1)();
+  await flush();
+  const view = new DataView(up.sent.filter(x => typeof x !== 'string').at(-1));
+  up.receive({ accepted: view.getFloat64(4, true) });
+  return view.getUint32(0, true);
+}
+for (const [width,height,frame,flags] of [
+  [854,480,{},2], [1280,720,{ color: { fullRange: true } },66], [1920,1080,{ format: 'I420' },8],
+  [1280,720,{ format: 'I420', color: { fullRange: true } },72], [2560,1440,{},2], [3840,2160,{},2], [960,540,{ color: { primaries: 'bt470bg', matrix: 'bt470bg' } },0],
+  [961,541,{ format: 'I420' },0], [800,450,{ rotation: 180 },0], [800,450,{ flip: true },0], [450,800,{ rotation: 90 },0],
+  [800,450,{ crop: { x: 1 } },0], [800,450,{ format: 'RGBA' },0],
+]) {
+  const writes = [], track = { async write(f) { writes.push([f.timestamp, f.displayWidth, f.displayHeight]); } };
+  const page = fixture('granted', { player, track, width, height, fps: 30, frame });
+  const { session, connected } = startPage(page, limits, 'detailed');
+  const [up] = page.sockets;
+  up.open();
+  const down = page.sockets[1]; down.open(); configure(up, down); await connected;
+  assert.equal(await submit(page, up, 10), flags | 1);
+  down.receive(reply(false));
+  assert.equal(await submit(page, up, 11), flags);
+  down.receive(reply(true, 1500));
+  track.decoder.complete();
+  for (const step of [92,17,17]) { page.advance(step); page.timeout(); await flush(); }
+  assert.deepEqual(writes, [333333,350000,366667].map(t => [t,width,height]));
+  assert.equal(page.openFrames, 0);
+  assert.equal(page.report().media.queued, 0);
+  await submit(page, up, 12);
+  down.receive(reply(true, 4500));
+  const stale = track.decoder;
+  await submit(page, up, 13);
+  stale.error(Error('reset'));
+  assert.equal(configs(up).length, 2);
+  down.receive(reply(true, 7500));
+  configure(up, down);
+  stale.complete();
+  assert.equal(page.openFrames, 0);
+  await submit(page, up, 14);
+  down.receive(reply(false));
+  await submit(page, up, 15);
+  down.receive(reply(true, 1500));
+  track.decoder.error(Error('persistent failure'));
+  assert.equal(configs(up).length, 2);
+  assert.equal(up.readyState, 3);
+  assert.equal(page.outputVideo.srcObject, null);
+  assert.equal(page.openFrames, 0);
+  session.stop();
+}
+console.log('Unified 480p to 4K, YUV, RGBA, odd sizes, geometry, stale replies, decoder restart and repeated failure passed.');
+for (const overrides of [{ pixelFormat: 'hevc-lossless' }, { annexB: false }, { nv12: false },
+                         { mime: '' }, { width: 8 }, { inputHeight: 8 }, { asyncUplink: false }]) {
+  const page = fixture('granted', { player });
+  const { connected } = startPage(page, limits);
+  const [up] = page.sockets;
+  up.open();
+  const down = page.sockets[1]; down.open(); await connected;
+  configure(up, down, overrides);
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  assert.ok(!('webVfgHidden' in page.video.dataset));
+}
+{
+  const page = fixture('granted', { player, track: false });
+  const { connected } = startPage(page, limits);
+  page.sockets[0].open(); page.sockets[1].open();
+  await assert.rejects(connected);
+  assert.equal(configs(page.sockets[0]).length, 0);
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  assert.match(page.document.documentElement.dataset.webVfgLastStatus, /生成视频轨不可用/);
+}
+for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect']) {
+  let finish;
+  const track = { async write() {
+    if (mode === 'disconnect') return new Promise(resolve => { finish = resolve; });
+    if (mode === 'timeout') return new Promise(() => {});
+    if (mode === 'rejected') throw Error('write failed');
+  } };
+  const page = fixture('granted', { player, track, fps: 30 });
+  const { connected } = startPage(page, limits, 'detailed');
+  const [up] = page.sockets;
+  up.open();
+  const down = page.sockets[1]; down.open(); configure(up, down); await connected;
+  const old = track.generator;
+  if (mode === 'ended') old.onended();
+  else {
+    await submit(page, up, 10);
+    down.receive(reply(false));
+    page.advance(66); page.timeout(); await flush();
+    if (mode === 'disconnect') {
+      assert.equal(page.openFrames, 1);
+      down.onclose({ code: 1006 });
+      assert.equal(page.openFrames, 0);
+      finish();
+      await flush();
+      assert.equal(page.openFrames, 0);
+      assert.equal(page.outputVideo.srcObject, null);
+      continue;
+    }
+    if (mode === 'timeout') { page.advance(1000); page.timeout(); }
+    if (mode === 'noMatch') {
+      for (let i = 11; i <= 60 && configs(up).length === 1; ++i) {
+        await submit(page, up, i);
+        down.receive(reply(true, (i - 11) * 3000 + 1500));
+        track.decoder.complete();
+        for (const step of [51, 17]) {
+          if (configs(up).length !== 1) break;
+          page.advance(step); page.timeout(); await flush();
+        }
+      }
+    }
+  }
+  assert.equal(configs(up).length, 2, mode);
+  assert.equal(page.openFrames, 0);
+  configure(up, down);
+  old.onended();
+  assert.equal(up.readyState, 1);
+  track.generator.onended();
+  assert.equal(up.readyState, 3);
+  assert.equal(page.outputVideo.srcObject, null);
+  assert.ok(!('webVfgHidden' in page.video.dataset));
+}
+console.log('Track API absence, configuration rejection, ended, unmatched, timeout and write failure passed.');

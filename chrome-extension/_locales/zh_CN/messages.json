@@ -156,8 +156,8 @@
   "handshakeValidated": {
     "message": "本机后台已通过握手校验，连接在完成前中断。"
   },
-  "hevcFragmentInvalid": {
-    "message": "本机 HEVC 片段格式异常。"
+  "hevcPacketInvalid": {
+    "message": "本机返回的 HEVC 数据包格式异常。"
   },
   "hlsChildPlaylist": {
     "message": "HLS 子清单"
@@ -446,31 +446,8 @@
   "missingSockets": {
     "message": "本机后台缺少双 WebSocket 连接信息，请更新后台。"
   },
-  "mseBacklog": {
-    "message": "MSE 回显积压。"
-  },
-  "mseCspBlocked": {
-    "message": "网页 CSP 的 media-src 禁止 HEVC 回显使用的 blob 地址"
-  },
-  "mseDecodeFailed": {
-    "message": "Chrome HEVC 解码失败。"
-  },
-  "msePlaybackFailed": {
-    "message": "HEVC 回显失败，当前继续播放原视频。"
-  },
-  "msePlaybackFailedWithReason": {
-    "message": "HEVC 回显失败（$arg1$）当前继续播放原视频。",
-    "placeholders": {
-      "arg1": {
-        "content": "$1"
-      }
-    }
-  },
-  "mseRejectedFragment": {
-    "message": "MSE 拒绝 HEVC 片段。"
-  },
-  "mseUnsupported": {
-    "message": "Chrome 不支持无损 HEVC Main MSE 回显。"
+  "trackPlaybackFailed": {
+    "message": "生成视频轨不可用，当前继续播放原视频。"
   },
   "operationUnsupported": {
     "message": "不支持的操作。"
@@ -888,7 +865,6 @@
       "value": { "content": "$1" }
     }
   },
-  "statsAppend": { "message": "MSE 追加" },
   "statsCallbackMisses": {
     "message": "源回调漏采 $value$",
     "placeholders": {
@@ -958,7 +934,7 @@
   },
   "statsP95": { "message": "延迟 P95（ms）· 近 5 秒样本" },
   "statsPipeline": {
-    "message": "上行 $value$ · ISOLATED 双 WebSocket · HEVC/MSE",
+    "message": "上行 $value$ · ISOLATED 双 WebSocket · HEVC 生成轨",
     "placeholders": {
       "value": { "content": "$1" }
     }
@@ -984,6 +960,7 @@
   "statsDispatch": { "message": "源回调调度延迟" },
   "statsCaptureSync": { "message": "取帧同步耗时" },
   "statsCopyCall": { "message": "已发送帧 copyTo 同步耗时" },
+  "rgba_trackColor": { "message": "统一生成轨色彩" },
   "rgba_geometry": { "message": "尺寸或裁剪不兼容" },
   "rgba_format": { "message": "源格式不支持" },
   "rgba_hostLayout": { "message": "Host 不支持源格式" },
@@ -999,17 +976,16 @@
     }
   },
   "statsReceived": {
-    "message": "收到回包 $value$",
+    "message": "收到插帧 $value$",
     "placeholders": {
       "value": { "content": "$1" }
     }
   },
-  "statsAppended": {
-    "message": "MSE 已追加 $value$",
-    "placeholders": {
-      "value": { "content": "$1" }
-    }
-  },
+  "statsTrackWritten": { "message": "生成轨已写入 $value$", "placeholders": { "value": { "content": "$1" } } },
+  "statsTrackMisses": { "message": "插帧超时 $value$", "placeholders": { "value": { "content": "$1" } } },
+  "statsTrackTarget": { "message": "目标预留 $value$ ms", "placeholders": { "value": { "content": "$1" } } },
+  "statsTrackWrite": { "message": "回包至写轨完成" },
+  "statsAfterWrite": { "message": "写轨至预计呈现" },
   "statsCompositor": {
     "message": "合成提交 $value$",
     "placeholders": {
@@ -1040,7 +1016,6 @@
   "statsUpload": { "message": "上行" },
   "statsVfg": { "message": "GPU 上传与 VFG" },
   "statsWaiting": { "message": "等待原视频播放…" },
-  "statsAfterAppend": { "message": "追加至预计呈现" },
   "statsCallbackBasis": { "message": "（有效回调）" },
   "statsCaptureCoverage": {
     "message": "取帧覆盖率 $coverage$ · 近 $seconds$ 秒",
@@ -1055,14 +1030,6 @@
     "placeholders": { "reason": { "content": "$1" } }
   },
   "statsInputStage": { "message": "源与上行" },
-  "statsMseLead": {
-    "message": "缓冲余量 $value$ ms",
-    "placeholders": { "value": { "content": "$1" } }
-  },
-  "statsMseWaits": {
-    "message": "MSE 等待 $value$ 次",
-    "placeholders": { "value": { "content": "$1" } }
-  },
   "statsOrdinalBaseline": { "message": "本窗口开始时缺少可靠的呈现序号基准。" },
   "statsOrdinalInvalid": { "message": "呈现序号缺失或无效。" },
   "statsOrdinalReset": { "message": "呈现序号重复或倒退。" },

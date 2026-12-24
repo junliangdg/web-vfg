@@ -6,15 +6,24 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { nativeFixture } from './native-host-fixture.mjs';
 
-const dir = resolve(process.argv[2] ?? 'build/native-colors-' + Date.now());
+const large = process.argv.includes('--midpoint');
+const [directory, executable, hostPath] = process.argv.slice(2).filter(arg => arg !== '--midpoint');
+const dir = resolve(directory ?? 'build/native-colors-' + Date.now());
 await mkdir(dir);
-const ffmpeg = process.argv[3] ?? 'ffmpeg';
+const ffmpeg = executable ?? 'ffmpeg';
 const outPath = join(dir, 'native-before-encode.nv12');
 const { host, closed, rpc, socket } = await nativeFixture({
   WEBVFG_INGRESS_TRACE: dir, WEBVFG_INGRESS_HASH: '1', WEBVFG_HEVC_REFERENCE: outPath,
-}, process.argv[4] && resolve(process.argv[4]));
-const event = (socket, name) => once(socket, name, { signal: AbortSignal.timeout(15000) });
-const width = 1024, height = 576, lumaSize = width * height, bytes = lumaSize * 3 / 2;
+}, hostPath && resolve(hostPath));
+function event(socket, name) {
+  const failure = Error('Missing ' + name + ' on ' + new URL(socket.url).pathname);
+  return once(socket, name, { signal: AbortSignal.timeout(15000) }).catch(cause => {
+    failure.cause = cause;
+    throw failure;
+  });
+}
+const [width, height] = large ? [2560, 1440] : [1024, 576];
+const lumaSize = width * height, bytes = lumaSize * 3 / 2;
 const hash = data => createHash('sha256').update(data).digest('hex');
 const decode = value => value < .081 ? value / 4.5 : ((value + .099) / 1.099) ** (1 / .45);
 const encode = value => value < .018 ? 4.5 * value : 1.099 * value ** .45 - .099;
@@ -77,57 +86,67 @@ try {
   up = socket(session.port, 'frames', session.directTicket); await event(up, 'open');
   down = socket(session.outputPort, 'output', session.outputTicket); await event(down, 'open');
   const configPending = event(down, 'message');
-  up.send(JSON.stringify({ type: 'configure', generation: 1, width, height }));
+  up.send(JSON.stringify({ type: 'configure', generation: 1, width, height, output: 'midpoint-v1' }));
   const config = JSON.parse((await configPending)[0].data);
   assert.equal(config.yuvColorV1, true, config.error);
   assert.equal(config.nv12, true);
   assert.equal(config.i420Input, true);
-  const chunks = [Buffer.from(config.init, 'base64')];
+  assert.ok(config.annexB && config.pixelFormat === 'hevc-midpoint-v1');
+  const chunks = [];
   const expectedHashes = [];
   const expectedColors = [];
-  for (const [index, sample] of samples.entries()) {
-    const { payload, colors } = bars(sample);
-    const pts = index / 30;
-    const prefix = Buffer.alloc(12); prefix.writeUInt32LE(1 | sample.flags); prefix.writeDoubleLE(pts, 4);
-    const ack = event(up, 'message'), result = event(down, 'message');
-    up.send(Buffer.concat([prefix, payload]));
-    assert.equal(JSON.parse((await ack)[0].data).accepted, pts);
-    const data = Buffer.from((await result)[0].data);
-    assert.equal(data.readUInt32LE(32), 1);
-    chunks.push(data.subarray(56));
-    expectedHashes.push([Math.round(pts * 1e6), hash(payload)]);
-    expectedColors.push({ flags: sample.flags, colors: colors.map(color => reference(color, sample)) });
-  }
-  // Exercise direct RGBA upload between YUV frames, including non-opaque input alpha.
-  for (const [flags, value] of [[1, 63], [3 | 64, 197]]) {
-    const pts = expectedColors.length / 30;
-    const rgba = flags === 1;
-    const payload = Buffer.alloc(rgba ? lumaSize * 4 : bytes, 128);
-    if (rgba) payload.fill(Buffer.from([value, value, value, 0]));
-    else payload.fill(value, 0, lumaSize);
+  let index = 0;
+  async function sendSample(flags, payload, reset) {
+    const pts = index++ / 30;
     const header = Buffer.alloc(12);
-    header.writeUInt32LE(flags);
+    header.writeUInt32LE(flags | Number(reset));
     header.writeDoubleLE(pts, 4);
     const ack = event(up, 'message'), result = event(down, 'message');
     up.send(Buffer.concat([header, payload]));
     assert.equal(JSON.parse((await ack)[0].data).accepted, pts);
-    chunks.push(Buffer.from((await result)[0].data).subarray(56));
+    const data = Buffer.from((await result)[0].data);
+    if (flags && expectedHashes.length < 24) expectedHashes.push([Math.round(pts * 1e6), hash(payload)]);
+    assert.equal(data.readUInt32LE(32), Number(!reset));
+    assert.equal(data.length === 56, reset);
+    if (!reset) chunks.push(data.subarray(56));
+  }
+  // A static pair yields one generated picture with known reference colours.
+  for (const sample of large ? [samples[0]] : samples) {
+    const { payload, colors } = bars(sample);
+    await sendSample(sample.flags, payload, true);
+    for (let i = 0; i < (large ? 15 : 1); i++) {
+      await sendSample(sample.flags, payload, false);
+      expectedColors.push({ flags: sample.flags, colors: colors.map(color => reference(color, sample)) });
+    }
+  }
+  for (const [flags, value] of large ? [] : [[0, 63], [2 | 64, 197]]) {
+    const payload = Buffer.alloc(flags ? bytes : lumaSize * 4, 128);
+    if (!flags) payload.fill(Buffer.from([value, value, value, 0]));
+    else payload.fill(value, 0, lumaSize);
+    await sendSample(flags, payload, true);
+    await sendSample(flags, payload, false);
     expectedColors.push({ flags, colors: Array(8).fill([value, 128, 128]) });
   }
   // Push the last 4 KiB of the buffered development dump out before forcing a disconnect.
   const extra = Buffer.alloc(12 + bytes, 128);
-  extra.writeUInt32LE(3);
-  extra.writeDoubleLE(.9, 4);
+  extra.writeUInt32LE(2);
+  extra.writeDoubleLE(index / 30, 4);
   const flushAck = event(up, 'message'), flushOutput = event(down, 'message');
   up.send(extra);
   await Promise.all([flushAck, flushOutput]);
-  // Reject colour flags on an otherwise valid RGB frame, before granting credit.
-  const invalid = Buffer.alloc(12 + lumaSize * 4, 128);
-  invalid.writeUInt32LE(32);
-  invalid.writeDoubleLE(1, 4);
+  if (large) expectedHashes.push([Math.round(index / 30 * 1e6), hash(extra.subarray(12))]);
+  // Reject the retired mode bit on NV12 or colour flags on RGB before granting credit.
+  const invalid = Buffer.alloc(12 + (large ? bytes : lumaSize * 4), 128);
+  invalid.writeUInt32LE(large ? 512 | 2 : 32);
+  invalid.writeDoubleLE(2, 4);
   const error = event(down, 'message');
+  let unexpectedAck = false;
+  up.addEventListener('message', () => { unexpectedAck = true; });
+  const closing = event(down, 'close');
   up.send(invalid);
   assert.equal(JSON.parse((await error)[0].data).errorCode, 'invalid_frame');
+  assert.equal((await closing)[0].code, 1011);
+  assert.equal(unexpectedAck, false);
   await rpc('stop', { sessionId: session.sessionId });
   host.stdin.end();
   await closed;
@@ -147,7 +166,7 @@ try {
     expected.maxError = Math.max(...actual.flatMap((pixel, index) => pixel.map((value, channel) => Math.abs(value - expected.colors[index][channel]))));
     assert.ok(expected.maxError <= 3, JSON.stringify(expected));
   }
-  const streamPath = join(dir, 'native-colors.mp4');
+  const streamPath = join(dir, 'native-colors.hevc');
   await writeFile(streamPath, Buffer.concat(chunks));
   const decoded = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', streamPath, '-fps_mode', 'passthrough', '-pix_fmt', 'nv12', '-f', 'rawvideo', '-'],
     { windowsHide: true, maxBuffer: (expectedColors.length + 1) * bytes });

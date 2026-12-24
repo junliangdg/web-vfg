@@ -85,12 +85,12 @@ try {
     await event(down, 'open');
   }
   const pending = event(receiver ?? down, 'message');
-  up.send(JSON.stringify({ type: 'configure', generation: 1, width, height }));
+  up.send(JSON.stringify({ type: 'configure', output: 'midpoint-v1', generation: 1, width, height }));
   const [configuration] = await pending;
   if (receiver) assert.equal(configuration.type, 'configured');
   const configured = JSON.parse(configuration.data);
-  assert.ok(configured.nv12 && configured.init, JSON.stringify(configured));
-  const fragments = ffmpeg ? [Buffer.from(configured.init, 'base64')] : null;
+  assert.ok(configured.nv12 && configured.annexB && configured.pixelFormat === 'hevc-midpoint-v1');
+  const fragments = ffmpeg ? [] : null;
   if (tcp) {
     const upload = sockets.get(session.port), download = sockets.get(session.outputPort);
     assert.ok(upload && (receiver || download), 'Missing Node WebSocket transport');
@@ -153,10 +153,10 @@ try {
     }
     assert.ok(data instanceof ArrayBuffer);
     const packet = new DataView(data), group = groups[received];
-    assert.ok(data.byteLength > 56);
+    assert.ok(received ? data.byteLength > 56 : data.byteLength === 56);
     assert.equal(packet.getUint32(28, true), received + 1);
     const pictures = received ? 2 : 1, duration = packet.getUint32(52, true);
-    assert.equal(packet.getUint32(32, true), pictures);
+    assert.equal(packet.getUint32(32, true), pictures - 1);
     assert.equal(packet.getUint32(48, true), tick);
     if (received) assert.equal(duration, 1500);
     tick += pictures * duration;
@@ -166,7 +166,7 @@ try {
     group.muxedAtHost = packet.getFloat64(4, true);
     group.writeStartedAtHost = packet.getFloat64(12, true);
     group.bytes = data.byteLength - 56;
-    if (fragments && received < 17) fragments.push(Buffer.from(data, 56));
+    if (fragments && received < 33) fragments.push(Buffer.from(data, 56));
     received++;
   });
   if (receiver) receiver.on('message', receive);
@@ -235,7 +235,7 @@ try {
   for (const [index, row] of data.entries()) {
     assert.equal(row.length, fields.length);
     assert.equal(row[0], index + 1);
-    assert.equal(row[1], index ? 2 : 1);
+    assert.equal(row[1], index ? 1 : 0);
   }
   function stats(samples) {
     const sorted = samples.sort((a, b) => a - b);
@@ -264,7 +264,7 @@ try {
   const sentFps = (count - warmup - 1) * 1000 / (groups.at(-1).sent - groups[warmup].sent);
   let pixels;
   if (fragments) {
-    const stream = join(directory, 'first-output.mp4');
+    const stream = join(directory, 'first-output.hevc');
     await writeFile(stream, Buffer.concat(fragments));
     const decoded = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', stream,
       '-frames:v', '32', '-fps_mode', 'passthrough', '-pix_fmt', 'nv12', '-f', 'rawvideo', '-'],
@@ -282,7 +282,7 @@ try {
     pixels = { pictures: 32, bytes: reference.length, hashes };
   }
   report = { width, height, fps: 30, sentFps, minIntervalMs, cadence, inputFrames, sha256: createHash('sha256').update(input).digest('hex'),
-    warmup, steadyFrom, steadyUntil, accepted: count, received: count, pictures: 2 * count - 1, drainGroups: 0,
+    warmup, steadyFrom, steadyUntil, accepted: count, received: count, pictures: count - 1, drainGroups: 0,
     stages, groups, hostTrace, pixels, reuseInput, separateReceiver, pageCredits, largeWindow, gcEvents };
 } finally {
   if (tcpStarted) tcp.finish();

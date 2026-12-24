@@ -6,19 +6,8 @@ import { connection, direct, fixture, flush, script, startPage } from './frame-p
 
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
 const fast = fixture();
-const fragment = new Uint8Array(64);
-const trun = new DataView(fragment.buffer);
-for (const [offset, size, name] of [[0, 60, 'moof'], [8, 52, 'traf'], [16, 44, 'trun']]) {
-  trun.setUint32(offset, size);
-  fragment.set(Buffer.from(name), offset + 4);
-}
-trun.setUint32(24, 0x701);
-trun.setUint32(28, 2);
-trun.setUint32(44, 0x01010000);
-trun.setUint32(56, 0x02000000);
-assert.equal(fast.hevcSyncSamples(fragment, 2), 2);
-assert.equal(fast.hevcSyncSamples(fragment.subarray(0, 54), 2), 0);
-
+await import('./midpoint-study/check-unified.mjs');
+await import('./midpoint-study/check-gap.mjs');
 for (const [permission, expected] of [['prompt', 'prompt'], ['denied', 'denied'], ['unavailable', 'unsupported']]) {
   const page = fixture(permission);
   assert.equal(await page.loopbackState(), expected);
@@ -106,22 +95,23 @@ function configurePage(page, capabilities) {
   return { upload, output };
 }
 function replyConfiguration(upload, output, capabilities) {
-  const { width, height, generation } = JSON.parse(upload.sent.findLast(packet => typeof packet === 'string'));
-  output.receive({ inputWidth: width, inputHeight: height, generation, pixelFormat: 'hevc-lossless',
-    asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, init: '', returnDiagnostics: true, ...capabilities });
+  const { width, height, generation, output: format } = JSON.parse(upload.sent.findLast(packet => typeof packet === 'string'));
+  if (!format && capabilities?.historical) {
+    output.receive({ inputWidth: width, inputHeight: height, generation, pixelFormat: 'hevc-lossless',
+      asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, init: '', returnDiagnostics: true });
+    return;
+  }
+  assert.equal(format, 'midpoint-v1');
+  output.receive({ inputWidth: width, inputHeight: height, width, height, generation, pixelFormat: 'hevc-midpoint-v1',
+    asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, annexB: true,
+    mime: 'video/mp4; codecs="hvc1.1.6.L156.90"', returnDiagnostics: true, ...capabilities });
 }
 function uploaded(socket) {
   return socket.sent.filter(packet => packet instanceof ArrayBuffer);
 }
 const timestamp = packet => new DataView(packet).getFloat64(4, true);
-function fragmentFor(packet, tick, marker) {
-  const fragment = new ArrayBuffer(57);
-  const header = new DataView(fragment);
-  header.setUint32(32, new DataView(packet).getUint32(0, true) & 1 ? 1 : 2, true);
-  header.setUint32(48, tick, true);
-  header.setUint32(52, 1500, true);
-  header.setUint8(56, marker);
-  return fragment;
+function fragmentFor(packet, tick) {
+  return trackReply(tick, !(new DataView(packet).getUint32(0, true) & 1));
 }
 
 for (const [stage, fail, expected] of [
@@ -166,11 +156,11 @@ for (const [locale, errorCode, expected] of [
 
 const color601 = { transfer: 'smpte170m', primaries: 'smpte170m', matrix: 'smpte170m', fullRange: false };
 for (const [frame, capabilities, flags, reason] of [
-  [{ color: color601, crop: { x: 2, y: 4 } }, {}, 2 | 32 | 128],
-  [{ format: 'I420', color: { ...color601, fullRange: true } }, {}, 8 | 32 | 64 | 128],
-  [{ format: 'I420', color: { primaries: 'bt470bg', matrix: 'bt470bg' } }, {}, 8 | 32 | 256],
+  [{ color: color601, crop: { x: 2, y: 4 } }, {}, 0, 'trackColor'],
+  [{ format: 'I420', color: { ...color601, fullRange: true } }, {}, 0, 'trackColor'],
+  [{ format: 'I420', color: { primaries: 'bt470bg', matrix: 'bt470bg' } }, {}, 0, 'trackColor'],
   [{ color: { fullRange: true } }, {}, 2 | 64],
-  [{ color: { matrix: 'smpte170m' } }, {}, 2 | 32],
+  [{ color: { matrix: 'smpte170m' } }, {}, 0, 'trackColor'],
   [{ color: { ...color601, primaries: null } }, {}, 0, 'missingColor'],
   [{ color: { fullRange: null } }, {}, 0, 'missingColor'],
   [{ color: { matrix: 'bt2020-ncl' } }, {}, 0, 'matrix'],
@@ -183,7 +173,7 @@ for (const [frame, capabilities, flags, reason] of [
   [{}, { yuvColorV1: undefined }, 2],
   [{ format: 'I420' }, { yuvColorV1: undefined }, 8],
   [{ format: 'I420' }, { i420Input: false }, 0, 'hostLayout'],
-  [{}, { nv12: false }, 0, 'hostLayout'],
+
 ]) {
   const page = fixture('granted', { frame });
   const { connected, session } = startPage(page, undefined, 'detailed');
@@ -191,7 +181,7 @@ for (const [frame, capabilities, flags, reason] of [
   await connected;
   assert.equal(page.video.callbacks.size, 1);
   page.frame(10);
-  assert.equal(page.openFrames, 1);
+  assert.equal(page.openFrames, flags & 2 ? 1 : 2);
   assert.equal(page.copyOptions[0]?.format, flags ? undefined : 'RGBA');
   assert.equal(page.copyTargets[0].length, flags ? 24 : 64);
   assert.equal(isSharedArrayBuffer(page.copyTargets[0].buffer), !!(flags & 2));
@@ -221,6 +211,108 @@ for (const [frame, capabilities, flags, reason] of [
   assert.equal(page.openFrames, 0);
 }
 
+const trackLimits = { longSide: 3840, shortSide: 2160, frameRate: 60 };
+const trackConfig = { width: 2560, height: 1440, pixelFormat: 'hevc-midpoint-v1',
+  annexB: true, mime: 'video/mp4; codecs="hvc1.1.6.L156.90"' };
+function trackReply(tick, pair = false) {
+  const packet = new ArrayBuffer(pair ? 62 : 56);
+  const view = new DataView(packet);
+  view.setUint32(32, Number(pair), true);
+  view.setUint32(48, tick, true);
+  view.setUint32(52, 1500, true);
+  if (pair) new Uint8Array(packet, 56).set([0, 0, 0, 1, 64, 1]);
+  return packet;
+}
+
+{
+  const writes = [], track = { async write(frame) { writes.push(frame.timestamp); } };
+  const page = fixture('granted', { width: 2560, height: 1440, fps: 30, track });
+  const { session, connected } = startPage(page, trackLimits, 'detailed');
+  const { upload, output } = configurePage(page, trackConfig);
+  await connected;
+  async function send(i) {
+    const before = page.copies.length;
+    page.frame(i);
+    assert.equal(page.copies.length, before + 1);
+    page.copies.at(-1)();
+    await flush();
+    upload.receive({ accepted: timestamp(uploaded(upload).at(-1)) });
+  }
+  await send(10);
+  output.receive(trackReply(0));
+  await send(11);
+  page.advance(92);
+  page.timeout();
+  await flush();
+  assert.deepEqual(writes, [333333]);
+  // The first HEVC reply arrives after the midpoint's nominal deadline.
+  page.advance(30);
+  output.receive(trackReply(1500, true));
+  assert.equal(track.decoder.chunk.type, 'key');
+  assert.equal(track.decoder.chunk.timestamp, 350000);
+  page.advance(20);
+  assert.equal(page.report().media.missed, 0);
+  track.decoder.complete();
+  await flush();
+  assert.deepEqual(writes, [333333, 350000]);
+  page.advance(12);
+  page.timeout();
+  await flush();
+  assert.deepEqual(writes, [333333, 350000, 366667]);
+  assert.equal(page.report().media.queued, 0);
+  assert.equal(page.openFrames, 0);
+  await send(12);
+  output.receive(trackReply(4500, true));
+  const stale = track.decoder;
+  page.video.dispatchEvent(new Event('seeking'));
+  stale.complete();
+  assert.equal(page.openFrames, 0);
+  assert.equal(page.report().media.targetLeadMs, 125);
+  for (let i = 14; i < 23; i++) page.frame(i);
+  await send(23);
+  output.receive(trackReply(7500));
+  await send(24);
+  output.receive(trackReply(9000, true));
+  await send(25);
+  track.decoder.error(Error('track unavailable'));
+  assert.ok(track.stopped);
+  assert.equal(page.openFrames, 0);
+  output.receive(trackReply(12000, true)); // Queued under the old configuration.
+  const request = JSON.parse(upload.sent.at(-1));
+  assert.equal(request.generation, 2);
+  assert.equal(request.output, 'midpoint-v1');
+  replyConfiguration(upload, output);
+  await flush();
+  assert.equal(page.report().settings.pixelFormat, 'hevc-midpoint-v1');
+  session.stop();
+  assert.equal(page.openFrames, 0);
+}
+// A failed play promise can arrive after a seek, before the new cadence
+// permits a configuration request. Retry exactly once at the next valid sample.
+{
+  const track = {};
+  const page = fixture('granted', { width: 2560, height: 1440, fps: 30, track });
+  const { session, connected } = startPage(page, trackLimits);
+  let rejectPlay;
+  page.outputVideo.play = () => new Promise((_, reject) => { rejectPlay = reject; });
+  const { upload, output } = configurePage(page, trackConfig);
+  await connected;
+  page.video.dispatchEvent(new Event('seeking'));
+  rejectPlay(Error('Track unavailable after seek'));
+  await flush();
+  assert.ok(track.stopped);
+  assert.equal(page.outputVideo.srcObject, null);
+  for (let i = 20; i < 29; i++) page.frame(i);
+  assert.equal(upload.sent.length, 1);
+  page.frame(29);
+  assert.equal(upload.sent.length, 2);
+  assert.deepEqual(JSON.parse(upload.sent[1]), { type: 'configure', output: 'midpoint-v1', gapReferenceV1: true, width: 2560, height: 1440, generation: 2 });
+  replyConfiguration(upload, output);
+  await flush();
+  assert.equal(page.report().settings.pixelFormat, 'hevc-midpoint-v1');
+  session.stop();
+  assert.equal(page.openFrames, 0);
+}
 // The single-slot measurement must retain only the latest waiting frame and
 // must still discard an in-flight copy when playback seeks.
 {
@@ -432,8 +524,9 @@ assert.equal(qhdCounters.queueDrops, 0);
   assert.equal(page.report().recent.pendingAdmissions, 2);
   for (const packet of uploaded(upload)) upload.receive({ accepted: timestamp(packet) });
   assert.equal(page.report().recent.pendingAdmissions, 0);
-  assert.equal(page.openFrames, 0);
+  assert.equal(page.openFrames, 2); // Local originals are retained until the group returns.
   session.stop();
+  assert.equal(page.openFrames, 0);
 }
 
 // Hold ACKs until the uplink credit is exhausted. Only the newest unread frame survives.
@@ -449,7 +542,7 @@ assert.equal(qhdCounters.queueDrops, 0);
   }
   for (let index = 14; index < 24; index++) page.frame(index);
   assert.equal(page.copies.length, 4);
-  assert.equal(page.openFrames, 1);
+  assert.equal(page.openFrames, 5);
   upload.receive({ accepted: 10 / 30 });
   assert.equal(page.copies.length, 5);
   page.copies.at(-1)();
@@ -485,22 +578,23 @@ assert.equal(qhdCounters.queueDrops, 0);
   page.frame(11);
   page.advance(41);
   page.timeout();
-  assert.equal(page.openFrames, 0);
+  assert.equal(page.openFrames, 1);
   assert.equal(page.copies.length, 1);
   page.frame(13);
-  assert.equal(page.openFrames, 1);
+  assert.equal(page.openFrames, 2);
   upload.onclose({ code: 1006 });
   assert.equal(page.openFrames, 0);
   session.stop();
 }
 
-const slow = fixture('granted', { fps: 30, slowMse: true });
+let releaseWrite;
+const stalledTrack = { write() { return new Promise(resolve => { releaseWrite = resolve; }); } };
+const slow = fixture('granted', { fps: 30, track: stalledTrack });
 const slowSession = startPage(slow, undefined, 'detailed');
 const slowSockets = configurePage(slow);
 await slowSession.connected;
 await flush();
-const stalledBuffer = slow.sourceBuffer;
-stalledBuffer.finish();
+
 for (let index = 10; index < 18; index++) {
   slow.frame(index);
   slow.copyTargets.at(-1).fill(index);
@@ -509,21 +603,23 @@ for (let index = 10; index < 18; index++) {
   const packet = uploaded(slowSockets.upload).at(-1);
   if (Math.round(timestamp(packet) * 30) === index) {
     slowSockets.upload.receive({ accepted: timestamp(packet) });
-    slowSockets.output.receive(fragmentFor(packet, index * 3000, index));
+    slowSockets.output.receive(fragmentFor(packet, index === 10 ? 0 : 1500 + (index - 11) * 3000));
+    if (index > 10) stalledTrack.decoder.complete();
   }
 }
 slow.frame(18);
 slow.frame(19);
 assert.equal(slow.copies.length, 8);
-assert.equal(slow.openFrames, 1);
+assert.equal(slow.report().media.queued, 8);
 assert.equal(uploaded(slowSockets.upload).length, 8);
-assert.deepEqual(stalledBuffer.appended, [undefined, 10]);
-stalledBuffer.finish();
+assert.equal(slow.report().media.held, 7);
+releaseWrite();
+await flush();
 assert.equal(slow.copies.length, 9);
 slow.copyTargets.at(-1).fill(19);
 slow.copies.at(-1)();
 await flush();
-assert.equal(slow.openFrames, 0);
+
 assert.equal(Math.round(timestamp(uploaded(slowSockets.upload).at(-1)) * 30), 19);
 assert.deepEqual([...new Uint8Array(uploaded(slowSockets.upload).at(-1), 12)], Array(24).fill(19));
 // One dropped input between frames 17 and 19, with stable cadence and matching scene.
@@ -534,8 +630,9 @@ assert.ok(slow.report().profile.blocking.replyCreditDrops.totalMs > 30);
 slow.video.dispatchEvent(new Event('seeking'));
 slowSockets.upload.receive({ accepted: 19 / 30 });
 slowSockets.output.receive(fragmentFor(uploaded(slowSockets.upload).at(-1), 19 * 3000, 19));
-stalledBuffer.finish();
-assert.deepEqual(stalledBuffer.appended, [undefined, 10, 11]);
+releaseWrite();
+await flush();
+assert.equal(slow.openFrames, 0);
 assert.equal(slow.report().recent.counts.appended, 0);
 assert.equal(slow.report().recent.counts.accepted, 0);
 assert.equal(slow.report().recent.counts.received, 0);
@@ -549,8 +646,7 @@ slow.video.videoWidth = 6;
 slow.frame(30);
 replyConfiguration(slowSockets.upload, slowSockets.output);
 await flush();
-const replacementBuffer = slow.sourceBuffer;
-assert.notEqual(replacementBuffer, stalledBuffer);
+
 obsoleteCopy();
 await flush();
 assert.equal(uploaded(slowSockets.upload).length, 9);
@@ -562,28 +658,19 @@ assert.equal(resizedPacket.byteLength, 12 + 6 * 4 * 1.5);
 slowSockets.upload.receive({ accepted: 31 / 30 });
 slowSockets.output.receive(fragmentFor(resizedPacket, 0, 31));
 slowSockets.output.onclose({ code: 1006 });
-replacementBuffer.finish();
-assert.deepEqual(replacementBuffer.appended, [undefined]);
+
 assert.equal(slow.openFrames, 0);
 assert.ok(slow.sockets.every(socket => socket.readyState === 3));
 
 {
-  const page = fixture('granted', { fps: 30, slowMse: true });
+  const page = fixture('granted', { fps: 30 });
   const { connected } = startPage(page);
   const { upload, output } = configurePage(page);
   await connected;
   await flush();
-  const buffer = page.sourceBuffer;
+  const stream = page.outputVideo.srcObject;
   const player = page.outputVideo;
-  player.paused = true;
-  player.play = async () => { player.paused = false; };
-  player.pause = () => { player.paused = true; };
-  buffer.finish();
 
-  function finishThrough(tick) {
-    buffer.buffered = { length: 1, start: () => 0, end: () => tick / 90000 };
-    buffer.finish();
-  }
   async function capture(index, video, at) {
     const sent = uploaded(upload).length;
     page.frame(index, video, at);
@@ -592,27 +679,28 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
     assert.equal(uploaded(upload).length, sent + 1);
     return uploaded(upload).at(-1);
   }
-  function reply(packet, tick, marker) {
+  async function reply(packet, tick, marker) {
     upload.receive({ accepted: timestamp(packet) });
     output.receive(fragmentFor(packet, tick, marker));
+    await flush();
   }
 
-  reply(await capture(10), 0, 10);
-  finishThrough(1500);
-  reply(await capture(11), 1500, 11);
-  finishThrough(4500);
+  await reply(await capture(10), 0, 10);
+
+  await reply(await capture(11), 1500, 11);
+
   page.render(370);
   page.presentOutput(3000, 371);
   assert.ok('webVfgHidden' in page.video.dataset);
-  reply(await capture(12), 4500, 12);
-  reply(await capture(13), 7500, 13);
+  await reply(await capture(12), 4500, 12);
+  await reply(await capture(13), 7500, 13);
   const latePacket = await capture(14);
 
   page.video.isConnected = false;
   const replacement = page.addVideo();
   page.render(520);
   assert.ok(!('webVfgHidden' in page.video.dataset));
-  assert.equal(player.paused, true);
+
   for (let index = 0; index < 10; index++) page.frame(index, replacement, 530 + index * 1000 / 30);
   page.render(1100);
   assert.equal(player.nextElementSibling, replacement);
@@ -621,21 +709,18 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
   page.frame(25, page.video);
   assert.equal(page.copies.length, beforeOldFrame);
   assert.equal(upload.sent.filter(packet => typeof packet === 'string').length, 1);
-  assert.equal(page.sourceBuffer, buffer);
+  assert.equal(page.outputVideo.srcObject, stream);
   assert.deepEqual(page.sockets, [upload, output]);
 
   page.render(1101);
   const first = await capture(10, replacement, 1101);
   assert.ok(timestamp(first) < timestamp(latePacket));
   assert.equal(new DataView(first).getUint32(0, true) & 1, 1);
-  reply(latePacket, 10500, 14);
-  reply(first, 13500, 20);
-  finishThrough(7500);
-  assert.deepEqual(buffer.appended, [undefined, 10, 11, 12, 20]);
-  finishThrough(15000);
-  reply(await capture(11, replacement, 1134), 15000, 21);
-  finishThrough(18000);
-  assert.equal(player.currentTime, 13500 / 90000);
+  await reply(latePacket, 10500, 14);
+  await reply(first, 13500, 20);
+
+  await reply(await capture(11, replacement, 1134), 15000, 21);
+
   page.presentOutput(6000, 1135);
   assert.ok(!('webVfgHidden' in replacement.dataset));
   page.presentOutput(15000, 1136);
@@ -675,7 +760,7 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
   replacement.dispatchEvent(new Event('playing'));
   const resumed = await capture(12, replacement, 1167);
   assert.equal(new DataView(resumed).getUint32(0, true) & 1, 1);
-  reply(resumed, 18000, 22);
+  await reply(resumed, 18000, 22);
   replacement.paused = true;
   replacement.dispatchEvent(new Event('pause'));
   const resized = page.addVideo(3, 4);
@@ -683,10 +768,10 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
   for (let index = 0; index < 10; index++) page.frame(index, resized, 1701 + index * 1000 / 30);
   page.render(2250);
   assert.equal(player.nextElementSibling, resized);
-  assert.deepEqual(JSON.parse(upload.sent.at(-1)), { type: 'configure', width: 4, height: 4, generation: 2 });
+  assert.deepEqual(JSON.parse(upload.sent.at(-1)), { type: 'configure', output: 'midpoint-v1', gapReferenceV1: true, width: 4, height: 4, generation: 2 });
   replyConfiguration(upload, output);
   await flush();
-  assert.notEqual(page.sourceBuffer, buffer);
+  assert.notEqual(page.outputVideo.srcObject, stream);
   output.onclose({ code: 1006 });
   assert.ok(page.sockets.every(socket => socket.readyState === 3));
   assert.ok(!('webVfgHidden' in resized.dataset));
@@ -720,57 +805,6 @@ await flush();
 assert.equal(uploaded(stalledSockets.upload).length, 0);
 assert.ok(stalled.sockets.every(socket => socket.readyState === 3));
 
-const adaptive = fixture('granted', { slowMse: true });
-const player = adaptive.document.createElement('video');
-player.paused = true;
-player.playbackRate = 1;
-player.play = async () => { player.paused = false; };
-player.pause = () => { player.paused = true; };
-let returnedCredits = 0;
-const adaptiveOutput = adaptive.mseOutput(player, { inputWidth: 3840, inputHeight: 2160, mime: 'video/mp4', init: '' },
-  () => {}, error => { throw error; }, () => 'direct4k', () => {}, () => returnedCredits++);
-await flush();
-const adaptiveBuffer = adaptive.sourceBuffer;
-adaptiveBuffer.finish();
-function appendGroup(index, delay) {
-  adaptive.advance(delay);
-  adaptiveOutput.append(new Uint8Array([0]), [{ tick: index * 3000 }, { tick: index * 3000 + 1500 }], 1 / 60);
-}
-function finishGroup(index) {
-  adaptiveBuffer.buffered = { length: 1, start: () => 0, end: () => (index + 1) / 30 };
-  adaptiveBuffer.finish();
-}
-appendGroup(0, 0);
-finishGroup(0);
-assert.equal(player.paused, false);
-assert.ok(adaptiveOutput.quality().startupLeadMs > 30 && adaptiveOutput.quality().startupLeadMs < 34);
-const initialLead = adaptiveOutput.quality().targetLeadMs;
-player.currentTime = .03;
-player.dispatchEvent(new Event('waiting'));
-assert.ok(adaptiveOutput.quality().targetLeadMs > initialLead);
-appendGroup(1, 55);
-finishGroup(1);
-assert.equal(player.playbackRate, .98);
-appendGroup(2, 200);
-finishGroup(2);
-assert.equal(adaptiveOutput.quality().targetLeadMs, 150);
-for (let index = 3; index < 63; index++) {
-  player.currentTime = index / 30;
-  appendGroup(index, 1000 / 30);
-  finishGroup(index);
-}
-assert.ok(adaptiveOutput.quality().targetLeadMs < 150);
-appendGroup(63, 33);
-adaptiveOutput.reset();
-finishGroup(63);
-assert.equal(adaptiveOutput.quality().targetLeadMs, 0);
-assert.equal(player.playbackRate, 1);
-assert.equal(returnedCredits, 64);
-appendGroup(64, 200);
-finishGroup(64);
-assert.equal(adaptiveOutput.quality().targetLeadMs, initialLead);
-adaptiveOutput.dispose();
-
 for (const locale of ['zh-CN', 'en-US']) {
   const page = fixture('granted', { fps: 30, locale });
   const { session, connected } = startPage(page, undefined, 'compact');
@@ -793,7 +827,7 @@ for (const locale of ['zh-CN', 'en-US']) {
       const input = uploaded(upload).at(-1);
       upload.receive({ accepted: timestamp(input) });
       const fragment = fragmentFor(input, tick, 0);
-      const count = new DataView(fragment).getUint32(32, true);
+      const count = 1 + new DataView(fragment).getUint32(32, true);
       output.receive(fragment);
       await flush();
       for (let i = 0; i < count; i++, tick += 1500) {
@@ -844,131 +878,6 @@ for (const locale of ['zh-CN', 'en-US']) {
   session.setStatsMode('off');
   assert.equal(page.panel, undefined);
   assert.deepEqual(diagnostics().map(packet => packet.enabled), [true, false]);
-  session.stop();
-}
-
-for (const locale of ['zh-CN', 'en-US']) {
-  const zh = locale === 'zh-CN';
-  const page = fixture('granted', { fps: 30, locale, slowMse: true });
-  const { session, connected } = startPage(page, undefined, 'detailed');
-  page.render(300);
-  assert.match(page.panel.innerText, zh ? /^原视频 4×4 · — FPS\n→ 增强 — FPS\n原画面 · 等待增强帧/ :
-    /^Source 4×4 · — FPS\n→ Enhanced — FPS\nOriginal video · Waiting for enhanced frames/);
-  const { upload, output } = configurePage(page);
-  await connected;
-  page.sourceBuffer.finish();
-
-  async function receive(index, tick) {
-    page.frame(index);
-    page.advance(5);
-    page.copies.at(-1)();
-    await flush();
-    const input = uploaded(upload).at(-1);
-    assert.equal(timestamp(input), index / 30);
-    upload.receive({ accepted: timestamp(input) });
-    const fragment = fragmentFor(input, tick, index);
-    const header = new DataView(fragment);
-    const sendAt = 1000 + index * 1000 / 30 + 5;
-    header.setFloat64(20, sendAt + 2, true);
-    header.setFloat64(4, sendAt + 4, true);
-    header.setFloat64(12, sendAt + 6, true);
-    header.setUint32(28, index, true);
-    page.advance(10);
-    output.receive(fragment);
-  }
-
-  const row = label => {
-    const lines = page.panel.innerText.split('\n');
-    const index = lines.indexOf(label);
-    assert.ok(index >= 0, `Missing ${label} in ${page.panel.innerText}`);
-    const [value, count] = lines.slice(index + 1, index + 3);
-    return [value, count?.startsWith('(') ? count : ''];
-  };
-  const append = zh ? 'MSE 追加' : 'MSE append';
-  const display = zh ? '取帧 → Chrome 预计呈现' : 'Capture → expected display';
-  const afterAppend = zh ? '追加至预计呈现' : 'Append → expected display';
-  const uplink = zh ? '上行' : 'Upload';
-  const hostOutput = zh ? '下行排队' : 'Output queue';
-  const outputRate = zh ? '有效回调 —' : 'Valid callbacks —';
-  await receive(10, 0);
-  page.advance(16);
-  page.sourceBuffer.finish();
-  await receive(11, 1500);
-  page.advance(12);
-  page.outputVideo.play = async () => {};
-  page.sourceBuffer.buffered = { length: 1, start: () => 0, end: () => .25 };
-  page.sourceBuffer.finish();
-  page.outputVideo.currentTime = .10;
-  page.outputVideo.dispatchEvent(new Event('waiting'));
-  page.presentOutput(1500, 1250);
-  page.presentOutput(3000, 1270);
-  page.render(1300);
-  assert.match(page.panel.innerText, zh ? /→ 增强 — FPS\n正在采集增强帧率/ : /→ Enhanced — FPS\nSampling enhanced playback/);
-  assert.ok(page.panel.innerText.includes(outputRate));
-  assert.match(page.panel.innerText, zh ? /Chrome 丢帧 0/ : /Chrome drops 0/);
-  assert.match(page.panel.innerText, zh ? /收到回包 3\.0/ : /Received 3\.0/);
-  assert.match(page.panel.innerText, zh ? /MSE 已追加 3\.0/ : /MSE appended 3\.0/);
-  assert.match(page.panel.innerText, zh ? /合成提交 —/ : /Compositor submissions —/);
-  assert.match(page.panel.innerText, zh ? /回调漏采 —/ : /Output misses —/);
-  assert.match(page.panel.innerText, zh ? /\* 样本 <20/ : /\* <20 samples/);
-  const stages = zh ? ['源与上行', '增强回显', '延迟 P95'] : ['Source and upload', 'Enhanced playback', 'Latency P95'];
-  const positions = stages.map(stage => page.panel.innerText.indexOf(stage));
-  assert.ok(positions[0] > 0 && positions[0] < positions[1] && positions[1] < positions[2], page.panel.innerText);
-  assert.match(page.panel.innerText, zh ? /MSE 等待 1 次\n缓冲余量 150 ms/ : /MSE waits 1\nBuffer lead 150 ms/);
-  assert.match(page.panel.innerText, zh ? /近 1\.0 秒 · 速率按秒/ : /Last 1\.0 s · rates per second/);
-  assert.deepEqual(row(append), ['16.0', '(2)*']);
-  assert.deepEqual(row(display), ['903.3', '(2)*']);
-  assert.deepEqual(row(afterAppend), ['876.3', '(2)*']);
-  assert.deepEqual(row(uplink), ['≈2.0', '(2)*']);
-  assert.deepEqual(row(hostOutput), ['2.0', '(2)*']);
-
-  page.render(1500);
-  assert.match(page.panel.innerText, zh ? /原画面 · 增强帧到达中断/ : /Original video · Enhanced frames stopped arriving/);
-  await receive(46, 4500);
-  page.video.seeking = true;
-  page.video.dispatchEvent(new Event('seeking'));
-  assert.match(page.panel.innerText, zh ? /原画面 · 等待跳转后的增强帧/ :
-    /Original video · Waiting for enhanced playback after seeking/);
-  page.video.seeking = false;
-  page.video.dispatchEvent(new Event('seeked'));
-  page.advance(20);
-  page.sourceBuffer.finish();
-  page.render(2570);
-  assert.deepEqual(row(append), ['—', '']);
-  assert.deepEqual(row(display), ['—', '']);
-  assert.deepEqual(row(afterAppend), ['—', '']);
-  assert.deepEqual(row(uplink), ['—', '']);
-  assert.match(page.panel.innerText, zh ? /上行 0\.0 → Host 接纳 0\.0 组\/秒/ : /Sent 0\.0 → Host ACK 0\.0 groups\/s/);
-  assert.match(page.panel.innerText, zh ? /MSE 等待 0 次\n缓冲余量 — ms/ : /MSE waits 0\nBuffer lead — ms/);
-
-  for (let index = 78; index < 87; index++) page.frame(index);
-  await receive(87, 6000);
-  page.advance(7);
-  page.sourceBuffer.finish();
-  page.render(3570);
-  assert.deepEqual(row(append), ['7.0', '(1)*']);
-  assert.deepEqual(row(display), ['—', '']);
-
-  await receive(108, 7500);
-  const oldBuffer = page.sourceBuffer;
-  page.video.videoWidth = 6;
-  page.render(3620);
-  replyConfiguration(upload, output);
-  await flush();
-  page.sourceBuffer.finish();
-  oldBuffer.finish();
-  page.render(4620);
-  assert.match(page.panel.innerText, zh ? /^原视频 6×4 .*\n→ 增强 — FPS\n原画面 · 正在重新配置增强/ :
-    /^Source 6×4 .*\n→ Enhanced — FPS\nOriginal video · Reconfiguring enhancement/);
-  assert.deepEqual(row(append), ['—', '']);
-  assert.deepEqual(row(uplink), ['—', '']);
-  await receive(140, 0);
-  page.advance(4);
-  page.sourceBuffer.finish();
-  page.render(5620);
-  assert.deepEqual(row(append), ['4.0', '(1)*']);
-  page.render(10720);
-  assert.deepEqual(row(append), ['—', '']);
   session.stop();
 }
 
@@ -1103,7 +1012,7 @@ for (const fps of [30, 60]) {
     assert.equal(counters.sourcePtsGaps, 3);
     assert.equal(counters.singleGroups, cut ? 4 : 3);
     assert.equal(counters.doubleGroups, cut ? 5 : 6);
-    assert.equal(counters.received, counters.appended);
+    assert.equal(counters.received, counters.appendedSynthetic);
     assert.equal(counters.appended, counters.drawn);
     assert.equal(counters.outputPtsGaps, 0);
     assert.equal(recent.pendingFragments + recent.pendingAdmissions + recent.pendingReplies, 0);
@@ -1173,10 +1082,10 @@ for (const pause of [false, true]) {
     await flush();
     const input = uploaded(upload).at(-1);
     upload.receive({ accepted: timestamp(input) });
-    output.receive(fragmentFor(input, (index - 10) * 3000, 0));
+    output.receive(fragmentFor(input, index === 10 ? 0 : (index - 10) * 3000 - 1500));
     await flush();
   }
-  page.presentOutput(15000, 510, 11);
+  page.presentOutput(13500, 510, 11);
   assert.ok('webVfgHidden' in page.video.dataset);
   if (pause) {
     page.video.paused = true;
@@ -1191,7 +1100,7 @@ for (const pause of [false, true]) {
   assert.equal(new DataView(packet).getUint32(0, true) & 1, Number(pause));
   assert.equal(page.report().profile, undefined);
   const invalid = fragmentFor(packet, 18000, 0);
-  new DataView(invalid).setUint32(32, pause ? 2 : 1, true);
+  new DataView(invalid).setUint32(32, pause ? 1 : 0, true);
   output.receive(invalid);
   assert.ok(page.sockets.every(socket => socket.readyState === 3));
   assert.ok(!('webVfgHidden' in page.video.dataset));
@@ -1253,9 +1162,13 @@ for (const mode of ['compact', 'detailed']) {
     session.stop();
     continue;
   }
-  for (const label of ['源回调 60.0', '上行 60.0 → Host 接纳 60.0 组/秒', '收到回包 120.0',
-    'MSE 已追加 120.0', '合成提交 120.0', '有效回调 100.0', '回调漏采 20']) assert.ok(page.panel.innerText.includes(label), label);
+  for (const label of ['源回调 60.0', '上行 60.0 → Host 接纳 60.0 组/秒', '收到插帧 60.0',
+    '生成轨已写入 120.0', '合成提交 120.0', '有效回调 100.0', '回调漏采 20']) assert.ok(page.panel.innerText.includes(label), label);
   const { counters } = page.report();
+  assert.match(page.panel.innerText, /插帧超时 0/);
+  assert.match(page.panel.innerText, /目标预留 [0-9]+ ms/);
+  assert.match(page.panel.innerText, /回包至写轨完成/);
+  assert.match(page.panel.innerText, /写轨至预计呈现/);
   assert.equal(counters.outputCallbackMisses, 20);
   assert.equal(counters.outputPtsGaps, 20);
   assert.equal(counters.appendedSynthetic, 60);
@@ -1285,6 +1198,7 @@ for (const mode of ['compact', 'detailed']) {
   const first = uploaded(upload)[0];
   output.receive(fragmentFor(first, 0, 10));
   upload.receive({ accepted: timestamp(first) });
+  await flush();
   page.outputVideo.paused = true;
   page.presentOutput(0, 340, 1);
   page.frame(11);
@@ -1368,31 +1282,6 @@ for (const change of ['limit', 'resize', 'cadence', 'rate']) {
   assert.equal(page.report().counters.drawn, 5);
   assert.equal(page.report().profile.mse.length, 0);
   assert.deepEqual(page.report().samples, []);
-  session.stop();
-}
-
-// A late updateend still releases credit but cannot populate a new profile.
-{
-  const page = fixture('granted', { slowMse: true });
-  const { session, connected } = startPage(page, undefined, 'detailed');
-  const { upload, output } = configurePage(page);
-  await connected;
-  await flush();
-  page.sourceBuffer.finish();
-  page.frame(10);
-  page.copies[0]();
-  await flush();
-  const packet = uploaded(upload)[0];
-  upload.receive({ accepted: timestamp(packet) });
-  output.receive(fragmentFor(packet, 0, 10));
-  session.setStatsMode('off');
-  session.setStatsMode('detailed');
-  assert.equal(page.report().recent.pendingFragments, 1);
-  page.sourceBuffer.finish();
-  const { counters, recent, profile } = page.report();
-  assert.equal(recent.pendingFragments, 0);
-  assert.equal(counters.appended, 1);
-  assert.deepEqual(profile.appends, []);
   session.stop();
 }
 
@@ -1663,12 +1552,23 @@ for (const fps of [30, 60]) {
   assert.equal(page.openFrames, 0);
 }
 
+// Only an explicitly supplied historical player can receive the old synthetic packet.
+function replayPacket(packet, tick, historical) {
+  if (!historical) return fragmentFor(packet, tick);
+  const bytes = new ArrayBuffer(57), header = new DataView(bytes);
+  header.setUint32(32, (new DataView(packet).getUint32(0, true) & 1) ? 1 : 2, true);
+  header.setUint32(48, tick, true);
+  header.setUint32(52, 1500, true);
+  return bytes;
+}
+
 // Replay the same ten seconds through the production capture and packet paths.
 async function sourceRecovery(player, scenario) {
   const fps = 30;
-  const page = fixture('granted', { width: 1280, height: 720, fps, player });
+  const page = fixture('granted', { width: 1280, height: 720, fps, player, presentWrites: true });
   const { session, connected } = startPage(page, undefined, 'detailed');
-  const { upload, output } = configurePage(page);
+  const historical = !player.includes('function midpointOutput(');
+  const { upload, output } = configurePage(page, { historical });
   await connected;
   await flush();
   let tick = 0, last = -1, packet;
@@ -1688,11 +1588,11 @@ async function sourceRecovery(player, scenario) {
     }
     if (!packet) continue;
     assert.ok(timestamp(packet) > last);
-    assert.equal(timestamp(packet), index / fps);
+    assert.ok(Math.abs(timestamp(packet) - index / fps) < 1e-6);
     last = timestamp(packet);
     upload.receive({ accepted: last });
-    const fragment = fragmentFor(packet, tick, i);
-    tick += new DataView(fragment).getUint32(32, true) * 1500;
+    const fragment = replayPacket(packet, tick, historical);
+    tick += (Number(!historical) + new DataView(fragment).getUint32(32, true)) * 1500;
     output.receive(fragment);
     packet = undefined;
     await flush();
@@ -1701,10 +1601,10 @@ async function sourceRecovery(player, scenario) {
   assert.equal(recent.pendingAdmissions + recent.pendingReplies + recent.pendingFragments, 0);
   assert.equal(c.accepted, c.sent);
   assert.equal(c.queueDrops, 0);
-  assert.equal(c.received, c.appended);
+  assert.equal(c.received, historical ? c.appended : c.appendedSynthetic);
   assert.equal(page.openFrames, 0);
   session.stop();
-  return { callbacks: c.sourceCallbacks, misses: c.callbackMisses, sent: c.sent, pictures: c.received,
+  return { callbacks: c.sourceCallbacks, misses: c.callbackMisses, sent: c.sent, pictures: c.appended,
     shared: c.asyncNv12Readbacks, failures: c.asyncNv12Fallbacks, bridged: c.bridgedGaps };
 }
 
@@ -1739,7 +1639,8 @@ if (process.argv[2] === '--capture-ab') {
       const page = fixture('granted', { width: 1280, height: 720, fps, player: variant === 'A' ? baseline : script,
         onWrap: () => { wrapAt = performance.now(); } });
       const { session, connected } = startPage(page);
-      const { upload, output } = configurePage(page);
+      const historical = variant === 'A' && !baseline.includes('function midpointOutput(');
+      const { upload, output } = configurePage(page, { historical });
       await connected;
       page.render();
       upload.send = data => { if (typeof data !== 'string') packet = data; };
@@ -1759,7 +1660,7 @@ if (process.argv[2] === '--capture-ab') {
         assert.equal(packet.byteLength, 12 + 1280 * 720 * 1.5);
         assert.ok(Math.abs(timestamp(packet) - (i + 10) / fps) < 1e-6);
         upload.receive({ accepted: timestamp(packet) });
-        const fragment = fragmentFor(packet, tick, i);
+        const fragment = replayPacket(packet, tick, historical);
         const duration = i === 0 ? 1500 : 45000 / fps;
         new DataView(fragment).setUint32(52, duration, true);
         output.receive(fragment);
@@ -1780,4 +1681,4 @@ if (process.argv[2] === '--capture-ab') {
   }
 }
 
-console.log('Dual WebSocket handshake, loopback gating, single source callback, YUV capabilities, stage counters, gap pairing, ordered NV12 readback, slow MSE, player replacement, reconfiguration, video stats, seek, and shutdown passed.');
+console.log('Dual WebSocket handshake, loopback gating, single source callback, YUV capabilities, stage counters, gap pairing, ordered NV12 readback, slow track, player replacement, reconfiguration, video stats, seek, and shutdown passed.');

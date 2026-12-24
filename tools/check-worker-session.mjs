@@ -75,7 +75,7 @@ async function nextOutput() {
 }
 
 function sendConfig(width, height, generation) {
-  up.send(JSON.stringify({ type: 'configure', width, height, generation }));
+  up.send(JSON.stringify({ type: 'configure', output: 'midpoint-v1', width, height, generation }));
 }
 
 async function receiveConfig(width, height, generation) {
@@ -83,7 +83,7 @@ async function receiveConfig(width, height, generation) {
   assert.equal(info.generation, generation, JSON.stringify(info));
   assert.equal(info.width, width);
   assert.equal(info.height, height);
-  assert.ok(info.init);
+  assert.ok(info.annexB && !info.init && info.pixelFormat === 'hevc-midpoint-v1');
   tick = 0;
 }
 
@@ -109,8 +109,8 @@ async function receiveAck(pts) {
 async function receivePicture(pts, count) {
   await receiveAck(pts);
   const data = new DataView(await nextOutput());
-  assert.ok(data.byteLength > 56);
-  assert.equal(data.getUint32(32, true), count);
+  assert.equal(data.byteLength === 56, count === 1);
+  assert.equal(data.getUint32(32, true), count - 1);
   assert.equal(data.getUint32(48, true), tick);
   assert.equal(data.getUint32(52, true), 1500);
   if (qhdFile) assert.equal(data.getUint32(28, true), ++group);

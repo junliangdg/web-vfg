@@ -9,9 +9,18 @@ export const direct = { port: 14200, ticket: 'direct-ticket', outputPort: 14201,
 export const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 
 export function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true,
-  locale, slowMse = false, frame = {}, player = script, onWrap, timePack, PerformanceObserver } = {}) {
+  locale, slowMse = false, frame = {}, player = script, onWrap, timePack, PerformanceObserver, track, presentWrites = false } = {}) {
   const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [];
   let openFrames = 0;
+  const autoTrack = track === undefined;
+  const timestamps = new Map();
+  let ordinal = 0;
+  track ??= { async write(frame) {
+    if (presentWrites) present(outputVideo, { mediaTime: frame.timestamp / 1e6, presentedFrames: ++ordinal,
+      expectedDisplayTime: now, processingDuration: 0 });
+  } };
+  // Uplink and statistics fixtures finish output immediately. Scheduling tests supply a manual track.
+  if (autoTrack) player = player.replace('sent.set(ts, entry);', 'recordWrite(entry.tick, ts); sent.set(ts, entry);');
   const timers = new Map();
   let now = 0, nextTimer = 0, animation, outputVideo, panel, sourceBuffer;
   const document = new EventTarget();
@@ -44,6 +53,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
     getVideoPlaybackQuality() { return { droppedVideoFrames: this.droppedVideoFrames }; }
     before(node) { node.nextElementSibling = this; }
     pause() {}
+    async play() {}
     load() {}
     setAttribute() {}
     removeAttribute() {}
@@ -107,6 +117,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   }
   const window = new EventTarget();
   const context = {
+    recordWrite: (tick, ts) => timestamps.set(tick, ts),
     timePack, PerformanceObserver, ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window, isSecureContext: secure,
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
     URL: class extends URL {
@@ -120,13 +131,23 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
     },
     getComputedStyle: () => ({ objectFit: 'contain', position: 'relative' }),
     HTMLMediaElement: { HAVE_CURRENT_DATA: 2 }, HTMLVideoElement: Video,
+    OffscreenCanvas: class {
+      constructor(width, height) { Object.assign(this, { width, height }); }
+      getContext() { return { drawImage() {} }; }
+    },
     VideoFrame: class {
       format = 'NV12';
       colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
-      constructor(element) {
-        onWrap?.();
-        this.visibleRect = { x: 0, y: 0, width: element.videoWidth, height: element.videoHeight, ...frame.crop };
-        this.format = frame.format ?? this.format;
+      constructor(element, options) {
+        if (element instanceof Video && (legacy || !options)) onWrap?.();
+        this.timestamp = options?.timestamp ?? element.timestamp;
+        this.displayWidth = options?.displayWidth ?? element.displayWidth ?? element.videoWidth ?? element.width;
+        this.displayHeight = options?.displayHeight ?? element.displayHeight ?? element.videoHeight ?? element.height;
+        this.visibleRect = options?.visibleRect ?? element.visibleRect ?? { x: 0, y: 0, width: this.displayWidth,
+          height: this.displayHeight, ...(element instanceof Video && frame.crop) };
+        this.format = element instanceof context.OffscreenCanvas ? 'RGBA' : element.format ?? frame.format ?? this.format;
+        this.rotation = frame.rotation;
+        this.flip = frame.flip;
         Object.assign(this.colorSpace, frame.color);
         openFrames++;
       }
@@ -135,6 +156,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
         copyTargets.push(destination);
         return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
       }
+      clone() { return new this.constructor(this); }
       close() { openFrames--; }
     },
     location: { hostname: 'video.example' }, performance: { timeOrigin: 1000, now: () => now },
@@ -143,13 +165,46 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
       if (permission === 'unavailable') throw new TypeError('Unsupported permission');
       return Object.assign(new EventTarget(), { state: await permission });
     } } },
-    setTimeout(callback, delay) { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
+    setTimeout(callback, delay) {
+      if (autoTrack && callback.name === 'pump') {
+        const id = ++nextTimer;
+        timers.set(id, { callback, delay });
+        queueMicrotask(() => {
+          if (!timers.delete(id)) return;
+          const previous = now;
+          now += delay;
+          try { callback(); } finally { now = previous; }
+        });
+        return id;
+      }
+      timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); }, requestAnimationFrame(callback) { animation = callback; return 1; },
     cancelAnimationFrame() { animation = undefined; },
     chrome: { runtime: { onMessage: { addListener() {} } } },
   };
+  if (track) Object.assign(context, {
+    VideoDecoder: class {
+      constructor(callbacks) { Object.assign(this, callbacks); track.decoder = this; }
+      configure() {}
+      decode(chunk) { this.chunk = chunk; if (autoTrack) this.complete(); }
+      complete() { this.output(new context.VideoFrame(video, this.chunk)); }
+      close() { this.state = 'closed'; }
+    },
+    EncodedVideoChunk: track.chunkType ?? class { constructor(data) { Object.assign(this, data); } },
+    MediaStreamTrackGenerator: class {
+      constructor() { track.generator = this; }
+      writable = { getWriter: () => ({ write: track.write, async abort() {} }) };
+      stop() { track.stopped = true; }
+    },
+    MediaStream: class {}
+  });
+  const legacy = player.includes('function mseOutput(') ? ', hevcSyncSamples, mseOutput' : '';
+  // Retired labels are needed only when replaying an old player.
+  if (legacy) player = player.replaceAll("'statsAppended'", "'statsTrackWritten'")
+    .replaceAll("'statsAppend'", "'statsTrackWrite'").replaceAll("'statsAfterAppend'", "'statsAfterWrite'")
+    .replaceAll("'statsMseWaits'", "'statsTrackMisses'").replaceAll("'statsMseLead'", "'statsTrackTarget'");
   vm.runInContext(player.replace('  chrome.runtime.onMessage.addListener',
-    '  globalThis.pipeline = { framePairing, frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start, hevcSyncSamples, mseOutput };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
+    '  globalThis.pipeline = { framePairing, frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start' + legacy + ' };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
   return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document, window,
     copyOptions, get openFrames() { return openFrames; },
     get panel() { return panel; },
@@ -158,7 +213,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
     render(at = now) { now = at; animation?.(now); },
     presentOutput(tick, at, presentedFrames) {
       now = at;
-      present(outputVideo, { mediaTime: tick / 90000, presentedFrames, expectedDisplayTime: now, processingDuration: 0 });
+      present(outputVideo, { mediaTime: timestamps.has(tick) ? timestamps.get(tick) / 1e6 : tick / 90000, presentedFrames, expectedDisplayTime: now, processingDuration: 0 });
     },
     report() {
       outputVideo.dispatchEvent(new Event('webvfg-measure'));
@@ -172,6 +227,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
     },
     frame(index, element = video, at = index * 1000 / fps, presentedFrames = index + 1, delay = 0) {
       now = at + delay;
+      element.timestamp = Math.round(index * 1e6 / fps);
       present(element, { mediaTime: index / fps, presentedFrames, presentationTime: at }, at);
     },
   };

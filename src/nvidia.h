@@ -15,8 +15,6 @@ struct NvidiaOptions {
     unsigned inputHeight;
 };
 
-enum class FramePair { anchor, midpointAndAnchor };
-
 class CudaFramePipeline {
 public:
     // The shared mapping must outlive this pipeline, including on error.
@@ -26,8 +24,8 @@ public:
     std::vector<std::byte> sequence();
     bool usesRegisteredInput() const;
     void upload(const void* pixels, unsigned flags, bool measure);
-    FramePair generate(unsigned flags);
-    void convert(bool midpoint);
+    bool generateMidpoint(unsigned flags);
+    void finishGroup(bool hasMidpoint);
     std::uint32_t encode(bool keyframe, std::span<std::byte> destination,
                          EncodeTimings* timing, EncodeStageTimings* stages);
 #ifdef WEBVFG_HEVC_PIXEL_CHECK

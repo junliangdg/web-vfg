@@ -6,7 +6,7 @@ CMake 配置自动准备编译所需的 Boost 1.89 和固定版本的 `nvEncodeA
 
 构建 Worker 时，CMake 校验并解压 NVIDIA NVRTC 12.8.93。离线构建需提前将 `nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-win_amd64.whl` 放到 `build/sdk-cache`。构建工具把 `src/cuda_color.cu` 编译成 `compute_89` PTX 并嵌入 Worker。源码变化会触发重新生成。编译时无需 GPU、CUDA Toolkit 或 Python。运行时由 NVIDIA 驱动即时编译 CUDA 12.8 PTX，ZIP 只携带运行所需的库和许可。[构建依赖](../cmake/PrepareNvrtc.cmake) · [转色编译工具](../tools/compile-color.cpp)
 
-Host、Worker 和工具使用 C++20 标准入口 `main`。帧协议、CUDA 转色、VFG 和 NVENC 通过平台接口访问系统。Windows 的参数转码、动态库加载、二进制管道、命名映射和子进程生命周期由 `src/platform/` 实现。当前构建和安装面向 Windows x64 / MSVC。内部协议为 VFG8，升级和回滚时请整套替换 Host、Worker 和扩展。版本不匹配时初始化失败，页面恢复原视频。[平台接口](../src/platform.h) · [内部协议](../src/frame_ipc.h)
+Host、Worker 和工具使用 C++20 标准入口 `main`。帧协议、CUDA 转色、VFG 和 NVENC 通过平台接口访问系统。Windows 的参数转码、动态库加载、二进制管道、命名映射和子进程生命周期由 `src/platform/` 实现。当前构建和安装面向 Windows x64 / MSVC。内部协议为 VFGB，升级和回滚时请整套替换 Host、Worker 和扩展。版本不匹配时初始化失败，页面恢复原视频。[平台接口](../src/platform.h) · [内部协议](../src/frame_ipc.h)
 
 默认开发构建使用 CMake 下载并校验固定版本的 NVIDIA 官方 wheel，再提取 VFX 运行库和许可文件。已有完整运行库时直接复用。离线时可将原名 wheel 放入 `build/sdk-cache`，也可用 `cmake -D "VFX_WHEEL=<wheel路径>" -P cmake/PrepareVfx.cmake` 指定预先取得的副本。`cmake -D VFX_CACHE_ONLY=ON -P cmake/PrepareVfx.cmake` 只准备缓存。只编译时可在配置中指定 `-DWEBVFG_PREPARE_VFX_RUNTIME=OFF`，跳过运行库准备。
 

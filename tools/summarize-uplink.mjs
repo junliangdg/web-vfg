@@ -310,12 +310,13 @@ async function runStats(dir) {
   const stageFps = Object.fromEntries(['sourceCallbacks', 'sourceSubmitted', 'captured', 'sent', 'accepted', 'received', 'appended',
     'compositorSubmitted', 'outputCallbacks', 'drawn'].filter(key => key in delta)
     .map(key => [key, round(delta[key] * 1000 / (finish.now - start.now))]));
-  // Compare identical groups on the Host mux clock and on the page, independent of each clock's origin.
+  const localAnchor = finish.report.settings?.pixelFormat === 'hevc-midpoint-v1' ? 1 : 0;
+  // Compare identical groups on the Host packet clock and on the page, independent of each clock's origin.
   const outputGroups = transport.filter(row => Number.isFinite(row.hostSendAt - row.backendQueueMs) && row.count);
   const outputRate = clock => {
     if (outputGroups.length < 2 || outputGroups.length !== transport.length) return null;
     const elapsed = clock(outputGroups.at(-1)) - clock(outputGroups[0]);
-    const frames = outputGroups.slice(1).reduce((total, row) => total + row.count, 0);
+    const frames = outputGroups.slice(1).reduce((total, row) => total + row.count - localAnchor, 0);
     return elapsed > 0 ? round(frames * 1000 / elapsed) : null;
   };
   const outputFps = { groups: outputGroups.length, generated: outputRate(row => row.hostSendAt - row.backendQueueMs),
@@ -366,7 +367,7 @@ async function runStats(dir) {
       captureToMseExpectedDisplay: p95(mse.map(row => row.captureToDisplayMs)),
       captureToPage: metric(mse, row => row.receivedAt - row.capturedAt),
       pageToAppendStart: metric(mse, row => row.appendStart - row.receivedAt),
-      appendStartToUpdateEnd: metric(mse, row => row.appendedAt - row.appendStart),
+      appendStartToUpdateEnd: localAnchor ? undefined : metric(mse, row => row.appendedAt - row.appendStart),
       pageToMseAppend: metric(mse, row => row.receiveToAppendMs),
       mseAppendToExpected: metric(mse, row => row.appendToDisplayMs),
       decoderProcessing: metric(mse, row => row.decodeMs),
@@ -408,14 +409,24 @@ async function runStats(dir) {
       schedule: summarizeReadSchedule(reads),
     } : null,
     overlap: summarizeOverlap(capture, transport, sends, reads),
-    mse: { waits: finish.report.media.waits - start.report.media.waits, dropped: finish.report.media.dropped - start.report.media.dropped,
+    track: localAnchor ? {
+      missed: finish.report.media.missed - start.report.media.missed,
+      dropped: finish.report.media.dropped - start.report.media.dropped,
+      writeCount: delta.appended, midpoints: delta.appendedSynthetic,
+      targetMs: tail(sourceWindowMse.map(row => row.targetLeadMs)),
+      receiveToWriteMs: tail(sourceWindowMse.map(row => row.receiveToAppendMs)),
+      writeToDisplayMs: tail(sourceWindowMse.map(row => row.appendToDisplayMs)),
+      groupCompletionMs: tail(profile.appends.filter(row => inputIds.has(row.sourceId)).map(row => row.at - row.receivedAt)),
+      decodeMs: tail((profile.decodes ?? []).filter(row => row.ready >= start.now && row.ready < finish.now).map(row => row.ready - row.submitted)),
+    } : undefined,
+    mse: localAnchor ? undefined : { waits: finish.report.media.waits - start.report.media.waits, dropped: finish.report.media.dropped - start.report.media.dropped,
       catchUps: finish.report.media.catchUps - start.report.media.catchUps, leadP95: metric(mse, row => row.bufferLeadMs),
       adaptiveTargetMs: sourceWindowMse.some(row => Number.isFinite(row.targetLeadMs)) ?
         tail(sourceWindowMse.map(row => row.targetLeadMs)) : undefined,
       acceleratedSamples: mse.filter(row => row.playbackRate > 1).length,
       callbacksFps: round((counters.drawn - start.report.counters.drawn) * 1000 / (finish.now - start.now)),
       compositorFps: mse.length > 1 ? round(1000 * (lastMse.presentedFrames - firstMse.presentedFrames) / (lastMse.at - firstMse.at)) : null },
-    mseTrace: await summarizeMseTrace(dir, run, mse, chains[0]),
+    mseTrace: localAnchor ? undefined : await summarizeMseTrace(dir, run, mse, chains[0]),
     display: chains.map(summarizeDisplay),
   };
 }

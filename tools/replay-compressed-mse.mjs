@@ -1,4 +1,7 @@
-// Reproduce the recorded arrival schedule with the production MSE player and a muted
+// Historical MSE experiment. Read its original player without shipping it.
+import { execFileSync } from 'node:child_process';
+const historical = execFileSync('git', ['show', '264b902:chrome-extension/frame-player.js'], { encoding: 'utf8' });
+// Reproduce the recorded arrival schedule with the historical MSE player and a muted
 // source with an audio track. No live Host. All input is local and preloaded before each run.
 import assert from 'node:assert/strict';
 import { createReadStream } from 'node:fs';
@@ -92,7 +95,7 @@ if (traceFile) {
     }) };
   }
 }
-const script = await readFile(new URL('../chrome-extension/frame-player.js', import.meta.url), 'utf8');
+const script = historical;
 const player = script.slice(script.indexOf('  const asyncHevcTargetLeadMs'), script.indexOf('  function start(video, connection)'));
 assert.ok(player.includes('function mseOutput('));
 await localChrome({ file: join(dir, fps + '-clock.mp4'), folder, config: { fps, seconds: 4 }, modes: ['strict'],

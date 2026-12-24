@@ -126,6 +126,8 @@ export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '12
     displayEvents: times.length, displayEventFps: stable ? round(times.length / seconds) : null,
     matchedDisplayFps: unique.size ? round(unique.size / seconds) : null,
     intervalP95: stable ? intervals[Math.ceil(.95 * intervals.length) - 1] : undefined,
+    intervalP99: stable ? intervals[Math.ceil(.99 * intervals.length) - 1] : undefined,
+    intervalsOver30: stable ? intervals.filter(ms => ms > 30).length : undefined,
     intervalMax: stable ? intervals.at(-1) : undefined };
   return { summary, evidence };
 }

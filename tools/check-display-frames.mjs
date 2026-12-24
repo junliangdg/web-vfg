@@ -25,6 +25,10 @@ const csv = ['QPCTime,Runtime,msUntilDisplayed,Dropped,SwapChainAddress,ProcessI
   '1.0302,DXGI,3,0,0x1,42,Composed: Flip', '1.0102,DXGI,3,0,0x1,99,Composed: Flip'].join('\n');
 const check = (data = csv, trace = events) => displayFrames(run, { gpuPid, events: trace }, data).summary;
 assert.equal(check().shown, 2);
+assert.equal(check().intervalP99, 20);
+assert.equal(check().intervalsOver30, 0);
+assert.equal(check(csv.replace('1.0302', '1.0552')).intervalsOver30, 1);
+assert.equal(check(csv.replace('0x1', '0x2')).intervalP99, undefined);
 const fourKEvents = JSON.parse(JSON.stringify(events).replaceAll('1280x720', '3840x2160'));
 assert.equal(displayFrames(run, { gpuPid, events: fourKEvents }, csv, '3840x2160').summary.shown, 2);
 assert.throws(() => check(csv, fourKEvents), /video track/);

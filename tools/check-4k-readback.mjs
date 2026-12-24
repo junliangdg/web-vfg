@@ -27,6 +27,8 @@ const row = match(events.toReversed());
 assert.equal(row.priorBusy, 4);
 assert.ok(Math.abs(row.queueResidual - .1) < .001);
 assert.equal(row.first.enhanced, 2);
+assert.equal(row.first.traceStart, 16000);
+assert.equal(row.second.traceStart, 25000);
 assert.equal(row.first.enhancedBytes, 579);
 assert.equal(row.second.enhanced, 0);
 assert.equal(row.planeOther, 8);

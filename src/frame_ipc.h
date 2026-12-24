@@ -6,12 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 
-inline constexpr std::uint32_t frameIpcSignature = 0x38474656; // VFG8
+inline constexpr std::uint32_t frameIpcSignature = 0x42474656; // VFGB
 inline constexpr std::uint32_t frameProfileFlag = 16;
-inline constexpr unsigned maxEncodedFrames = 2;
 inline constexpr unsigned sharedInputSlots = 2;
 inline constexpr unsigned sharedOutputSlots = 2;
-inline constexpr unsigned sharedOutputSlotBytes = maxEncodedFrames * maxRgbaFrameBytes;
+inline constexpr unsigned sharedOutputSlotBytes = maxRgbaFrameBytes;
 
 // Both processes must use the same stride, including when the input layout changes mid-session.
 constexpr std::size_t sharedInputSlotBytes(unsigned width, unsigned height) {

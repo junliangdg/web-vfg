@@ -7,13 +7,13 @@ Web VFG 为 Windows 上的 Chrome 网页视频提供实时插帧。
 ## 亮点
 
 - **RTX 本地实时插帧。** 用 NVIDIA RTX 显卡在本机生成中间帧，以源帧率的两倍为目标，例如 30 → 60 FPS。
-- **无损 HEVC 编码。** 增强帧通过 NVENC 无损 HEVC 回传给 Chrome，编解码往返保留编码器输入的 NV12 像素值。
-- **兼容 NVIDIA RTX Video。** Chrome 回显的插帧视频可进一步使用 RTX Video HDR 和 RTX Video Super Resolution（VSR）增强。[NVIDIA RTX Video 功能介绍](https://www.nvidia.com/en-us/geforce/news/nvidia-app-beta-update-rtx-vsr-hdr-controls-and-more/)
+- **无损 HEVC 编码。** NVENC 仅编码回传生成帧，Chrome 在本地将其与原帧交替写入视频轨。编解码往返保留编码器输入的 NV12 像素值。
+- **NVIDIA RTX Video。** 生成轨上的 RTX Video HDR 和 RTX Video Super Resolution（VSR）效果尚未验证。[NVIDIA RTX Video 功能介绍](https://www.nvidia.com/en-us/geforce/news/nvidia-app-beta-update-rtx-vsr-hdr-controls-and-more/)
 - **保留原播放器。** 音频、控件和进度条继续由原播放器提供。无法增强时，原视频继续播放。
 
 ## 使用条件
 
-- Windows x64 和 Chrome 148 或更新版本。
+- Windows x64 和 Chrome 148 或更新版本，需要支持 WebCodecs HEVC 解码和 MediaStreamTrackGenerator。
 - Ada Lovelace 或 Blackwell 架构的 NVIDIA 显卡，例如 GeForce RTX 40 或 50 系列，以及兼容驱动。[NVIDIA 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 - Chrome 可读取、以 1× 播放的非 DRM SDR 视频。兼容性取决于网站和视频。
 

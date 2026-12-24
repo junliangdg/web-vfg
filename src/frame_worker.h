@@ -25,8 +25,8 @@ public:
 
     struct Result {
         float vfgMs{}, uploadMs{}, inferenceMs{}, runMs{}, syncMs{};
-        std::array<float, maxEncodedFrames> encode{};
-        std::array<std::span<const std::uint8_t>, maxEncodedFrames> frames;
+        float encodeMs{};
+        std::span<const std::uint8_t> frame;
         std::uint32_t count{};
         double bitstreamRecoveryMs{}, bitstreamDeliveryMs{};
         double encodeWaitMs{};

@@ -41,7 +41,7 @@ export function readbackMatcher(events, mark, run) {
     const recent = outputs.filter(o => o.tid === plane.tid && o.ts >= from && o.ts < plane.ts);
     const enhanced = recent.filter(o => o.args.video_frame.includes('range:FULL')).map(enhancedInput);
     const complete = enhanced.length > 0 && enhanced.every(Boolean);
-    return { wall: plane.dur / 1000, cpu: plane.tdur / 1000, other: (plane.dur - plane.tdur) / 1000,
+    return { traceStart: plane.ts, wall: plane.dur / 1000, cpu: plane.tdur / 1000, other: (plane.dur - plane.tdur) / 1000,
       enhanced: enhanced.length,
       enhancedBytes: complete ? enhanced.reduce((sum, entry) => sum + entry.bytes, 0) : undefined,
       appendSpan: complete ? enhanced.at(-1).start - enhanced[0].start : undefined,

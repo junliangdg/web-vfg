@@ -20,6 +20,7 @@
   const rgbaCopy = { format: 'RGBA', colorSpace: 'srgb' };
   const nv12InputFlag = 2;
   const i420InputFlag = 8;
+  const gapReferenceFlag = 1024;
 
   // copyTo has settled and this slot is exclusive until send returns. V8's
   // shared-to-ordinary byte set is slower than copying eight words per loop.
@@ -57,7 +58,8 @@
     const primary = primaries === 'smpte170m' ? 128 : primaries === 'bt470bg' ? 256 : 0;
     if (!primary && primaries !== 'bt709') return 'primaries';
     if (settings.yuvColorV1 !== true) return 'hostColor';
-    return layout | (bt601 ? 32 : 0) | (fullRange ? 64 : 0) | primary;
+    if (bt601 || primary || transfer !== 'bt709') return 'trackColor';
+    return layout | (fullRange ? 64 : 0);
   }
 
   let session;
@@ -409,10 +411,6 @@
     return stream;
   }
 
-  const asyncHevcTargetLeadMs = 43;
-  const asyncHevcStartupMs = 19;
-  const directQhdLeadMs = 100;
-  const adaptive4kMaxLead = .15;
   const frameGroupLimit = 8;
   const readbackConcurrency = 2;
 
@@ -454,7 +452,7 @@
       return difference <= 18 * columns * rows && changed <= .2 * columns * rows;
     }
 
-    return (previous, input, interval, packet, prefix, flags, width, height) => {
+    return (previous, input, interval, packet, prefix, flags, width, height, allowReference = false) => {
       const { pts, presented, display } = input;
       const elapsed = pts - previous?.pts;
       const distance = presented - previous?.presented;
@@ -473,309 +471,316 @@
       const bridge = distance === 2 && sameLayout && (mature || retry) &&
         elapsed >= previous.period * 1.9 && elapsed <= previous.period * 2.1 &&
         similar(new Uint8Array(packet, prefix));
-      if (run === stableIntervals || (recovering && run >= 3)) {
+      // A missing midpoint does not break the decoder. Check both sides of
+      // one short gap before letting the next regular pair use its reference.
+      const trackReference = allowReference && width * height >= 3840 * 2160 &&
+        interval >= 15 && interval <= 18;
+      const comparable = trackReference && previous?.sampled && sameLayout;
+      const shortGap = comparable && previous.paired && !adjacent && !bridge &&
+        distance >= 1 && distance <= 3 && elapsed >= 31 && elapsed <= 52 &&
+        similar(new Uint8Array(packet, prefix));
+      input.keepReference = !!(comparable && previous.shortGap && regular && elapsed < 19 &&
+        similar(new Uint8Array(packet, prefix)));
+      if (trackReference || run === stableIntervals || (recovering && run >= 3)) {
         if (width !== sampleWidth || height !== sampleHeight || flags !== sampleFlags) setOffsets(width, height, flags);
         const pixels = new Uint8Array(packet, prefix);
         for (let i = 0; i < signature.length; i++) signature[i] = pixels[offsets[i]];
       }
       input.previous = adjacent || bridge ? previous : undefined;
       input.bridged = bridge;
+      if (previous && width * height >= 3840 * 2160 && interval < 22) {
+        // A completion-only reply leaves a hole before the local original.
+        // Share that wait with the following interval without changing PTS.
+        input.gapAdvance = adjacent || bridge ? 0 : Math.min(16, Math.max(0, (elapsed - interval / 2) / 2));
+      }
       const allowRecovery = bridge && mature && previous.period === 1000 / 60 &&
         Math.max(width, height) <= 1280 && Math.min(width, height) <= 720;
-      return { pts, presented, display, period: bridge ? previous.period : period, run,
+      return { pts, presented, display, sampled: trackReference, paired: !!input.previous, shortGap,
+        period: bridge ? previous.period : period, run,
         recovering: recovering || allowRecovery, segment: input.segment };
     };
   }
 
-  function hevcSyncSamples(bytes, count) {
-    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let start = 0, end = data.byteLength;
-    for (const type of [0x6d6f6f66, 0x74726166, 0x7472756e]) { // moof, traf, trun
-      let found = false;
-      for (let at = start; at + 8 <= end;) {
-        const size = data.getUint32(at);
-        if (size < 8 || at + size > end) return 0;
-        if (data.getUint32(at + 4) === type) {
-          start = at + 8;
-          end = at + size;
-          found = true;
-          break;
-        }
-        at += size;
+  // One ordered writer owns the local anchor until its group is consumed.
+  function midpointOutput(element, settings, onFrame, onError, diagnostics, onCreditReleased) {
+    const codec = /codecs="(hvc1\.[^"]+)"/.exec(settings.mime)?.[1];
+    if (!codec) throw new LocalizedError(t('frameProtocolMismatch'));
+    const config = { codec, codedWidth: settings.width, codedHeight: settings.height,
+      hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
+    let generator, writer;
+    const groups = [], decoding = new Map(), sent = new Map();
+    const completions = [], recent = new Set();
+    const small = settings.width * settings.height < 2560 * 1440;
+    const initialDelay = small ? 65 : 125;
+    let delay = initialDelay, targetLead = initialDelay, base, firstCapture, firstMid, decodeCount = 0;
+    let staleUntilWrite = true, unmatchedSince, writesWithoutMatch = 0;
+    let clock, wake, ticket, decoder, writing, releaseWrite, disposed = false, lastWrite = -Infinity;
+    let held = 0, peak = 0, produced = 0, missed = 0, decoded = 0, anchors = 0, midpoints = 0;
+    let acquired = 0, released = 0, decodePeak = 0, nextTick = 0, queuePeak = 0;
+    const fail = e => { if (!disposed) onError(e); };
+    // Chrome can retain the backing frame's media timestamp on the generated track.
+    const stamp = entry => Math.round(entry.pts * 1000);
+    function release(group) {
+      if (group.original) {
+        group.original.close();
+        group.original = undefined;
+        held--;
+        released++;
       }
-      if (!found) return 0;
+      group.mid?.close();
+      group.mid = undefined;
     }
-    // FrameMp4 writes a data offset followed by duration, size and flags for each sample.
-    if (end - start < 12 + count * 12 || data.getUint32(start) !== 0x701 || data.getUint32(start + 4) !== count) return 0;
-    let mask = 0;
-    for (let i = 0; i < count; i++) if (data.getUint32(start + 20 + i * 12) === 0x02000000) mask |= 1 << i;
-    return mask;
-  }
-
-  function mseOutput(element, settings, onFrame, onError, playbackMode, diagnostics, onCreditReleased) {
-    if (!globalThis.MediaSource?.isTypeSupported(settings.mime)) throw new LocalizedError(t('mseUnsupported'));
-    const source = new MediaSource();
-    const url = URL.createObjectURL(source);
-    const events = new AbortController();
-    const options = { signal: events.signal };
-    const segments = [{ bytes: Uint8Array.from(atob(settings.init), ch => ch.charCodeAt(0)), entries: [] }];
-    const timestamps = new Map();
-    let buffer, appending, ticket, anchor, starting = false, disposed = false, lastTrim = 0;
-    const shortHistory = settings.inputWidth * settings.inputHeight >= 3840 * 2160;
-    const syncTimes = [];
-    let readyThrough = 0, frameDuration = 1 / 60, waits = 0, catchUps = 0, lowLead = 0;
-    let startupLeadMs = 25;
-    let lastAppendAt, sourceJitterMs = 0, jitterHoldUntil = 0;
-    let useAdaptiveBuffer = false, supplyDeficit = 0, recoveryUntil = 0;
-    let lastAppended, lastPresented;
-    let pendingFragments = 0;
-    const bufferLead = () => Math.max(0, readyThrough - element.currentTime);
-    element.muted = true;
-    element.playsInline = true;
-    element.disablePictureInPicture = true;
-    element.disableRemotePlayback = true;
-
+    function discard() {
+      clearTimeout(wake);
+      wake = clock = undefined;
+      lastWrite = -Infinity;
+      for (const group of groups) release(group);
+      groups.length = 0;
+      sent.clear();
+      recent.clear();
+      completions.length = decodeCount = 0;
+      base = firstCapture = firstMid = undefined;
+      staleUntilWrite = true;
+      unmatchedSince = undefined;
+      writesWithoutMatch = 0;
+      delay = targetLead = initialDelay;
+      decoding.clear();
+      if (decoder && decoder.state !== 'closed') decoder.close();
+      decoder = undefined;
+    }
+    function sampleCompletion(group, ready) {
+      const first = group.entries[0];
+      // Count late decoder outputs too. Otherwise a stall would lower the
+      // estimated budget just when more slack is needed.
+      completions.push(ready - first.pts - base);
+      if (completions.length > 48) completions.shift();
+      if (completions.length < 8) return;
+      const sorted = completions.slice().sort((a, b) => a - b);
+      const tail = sorted[Math.ceil(sorted.length * .95) - 1];
+      const highRate = group.fast && settings.width * settings.height >= 3840 * 2160;
+      const floor = highRate ? 125 : small ? 20 : 65;
+      const target = Math.max(floor, Math.min(highRate ? 150 : 135, tail + 6));
+      const change = Math.max(-.5, Math.min(1, target - delay));
+      // Stop extending the hold when the ordered output queue is full.
+      delay += groups.length >= frameGroupLimit - 1 ? Math.min(0, change) : change;
+      clock = base + delay;
+    }
+    function startDecoder() {
+      const current = new VideoDecoder({
+        output(frame) {
+          const group = decoding.get(frame.timestamp);
+          if (current !== decoder || !group) return frame.close();
+          decoding.delete(frame.timestamp);
+          decoded++;
+          decodeCount++;
+          const ready = performance.now();
+          if (decodeCount > 1) sampleCompletion(group, ready);
+          const entry = group.entries[0];
+          if (entry.profileWindow) diagnostics('decodes', { ts: frame.timestamp,
+            anchor: group.entries[1].pts, submitted: group.submitted, ready, delay }, entry.profileWindow);
+          if (group.skip || !group.original) return frame.close();
+          group.mid = frame;
+          group.ready = ready;
+          pump();
+        },
+        error(e) { if (current === decoder) fail(e); }
+      });
+      decoder = current;
+      decoder.configure(config);
+    }
     function pump() {
-      if (!buffer || buffer.updating || disposed) return;
-      try {
-        const time = shortHistory || !segments.length ? element.currentTime : 0;
-        // Lossless 4K fragments can fill Chrome's quota before the playback queue drains.
-        if (shortHistory && time - lastTrim > .45 && trimHistory(time - .25)) return;
-        if (segments.length) {
-          appending = segments.shift();
-          if (appending.entries[0]?.profileWindow) {
-            const now = performance.now();
-            for (const entry of appending.entries) entry.appendStart = now;
-          }
-          buffer.appendBuffer(appending.bytes);
-        } else if (!shortHistory && time - lastTrim > 4) trimHistory(time - 2);
-      } catch (error) {
-        if (error.name === 'QuotaExceededError' && appending && !appending.retried) {
-          try {
-            if (trimHistory(element.currentTime - .12)) {
-              appending.retried = true;
-              segments.unshift(appending);
-              appending = undefined;
-              return;
-            }
-          } catch (trimError) {
-            return onError(trimError);
-          }
-        }
-        onError(error);
+      if (disposed || writing) return;
+      clearTimeout(wake);
+      const g = groups[0];
+      if (!g) return;
+      const now = performance.now();
+      const synthetic = !g.skip && g.entries.length === 2;
+      const entry = g.entries[synthetic ? 0 : g.entries.length - 1];
+      const due = clock + entry.pts - g.advance;
+      // Spread catch-up writes over several frames without slowing the source clock.
+      const wait = Math.max(due - now, lastWrite + g.spacing - now);
+      if (wait > .5) {
+        wake = setTimeout(pump, Math.max(1, wait));
+        return;
       }
-    }
-
-    function trimHistory(cutoff) {
-      if (shortHistory) {
-        // MSE removes through the next random access point. Keep the GOP containing the playhead.
-        const sync = syncTimes.findLastIndex(time => time <= cutoff);
-        if (sync < 0) return false;
-        cutoff = syncTimes[sync] - .001;
-        if (cutoff <= lastTrim) return false;
-        if (sync) syncTimes.splice(0, sync);
-      }
-      if (!buffer.buffered.length || cutoff <= buffer.buffered.start(0)) return false;
-      buffer.remove(0, cutoff);
-      lastTrim = cutoff;
-      return true;
-    }
-
-    function updateBuffer() {
-      if (disposed) return;
-      const completed = appending;
-      try {
-        const now = performance.now();
-        const mode = playbackMode();
-        useAdaptiveBuffer = mode === 'direct4k';
-        const useLowLatency = (asyncHevcTargetLeadMs || asyncHevcStartupMs) && mode === 'lowLatency';
-        const playbackReserveMs = mode === 'directQhd' ? directQhdLeadMs : 0;
-        if (appending) {
-          if (shortHistory) {
-            const mask = hevcSyncSamples(appending.bytes, appending.entries.length);
-            for (const [i, entry] of appending.entries.entries()) if (mask & (1 << i)) syncTimes.push(entry.tick / 90000);
-          }
-          if (appending.entries[0]?.profileWindow) for (const entry of appending.entries) entry.appendedAt = now;
-          if (useAdaptiveBuffer && appending.entries.length && !appending.beforeReset) {
-            const duration = appending.entries.length * appending.duration;
-            const floor = Math.max(.030, 2 * appending.duration - .001);
-            if (lastAppendAt === undefined) lowLead = Math.min(adaptive4kMaxLead, floor);
-            else {
-              // Closely spaced groups repay the deficit from a late append.
-              const elapsed = Math.min(.2, (now - lastAppendAt) / 1000);
-              supplyDeficit = Math.max(0, supplyDeficit * Math.exp(-elapsed / .25) + elapsed - duration);
-              const decay = now < recoveryUntil ? 0 : elapsed * .018;
-              lowLead = Math.min(adaptive4kMaxLead, Math.max(floor + supplyDeficit, lowLead - decay));
-            }
-            lastAppendAt = now;
-          } else if (useLowLatency && appending.entries.length && !appending.beforeReset) {
-            if (lastAppendAt !== undefined) {
-              const gap = now - lastAppendAt - appending.entries.length * appending.duration * 1000;
-              sourceJitterMs = Math.max(0, Math.min(20, gap - 8), sourceJitterMs * 0.97);
-            }
-            lastAppendAt = now;
-          }
-          appending = undefined;
+      if (synthetic && !g.mid) {
+        // A reply may itself arrive after the nominal deadline. Give WebCodecs
+        // a turn, bounded by a fraction of a frame, with extra time for setup.
+        const half = g.entries[1].pts - entry.pts;
+        const budget = g.cold ? 90 : Math.min(12, half);
+        const limit = Math.max(due + g.advance + Math.min(9, half * .75), g.submitted + budget);
+        if (now < limit) {
+          wake = setTimeout(pump, Math.max(1, limit - now));
+          return;
         }
-        const ranges = buffer.buffered;
-        const tail = ranges.length - 1;
-        readyThrough = tail >= 0 ? ranges.end(tail) : 0;
-        const bufferStart = !starting && tail >= 0 ? ranges.start(tail) : 0;
-        if (completed?.entries.length) {
-          pendingFragments--;
-          const first = completed.entries[0];
-          const last = completed.entries.at(-1);
-          if (!completed.beforeReset) lastAppended = last.tick;
-          if (!completed.beforeReset && first.profileWindow) diagnostics('appends', { at: now, generation: first.generation,
-            epoch: first.epoch, sourceId: first.sourceId, count: completed.entries.length, firstTick: first.tick, lastTick: last.tick,
-            receivedAt: first.receivedAt, appendStart: first.appendStart, playTick: Math.round(element.currentTime * 90000),
-            tailTick: Math.round(readyThrough * 90000), leadMs: bufferLead() * 1000, rate: element.playbackRate }, first.profileWindow);
-        }
-        const startupMs = useAdaptiveBuffer ? 31 : playbackReserveMs || (useLowLatency && asyncHevcStartupMs ? asyncHevcStartupMs : 25);
-        const startupLead = Math.max(startupMs / 1000, frameDuration * 2 - 0.001);
-        if (anchor !== undefined && !starting && tail >= 0 &&
-            anchor + 0.00001 >= bufferStart && readyThrough - anchor >= startupLead) {
-          starting = true;
-          startupLeadMs = startupLead * 1000;
-          element.currentTime = Math.max(anchor, bufferStart);
-          element.play().catch(error => {
-            if (error.name !== 'AbortError' && !disposed) onError(error);
-          });
-        } else if (useAdaptiveBuffer && !element.paused && !element.seeking) {
-          const lead = bufferLead();
-          const group = frameDuration * 2;
-          if (lead > lowLead + group && now >= recoveryUntil) {
-            if (element.playbackRate !== 1.02) catchUps++;
-            element.playbackRate = 1.02;
-          } else if (now < recoveryUntil && lead < lowLead - group / 2) {
-            element.playbackRate = .98;
-          } else if (element.playbackRate < 1 || lead <= lowLead + group / 2 || now < recoveryUntil) {
-            element.playbackRate = 1;
-          }
-        } else if (!element.paused && !element.seeking) {
-          const lead = bufferLead();
-          lowLead = (playbackReserveMs || (useLowLatency ? asyncHevcTargetLeadMs : 0)) / 1000;
-          const reserve = useLowLatency && lowLead ? (sourceJitterMs + (now < jitterHoldUntil ? 8 : 0)) / 1000 : 0;
-          const catchUpAt = playbackReserveMs ? lowLead + 0.045 : lowLead ? lowLead + 0.010 + reserve : Math.max(0.080, frameDuration * 5);
-          const stopAt = playbackReserveMs ? lowLead + 0.020 : lowLead ? lowLead + 0.004 + reserve : Math.max(0.047, frameDuration * 3);
-          if (element.playbackRate === 1 && lead > catchUpAt) {
-            element.playbackRate = lowLead ? 1.02 : 1.06;
-            catchUps++;
-          } else if (element.playbackRate !== 1 && lead <= stopAt) {
-            element.playbackRate = 1;
-          }
-        }
-      } catch (error) {
-        return onError(error);
-      }
-      pump();
-      if (completed?.entries.length) onCreditReleased(completed);
-    }
-
-    function presented(now, metadata) {
-      ticket = element.requestVideoFrameCallback(presented);
-      const tick = Math.round(metadata.mediaTime * 90000);
-      const entry = timestamps.get(tick);
-      if (entry) timestamps.delete(tick);
-      if (!entry) return onFrame(now, metadata);
-      if (element.paused) return onFrame(now, metadata, entry, true);
-      lastPresented = tick;
-      if (entry.profileWindow) {
-        entry.bufferLeadMs = bufferLead() * 1000;
-        entry.playbackRate = element.playbackRate;
-        if (useAdaptiveBuffer) entry.targetLeadMs = lowLead * 1000;
-      }
-      onFrame(now, metadata, entry);
-    }
-
-    source.addEventListener('sourceopen', () => {
-      if (buffer) return;
-      try {
-        buffer = source.addSourceBuffer(settings.mime);
-        buffer.addEventListener('updateend', updateBuffer, options);
-        buffer.addEventListener('error', () => onError(new LocalizedError(t('mseRejectedFragment'))), options);
+        missed++;
+        if (entry.profileWindow) diagnostics('timeouts', { pts: entry.pts, anchor: g.entries[1].pts,
+          due, submitted: g.submitted, limit, at: now }, entry.profileWindow);
+        g.missed = true;
+        g.skip = true;
         pump();
-      } catch (error) {
-        onError(error);
+        return;
       }
-    }, options);
-    document.addEventListener('securitypolicyviolation', event => {
-      if (source.readyState === 'closed' && event.disposition === 'enforce' && event.effectiveDirective === 'media-src' &&
-          (event.blockedURI === url || (event.blockedURI === 'blob' && (!element.error || element.error.code === 4)))) {
-        onError(new LocalizedError(t('mseCspBlocked')));
-      }
-    }, options);
-    element.addEventListener('waiting', () => {
-      waits++;
-      diagnostics('waitEvents', () => ({ at: performance.now(), playTick: Math.round(element.currentTime * 90000),
-        tailTick: Math.round(readyThrough * 90000), lastAppended, lastPresented, readyState: element.readyState,
-        leadMs: bufferLead() * 1000, queuedSegments: segments.length, appending: appending?.entries[0]?.tick,
-        seeking: element.seeking, paused: element.paused, rate: element.playbackRate }));
-      if (lowLead && !element.paused && !element.seeking) {
-        if (useAdaptiveBuffer && bufferLead() < frameDuration * 2) {
-          const now = performance.now();
-          if (now >= recoveryUntil) lowLead = Math.min(adaptive4kMaxLead, lowLead + frameDuration * 2);
-          recoveryUntil = now + 1500;
-        } else if (!useAdaptiveBuffer) jitterHoldUntil = performance.now() + 1500;
-        element.playbackRate = 1;
-      }
-    }, options);
-    element.addEventListener('error', () => {
-      if (element.error) console.warn('Web VFG HEVC decoder error:', element.error.code, element.error.message);
-      onError(new LocalizedError(t('mseDecodeFailed')));
-    }, options);
-    element.src = url;
-    ticket = element.requestVideoFrameCallback(presented);
-    return {
-      configuration: { output: 'MSE', mime: settings.mime },
-      get pendingFragments() { return pendingFragments; },
-      get buffering() { return { waits, leadMs: lastAppended === undefined ? undefined : bufferLead() * 1000 }; },
-      quality: () => {
-        const quality = element.getVideoPlaybackQuality();
-        return { waits, catchUps, total: quality.totalVideoFrames, dropped: quality.droppedVideoFrames,
-          outputTime: element.currentTime, buffered: readyThrough, leadMs: bufferLead() * 1000, rate: element.playbackRate,
-          targetLeadMs: lowLead * 1000, startupLeadMs };
-      },
-      append(bytes, entries, duration) {
-        if (segments.length >= 30) return onError(new LocalizedError(t('mseBacklog')));
-        anchor ??= entries[0].tick / 90000;
-        frameDuration = duration;
-        for (const entry of entries) timestamps.set(entry.tick, entry);
-        while (timestamps.size > 180) timestamps.delete(timestamps.keys().next().value);
-        segments.push({ bytes, entries, duration });
-        pendingFragments++;
-        if (pendingFragments === 1) pump();
-      },
-      reset() {
-        element.pause();
-        element.playbackRate = 1;
-        // The next source group starts with an IDR. Keep the init and any active append.
-        while (segments.at(-1)?.entries.length) {
-          segments.pop();
-          pendingFragments--;
+      try {
+        // Some implementations accept writes but never present a usable media timestamp.
+        unmatchedSince ??= now;
+        if (++writesWithoutMatch >= 48 && now - unmatchedSince >= 1500) throw Error('No matching track callback');
+        const ts = stamp(entry);
+        const image = synthetic ? g.mid : g.original;
+        const crop = image.displayWidth !== element.width || image.displayHeight !== element.height;
+        const frame = new VideoFrame(image, { timestamp: ts, ...(crop && {
+          visibleRect: { x: 0, y: 0, width: element.width, height: element.height },
+          displayWidth: element.width, displayHeight: element.height }) });
+        if (synthetic) {
+          g.mid.close();
+          g.mid = undefined;
+          g.skip = true;
+          midpoints++;
+          firstMid ??= now - firstCapture;
+        } else {
+          release(g);
+          anchors++;
         }
-        if (appending) appending.beforeReset = true;
-        timestamps.clear();
-        anchor = undefined;
-        starting = false;
-        lastAppendAt = undefined;
-        lastAppended = lastPresented = undefined;
-        sourceJitterMs = jitterHoldUntil = lowLead = 0;
-        supplyDeficit = recoveryUntil = 0;
+        lastWrite = now;
+        entry.targetLeadMs = targetLead = delay - g.advance;
+        staleUntilWrite = false;
+        sent.set(ts, entry);
+        if (sent.size > 48) sent.delete(sent.keys().next().value);
+        entry.appendedAt = now;
+        if (entry.profileWindow) diagnostics('writes', { at: now, due, ts, tick: entry.tick, sourceId: entry.sourceId,
+          generation: entry.generation, epoch: entry.epoch,
+          synthetic, pts: entry.pts, capturedAt: entry.capturedAt, readyAt: g.ready ?? entry.appendStart, held,
+          width: frame.displayWidth, height: frame.displayHeight, fullRange: frame.colorSpace.fullRange }, entry.profileWindow);
+        produced++;
+        let pending;
+        try { pending = writing = writer.write(frame); }
+        catch (e) { frame.close(); throw e; }
+        const finish = () => {
+          if (releaseWrite !== finish) return;
+          clearTimeout(watchdog);
+          releaseWrite = writing = undefined;
+          frame.close();
+        };
+        releaseWrite = finish;
+        const watchdog = setTimeout(() => {
+          finish();
+          fail(Error('Track write timeout'));
+        }, 1000);
+        pending.then(() => {
+          finish();
+          if (disposed) return;
+          if (groups[0] === g && !synthetic) {
+            groups.shift();
+            const first = g.entries[0];
+            if (first.profileWindow) diagnostics('appends', { at: performance.now(), epoch: first.epoch,
+              generation: first.generation, count: g.entries.length - (g.missed ? 1 : 0),
+              sourceId: first.sourceId, receivedAt: first.receivedAt }, first.profileWindow);
+            onCreditReleased(g);
+          }
+          pump();
+        }, error => {
+          finish();
+          if (groups[0] === g) fail(error);
+          else pump();
+        });
+      } catch (e) { fail(e); }
+    }
+    function present(now, metadata) {
+      if (disposed) return;
+      ticket = element.requestVideoFrameCallback(present);
+      const ts = Math.round(metadata.mediaTime * 1e6);
+      // No output in this epoch can exist until its first write. Do not
+      // advance the new epoch's presentation ordinal for a stale callback.
+      if (staleUntilWrite) return;
+      const entry = sent.get(ts);
+      if (!entry && recent.has(ts)) return;
+      if (entry) {
+        unmatchedSince = undefined;
+        writesWithoutMatch = 0;
+        sent.delete(ts);
+        recent.add(ts);
+        if (recent.size > 48) recent.delete(recent.keys().next().value);
+        entry.playbackRate = 1;
+      }
+      onFrame(now, metadata, entry, element.paused);
+    }
+    try {
+      generator = new MediaStreamTrackGenerator({ kind: 'video' });
+      generator.onended = () => fail(Error('Video track ended'));
+      writer = generator.writable.getWriter();
+      element.muted = element.playsInline = element.disablePictureInPicture = true;
+      element.srcObject = new MediaStream([generator]);
+      ticket = element.requestVideoFrameCallback(present);
+      element.play().catch(fail);
+    } catch (error) {
+      disposed = true;
+      if (ticket !== undefined) element.cancelVideoFrameCallback(ticket);
+      writer?.abort().catch(() => {});
+      generator?.stop();
+      element.srcObject = null;
+      throw error;
+    }
+    const quality = () => ({ held, peak, acquired, released, produced, missed, decoded, anchors, midpoints, decodePeak,
+      pendingDecode: decoding.size, queued: groups.length, queuePeak, targetLeadMs: targetLead, rate: 1,
+      firstMid,
+      total: element.getVideoPlaybackQuality().totalVideoFrames, dropped: element.getVideoPlaybackQuality().droppedVideoFrames });
+    return {
+      configuration: { output: 'Generator', mime: settings.mime },
+      get pendingFragments() { return groups.length; },
+      get buffering() { return { waits: missed, leadMs: targetLead }; },
+      quality,
+      append(bytes, entries, original, input) {
+        // A 60 Hz discontinuity or bridged gap can also carry 1500 ticks.
+        const slowPair = entries.length === 2 && !input.bridged && entries[0].duration >= 1350;
+        const fast = input.bridged ? input.previous?.period < 22 : entries[0].duration < 990;
+        const spacing = slowPair ? 12 : 7;
+        // Once warm, start playout earlier but keep the full decoder budget.
+        const advance = input.gapAdvance === undefined || completions.length < 8 ? 0 :
+          Math.min(12, (completions.length - 7) / 2) + input.gapAdvance;
+        const group = { entries, original, fast, spacing, advance };
+        groups.push(group);
+        queuePeak = Math.max(queuePeak, groups.length);
+        acquired++;
+        peak = Math.max(peak, ++held);
+        try {
+          const first = entries[0];
+          nextTick ??= first.tick;
+          if (!first.duration || first.tick !== nextTick || groups.length > frameGroupLimit) throw Error('Output order or capacity');
+          const now = performance.now();
+          firstCapture ??= input.now;
+          base ??= input.now - input.pts;
+          clock = base + delay;
+          nextTick = (nextTick + first.duration * entries.length) >>> 0;
+          for (const e of entries) e.appendStart = e.appendedAt = now;
+          if (entries.length === 2) {
+            group.cold = !decoder;
+            if (group.cold) startDecoder();
+            const timestamp = stamp(first);
+            const start = bytes[2] === 1 ? 3 : 4;
+            if (bytes.length < start + 2 || bytes[0] || bytes[1] || (start === 4 && (bytes[2] || bytes[3] !== 1)))
+              throw Error('Invalid HEVC access unit');
+            const kind = (bytes[start] >> 1) & 63;
+            const key = kind === 32 || kind === 19 || kind === 20;
+            if (decoding.has(timestamp) || decoding.size >= frameGroupLimit) throw Error('Decoder backlog');
+            decoding.set(timestamp, group);
+            decodePeak = Math.max(decodePeak, decoding.size);
+            group.submitted = performance.now();
+            decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data: bytes }));
+          }
+          pump();
+        } catch (error) { fail(error); }
       },
+      reset() { discard(); nextTick = undefined; },
       dispose() {
         disposed = true;
-        events.abort();
-        segments.length = 0;
-        timestamps.clear();
-        appending = undefined;
-        pendingFragments = 0;
+        discard();
         element.cancelVideoFrameCallback(ticket);
+        releaseWrite?.();
+        writer.abort().catch(() => {});
+        generator.stop();
         element.pause();
-        element.removeAttribute('src');
-        element.load();
-        URL.revokeObjectURL(url);
-      },
+        element.srcObject = null;
+      }
     };
   }
 
@@ -850,6 +855,7 @@
       }
     };
     let generation = 0, configuring = false, missingSince, setupTimer;
+    let trackRetried = false;
     let lastSourcePts, lastSourceNumber, lastOutputNumber, nextOutputTick, pairSegment = 0;
     let outputOrdinalBreaks = 0;
     const pipelineHistory = [];
@@ -975,7 +981,9 @@
       const enabled = debugProfiling || statsMode === 'detailed';
       if (enabled && output && stream.enableProfiling && !profile) {
         profileWindow++;
-        profile = { source: [], rgbaFallbacks: [], capture: [], transport: [], serverSends: [], ingress: [], mse: [], appends: [], waitEvents: [] };
+        profile = { source: [], rgbaFallbacks: [], capture: [], transport: [], serverSends: [], ingress: [],
+          // Keep the trace keys used by historical display reports.
+          mse: [], appends: [], waitEvents: [], decodes: [], writes: [], timeouts: [] };
         resetPipelineWindow();
         observeLongTasks(profile);
         stream.enableProfiling(nextDiagnosticId, settings?.returnDiagnostics === true);
@@ -1039,7 +1047,7 @@
       const outputStage = section(flow, 'statsOutputStage');
       const deliveryRow = wrap(outputStage);
       for (const [row, entries] of [[sourceRow, [['sourceSubmitted', 'statsSourceSubmitted'], ['sourceCallbacks', 'statsSourceCallbacks']]],
-        [deliveryRow, [['received', 'statsReceived'], ['appended', 'statsAppended']]]]) {
+        [deliveryRow, [['received', 'statsReceived'], ['appended', 'statsTrackWritten']]]]) {
         for (const [key, label] of entries) rates.set(key, { label, node: append(row) });
       }
       const dropsRow = wrap(inputStage);
@@ -1052,23 +1060,24 @@
       const outputCounts = wrap(outputStage);
       const outputDrops = append(outputCounts, muted);
       const outputMisses = append(outputCounts, muted);
-      const mseRow = wrap(outputStage);
-      const mseWaits = append(mseRow, muted);
-      const mseLead = append(mseRow, muted);
+      const trackRow = wrap(outputStage);
+      const trackMisses = append(trackRow, muted);
+      const trackLead = append(trackRow, muted);
 
       const latencyStage = section(details, 'statsLatencyHeading');
       const latencies = new Map();
       const latencyItem = (row, key) => {
         const item = append(row, { display: 'flex', gap: '4px', 'align-items': 'baseline' });
-        append(item).textContent = t(key);
-        latencies.set(key, { value: append(item, { 'white-space': 'nowrap' }),
+        const label = append(item);
+        label.textContent = t(key);
+        latencies.set(key, { label, value: append(item, { 'white-space': 'nowrap' }),
           count: append(item, { ...muted, 'white-space': 'nowrap' }) });
       };
       latencyItem(latencyStage, 'statsDisplayLatency');
       for (const [title, keys] of [
         ['statsCaptureStage', ['statsReadback', 'statsUpload']],
         ['statsHostStage', ['statsHostInput', 'statsVfg', 'statsEncode', 'statsHostOutput']],
-        ['statsDeliveryStage', ['statsDownload', 'statsAppend', 'statsAfterAppend']],
+        ['statsDeliveryStage', ['statsDownload', 'statsTrackWrite', 'statsAfterWrite']],
       ]) {
         const row = wrap(latencyStage);
         append(row, emphasis).textContent = t(title);
@@ -1077,7 +1086,7 @@
       const sparseNote = append(latencyStage, muted);
       sparseNote.textContent = t('statsSparseNote');
       return { sourceSummary, outputSummary, pictureNote, windowLabel, rates, uploadRates, compositor, outputRate,
-        outputDrops, outputMisses, mseWaits, mseLead, details, drops, coverage, inputFallback, latencies, sparseNote };
+        outputDrops, outputMisses, trackMisses, trackLead, details, drops, coverage, inputFallback, latencies, sparseNote };
     }
 
     const sourcePlayingForStats = () => enabled() && video.isConnected && !video.ended && video.readyState >= 2;
@@ -1229,8 +1238,8 @@
       const outputDrops = change('outputDrops');
       detailedStats.outputDrops.textContent = t('statsOutputDrops', outputDrops >= 0 ? outputDrops : '—');
       const waits = change('waits');
-      detailedStats.mseWaits.textContent = t('statsMseWaits', waits >= 0 ? waits : '—');
-      detailedStats.mseLead.textContent = t('statsMseLead', Number.isFinite(current.leadMs) ? current.leadMs.toFixed(0) : '—');
+      detailedStats.trackMisses.textContent = t('statsTrackMisses', waits >= 0 ? waits : '—');
+      detailedStats.trackLead.textContent = t('statsTrackTarget', Number.isFinite(current.leadMs) ? current.leadMs.toFixed(0) : '—');
       const sourceDrops = change('sourceDrops');
       const drops = [change('sourceUnknownOrdinals') ? '—' : change('callbackMisses'),
         sourceDrops >= 0 ? sourceDrops : '—', change('queueDrops')];
@@ -1247,8 +1256,8 @@
       latency('statsEncode', transport, row => row.encodeMs.reduce((sum, time) => sum + time, 0));
       latency('statsHostOutput', transport, row => row.backendQueueMs);
       latency('statsDownload', transport, row => row.receiveSocketAt - row.hostSendAt, true);
-      latency('statsAppend', recent(profile.appends), row => row.at - row.receivedAt);
-      latency('statsAfterAppend', presented, row => row.appendToDisplayMs);
+      latency('statsTrackWrite', recent(profile.appends), row => row.at - row.receivedAt);
+      latency('statsAfterWrite', presented, row => row.appendToDisplayMs);
       detailedStats.sparseNote.style.setProperty('display', sparse ? 'block' : 'none', 'important');
       detailedStats.details.style.setProperty('display', 'block', 'important');
       statsWindow = current;
@@ -1280,6 +1289,7 @@
       clearWaitingInput();
       discardReadbacks();
       for (const readback of readbacks) clearTimeout(readback.timeout);
+      releasePendingFrames();
       pending.length = pendingAdmissions.length = 0;
       show(false);
       report();
@@ -1297,8 +1307,16 @@
       return failure;
     }
 
+    function releasePendingFrames() {
+      for (const input of pending) {
+        input.original?.close();
+        input.original = undefined;
+      }
+    }
+
     function reset(reason) {
       epoch++;
+      releasePendingFrames();
       sharedProbe = undefined;
       clearWaitingInput();
       discardReadbacks();
@@ -1310,6 +1328,25 @@
       output?.reset();
       show(false, reason);
       restartStatsWindow();
+    }
+
+    function recoverTrack() {
+      if (!active) return;
+      if (trackRetried) return failEnhancement(t('trackPlaybackFailed'));
+      trackRetried = true;
+      show(false, 'statsOutputReconfiguring');
+      // A seek may still be collecting cadence samples. Drop all references
+      // now and retry negotiation when capture is allowed again.
+      configuring = false;
+      if (!sourceAllowed()) {
+        if (active) {
+          reset('statsOutputSourceWaiting');
+          output?.dispose();
+          output = undefined;
+        }
+        return;
+      }
+      configure();
     }
 
     function configure() {
@@ -1335,7 +1372,9 @@
       setupTimer = setTimeout(() => failEnhancement(t('resolutionSetupTimeout')), 18000);
       status = t('resolutionSetup', sourceWidth, sourceHeight);
       try {
-        stream.send(JSON.stringify({ type: 'configure', width, height, generation }));
+        if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk || !globalThis.MediaStreamTrackGenerator ||
+            !globalThis.MediaStream || !globalThis.VideoFrame?.prototype.clone) return failEnhancement(t('trackPlaybackFailed'));
+        stream.send(JSON.stringify({ type: 'configure', width, height, generation, output: 'midpoint-v1', gapReferenceV1: true }));
       } catch {
         failEnhancement(t('configureSendFailed'));
       }
@@ -1463,7 +1502,7 @@
       }
       if (!output) {
         counters.sourceFiltered++;
-        if (!configuring && generation === 0) configure();
+        if (!configuring) configure();
         return;
       }
       if (w !== sourceWidth || h !== sourceHeight) return configure();
@@ -1477,10 +1516,19 @@
       const begin = profile ? performance.now() : 0;
       let frame;
       try {
-        frame = new VideoFrame(video, { timestamp: Math.round(pts * 1000) });
+        frame = new VideoFrame(video);
       } catch (error) {
         if (error.name === 'SecurityError') cors?.unreadable(video);
         return stop(frameReadError(error));
+      }
+      if (!Number.isSafeInteger(frame.timestamp) || Math.abs(frame.timestamp / 1000 - pts) > 80) {
+        frame.close();
+        return failEnhancement(t('frameProtocolMismatch'));
+      }
+      if (frame.timestamp !== Math.round(pts * 1000)) {
+        counters.captureClockDifferences = (counters.captureClockDifferences ?? 0) + 1;
+        pts = frame.timestamp / 1000;
+        metadata = { ...metadata, mediaTime: frame.timestamp / 1e6 };
       }
       const wrapped = profile ? performance.now() - begin : undefined;
       counters.captured++;
@@ -1543,6 +1591,7 @@
     }
 
     function releaseReadback(ready, expired = false) {
+      ready.original?.close();
       finishBlock(ready, expired);
       if (ready.packRetry !== undefined) clearTimeout(ready.packRetry);
       readbacks.splice(readbacks.indexOf(ready), 1);
@@ -1694,12 +1743,15 @@
           }
         }
         const prior = previous?.segment === input.segment ? previous : undefined;
-        const next = pairFrame(prior, input, frameInterval(), packet, inputPrefix, formatFlags, width, height);
+        const next = pairFrame(prior, input, frameInterval(), packet, inputPrefix, formatFlags, width, height,
+          settings.gapReferenceV1 === true);
         if (previous && (!input.previous || input.bridged)) counters.captureGaps++;
         if (input.bridged) counters.bridgedGaps++;
         const header = new DataView(packet);
-        header.setUint32(0, formatFlags | (input.previous ? 0 : 1), true);
+        header.setUint32(0, formatFlags | (input.previous ? 0 : 1) | (input.keepReference ? gapReferenceFlag : 0), true);
         header.setFloat64(4, input.pts / 1000, true);
+        input.original = ready.original;
+        ready.original = undefined;
         pending.push(input);
         pendingAdmissions.push(input);
         previous = next;
@@ -1757,12 +1809,20 @@
       readbacks.push(ready);
       const inputWidth = width, inputHeight = height;
       const { measure } = ready;
-      let frame = decoded;
+      let frame = decoded, anchor = decoded;
       (async () => {
         const begin = measure && retained ? performance.now() : 0;
         if (nativeHdr(frame)) throw new LocalizedError(t('sourceAlreadyHdr'));
-        let rect = frame.visibleRect;
-        if (rect.width !== inputWidth || rect.height !== inputHeight) {
+        const rect = frame.visibleRect;
+        // Normalize once before copyTo. Keep the same snapshot for the local
+        // picture so that both halves share geometry and colour conversion.
+        const geometry = rect.width !== inputWidth || rect.height !== inputHeight || frame.rotation || frame.flip ||
+          rect.x % 2 || rect.y % 2 || frame.displayWidth !== sourceWidth || frame.displayHeight !== sourceHeight;
+        const native = inputFormat(frame, rect, inputWidth, inputHeight, settings);
+        const normalize = typeof native !== 'number';
+        // Software I420 can render differently from a GPU-backed NV12 frame.
+        // Normalize its local presentation without inflating the planar upload.
+        if (geometry || normalize || decoded.format === 'I420') {
           if (!padding) padding = new OffscreenCanvas(inputWidth, inputHeight);
           if (padding.width !== inputWidth) padding.width = inputWidth;
           if (padding.height !== inputHeight) padding.height = inputHeight;
@@ -1770,16 +1830,16 @@
           context.drawImage(decoded, 0, 0, sourceWidth, sourceHeight);
           if (sourceWidth < inputWidth) context.drawImage(padding, sourceWidth - 1, 0, 1, sourceHeight, sourceWidth, 0, 1, sourceHeight);
           if (sourceHeight < inputHeight) context.drawImage(padding, 0, sourceHeight - 1, inputWidth, 1, 0, sourceHeight, inputWidth, 1);
-          frame = new VideoFrame(padding, { timestamp: decoded.timestamp });
-          rect = frame.visibleRect;
+          anchor = new VideoFrame(padding, { timestamp: decoded.timestamp });
+          if (geometry || normalize) frame = anchor;
         }
-        const choice = inputFormat(frame, rect, inputWidth, inputHeight, settings);
+        const choice = geometry ? 'geometry' : native;
         const flags = typeof choice === 'number' ? choice : 0;
         let fallback;
         if (measure && !flags) {
           const { matrix, primaries, transfer, fullRange } = decoded.colorSpace;
           const { x, y, width, height } = decoded.visibleRect;
-          fallback = { at: now, generation, epoch, pts, reason: decoded !== frame ? 'geometry' : choice,
+          fallback = { at: now, generation, epoch, pts, reason: choice,
             sourceFormat: decoded.format, matrix, primaries, transfer, fullRange, x, y, width, height };
           record(measure.rgbaFallbacks, fallback);
         }
@@ -1833,6 +1893,7 @@
         if (fallback) fallback.copyCallMs = ready.copyCallMs;
         input.copyMs = copiedAt - now;
         if (!active || input.epoch !== epoch) return;
+        ready.original = anchor.clone();
         ready.copiedAt = copiedAt;
         ready.formatFlags = flags;
         if (measure) ready.timings = { wrapMs, captureWaitMs: retained ? begin - now : 0,
@@ -1844,7 +1905,7 @@
         stop(frameReadError(error));
       }).finally(() => {
         clearTimeout(ready.timeout);
-        if (frame !== decoded) frame?.close();
+        if (anchor !== decoded) anchor.close();
         decoded.close();
         ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;
         if (!ready.complete) releaseReadback(ready);
@@ -1999,15 +2060,20 @@
             return;
           }
           if (configuration.errorCode || configuration.error) throw hostError(configuration);
-          if (configuration.generation !== generation || configuration.inputWidth !== width || configuration.inputHeight !== height) return;
-          if (configuration.pixelFormat !== 'hevc-lossless' || configuration.asyncUplink !== true) {
+          if (configuration.generation !== generation) return;
+          if (configuration.inputWidth !== width || configuration.inputHeight !== height) throw new LocalizedError(t('frameProtocolMismatch'));
+          if (configuration.pixelFormat !== 'hevc-midpoint-v1' || configuration.annexB !== true ||
+              configuration.nv12 !== true || configuration.width !== width || configuration.height !== height) {
+            throw new LocalizedError(t('frameProtocolMismatch'));
+          }
+          if (configuration.asyncUplink !== true || !configuring) {
             throw new LocalizedError(t('frameProtocolMismatch'));
           }
           settings = configuration;
           outputVideo.width = sourceWidth;
           outputVideo.height = sourceHeight;
           if (video.isConnected) syncPresentation();
-          output = mseOutput(outputVideo, configuration, (now, metadata, entry, paused) => {
+          output = midpointOutput(outputVideo, configuration, (now, metadata, entry, paused) => {
             counters.outputCallbacks++;
             // Anchor each epoch on a matched tick. Count ordinal advances even when the callback is filtered.
             const ordinal = metadata.presentedFrames;
@@ -2051,18 +2117,12 @@
               decodeMs: metadata.processingDuration * 1000, receiveToAppendMs: entry.appendedAt - entry.receivedAt,
               appendToDisplayMs: display - entry.appendedAt, bufferLeadMs: entry.bufferLeadMs, receiveToDisplayMs: display - entry.receivedAt,
               captureToDisplayMs: display - entry.capturedAt, presentedFrames: metadata.presentedFrames });
-          }, error => failEnhancement(error instanceof LocalizedError ? t('msePlaybackFailedWithReason', error.message) :
-            userMessage(error, 'msePlaybackFailed')), () => {
-            if (width * height >= 3840 * 2160) return 'direct4k';
-            const interval = frameInterval();
-            if (interval <= 20) return 'lowLatency';
-            if (width * height === 2560 * 1440 && interval >= 31 && interval <= 36) return 'directQhd';
-          }, (series, row, measured = profileWindow) => {
+          }, recoverTrack, (series, row, measured = profileWindow) => {
             if (profile && measured === profileWindow) record(profile[series], typeof row === 'function' ? row() : row);
           }, completed => {
-            if (!completed.beforeReset && completed.entries[0].epoch === epoch) {
-              counters.appended += completed.entries.length;
-              if (completed.entries.length === 2) counters.appendedSynthetic++;
+            if (completed.entries[0].epoch === epoch) {
+              counters.appended += completed.entries.length - (completed.missed ? 1 : 0);
+              if (completed.entries.length === 2 && !completed.missed) counters.appendedSynthetic++;
             }
             drainCapture();
           });
@@ -2075,6 +2135,8 @@
           outputVideo.dataset.ready = 'true';
           report();
         } catch (error) {
+          if (configuring && !(error instanceof LocalizedError) && error.name !== 'SyntaxError')
+            return recoverTrack();
           failEnhancement(sentences(userMessage(error, 'frameReplyFailed'), t('videoRetained')));
         }
         return;
@@ -2083,9 +2145,11 @@
       if (!input) return;
       const expected = input.previous ? 2 : 1;
       const prefixSize = 32;
-      if (data.byteLength <= prefixSize + 24) return stop(t('hevcFragmentInvalid'));
+      if (data.byteLength < prefixSize + 24) return stop(t('hevcPacketInvalid'));
       const header = new DataView(data);
-      const count = header.getUint32(prefixSize, true);
+      const encoded = header.getUint32(prefixSize, true);
+      if ((encoded === 0) !== (data.byteLength === prefixSize + 24)) return stop(t('hevcPacketInvalid'));
+      const count = encoded + 1;
       if (count !== expected) return stop(t('frameCountUnexpected'));
       pending.shift();
       if (input.epoch !== epoch || configuring || !output) return drainCapture();
@@ -2115,7 +2179,7 @@
           stages.wsToChromeMs = socketAt - sendAt;
         }
         stages.vfgMs = header.getFloat32(prefixSize + 4, true);
-        stages.encodeMs = Array.from({ length: count }, (_, i) => header.getFloat32(prefixSize + 8 + i * 4, true));
+        stages.encodeMs = Array.from({ length: encoded }, (_, i) => header.getFloat32(prefixSize + 8 + i * 4, true));
         record(measure.transport, { ...stages, backendToUsableMs: stages.backendToPageMs });
       }
       const hevcEntries = [];
@@ -2124,19 +2188,21 @@
       for (let index = 0; index < count; index++) {
         const synthetic = count === 2 && index === 0;
         const tick = firstTick + index * hevcDuration;
+        const pts = synthetic ? (input.previous.pts + input.pts) / 2 : input.pts;
         if (!measure) {
-          hevcEntries.push({ synthetic, tick, duration: hevcDuration, epoch: input.epoch });
+          hevcEntries.push({ synthetic, pts, tick, duration: hevcDuration, epoch: input.epoch });
           continue;
         }
-        const pts = synthetic ? (input.previous.pts + input.pts) / 2 : input.pts;
         const display = synthetic ? (input.previous.display + input.display) / 2 : input.display;
         hevcEntries.push({ pts, display, synthetic, rtt: receivedAt - input.now, worker, receivedAt, copyMs: input.copyMs,
           sourceId: input.id, capturedAt: input.now, tick, duration: hevcDuration, generation, epoch, profileWindow });
       }
       if (count === 1) counters.singleGroups++;
       else counters.doubleGroups++;
-      counters.received += count;
-      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, hevcDuration / 90000);
+      counters.received += encoded;
+      const original = input.original;
+      input.original = undefined;
+      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, original, input);
       drainCapture();
     };
     stream.onerror = error => {

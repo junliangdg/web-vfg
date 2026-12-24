@@ -6,14 +6,16 @@ import { sourceCallbackGaps } from './source-task-overlap.mjs';
 
 async function replay(run, fps) {
   // Use small dummy pixels. This checks the actual ordering/credit path, not pixel similarity or transport speed.
-  const page = fixture('granted', { fps, frame: { format: 'RGBA' } });
+  const page = fixture('granted', { presentWrites: true, fps, frame: { format: 'RGBA' } });
   const { session, connected } = startPage(page, undefined, 'detailed');
   const [up] = page.sockets;
   up.open();
   const [, down] = page.sockets;
   down.open();
-  down.receive({ inputWidth: 4, inputHeight: 4, generation: 1, pixelFormat: 'hevc-lossless',
-    asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, init: '', returnDiagnostics: true });
+  assert.equal(JSON.parse(up.sent[0]).output, 'midpoint-v1');
+  down.receive({ inputWidth: 4, inputHeight: 4, width: 4, height: 4, generation: 1,
+    pixelFormat: 'hevc-midpoint-v1', annexB: true, mime: 'video/mp4; codecs="hvc1.1.6.L156.90"',
+    asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, returnDiagnostics: true });
   await connected;
   await flush();
   const events = [];
@@ -46,8 +48,9 @@ async function replay(run, fps) {
       const count = header.getUint32(0, true) & 1 ? 1 : 2;
       const duration = count === 1 ? 1500 : Math.round((pts - last) * 45000);
       up.receive({ accepted: pts });
-      const reply = new ArrayBuffer(57), view = new DataView(reply);
-      view.setUint32(32, count, true);
+      const reply = new ArrayBuffer(count > 1 ? 62 : 56), view = new DataView(reply);
+      if (count > 1) new Uint8Array(reply, 56).set([0,0,0,1,64,1]);
+      view.setUint32(32, count - 1, true);
       view.setUint32(48, tick, true);
       view.setUint32(52, duration, true);
       tick += duration * count;
@@ -63,7 +66,7 @@ async function replay(run, fps) {
   assert.equal(counters.sent, run.completed);
   assert.equal(counters.accepted, counters.sent);
   assert.equal(counters.queueDrops, 0);
-  assert.equal(counters.received, counters.appended);
+  assert.equal(counters.received, counters.appendedSynthetic);
   session.stop();
   return profile.capture.map(row => row.sentAt - row.at);
 }

@@ -8,7 +8,7 @@
 2. 在 Chrome 的 `chrome://extensions` 页面开启「开发者模式」，点击「加载已解压的扩展程序」，选择包内的 `chrome-extension` 文件夹。
 3. 刷新视频页，以 1× 播放。在扩展弹窗点击「增强当前视频」或「自动检测并增强」，并允许站点访问。点「关闭并恢复原视频」时，扩展会关闭已启用网站的自动增强。
 
-需要 Windows x64、Chrome 148 或更新版本，以及 Ada Lovelace 或 Blackwell 架构的 NVIDIA GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。请使用支持 CUDA 12.8 PTX 即时编译、NVIDIA Maxine VFX 插帧（VFG）和 NVENC 无损 HEVC 的 NVIDIA 驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
+需要 Windows x64、支持 WebCodecs HEVC 解码与 MediaStreamTrackGenerator 的 Chrome 148 或更新版本，以及 Ada Lovelace 或 Blackwell 架构的 NVIDIA GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。请使用支持 CUDA 12.8 PTX 即时编译、NVIDIA Maxine VFX 插帧（VFG）和 NVENC 无损 HEVC 的 NVIDIA 驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
 安装和播放无需 Python。支持浏览器能读取的非 DRM SDR 视频。扩展弹窗可设置源分辨率和源帧率上限，默认 1440P、45 FPS，包含边界。符合条件时，扩展在原网页内插帧，保留原播放器音频和控件。Chrome 会按需启动本机后台。
 

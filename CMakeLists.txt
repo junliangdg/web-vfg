@@ -32,7 +32,7 @@ add_executable(webvfg-compile-color tools/compile-color.cpp)
 set_target_properties(webvfg-compile-color PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tools")
 add_library(nvidia-video STATIC src/nvidia.cpp)
 add_executable(vfg-frames src/frames.cpp "${version_resource}")
-add_executable(webvfg-native-host src/native_host.cpp src/frame_worker.cpp src/frame_mp4.cpp
+add_executable(webvfg-native-host src/native_host.cpp src/frame_worker.cpp src/frame_hevc.cpp
     src/platform/frame_worker_windows.cpp src/platform/host_windows.cpp "${version_resource}")
 foreach(target webvfg-platform webvfg-compile-color nvidia-video vfg-frames webvfg-native-host)
     target_compile_features(${target} PRIVATE cxx_std_20)

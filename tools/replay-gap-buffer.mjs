@@ -1,3 +1,6 @@
+// Historical MSE experiment. Read its original player without shipping it.
+import { execFileSync } from 'node:child_process';
+const historical = execFileSync('git', ['show', '264b902:chrome-extension/frame-player.js'], { encoding: 'utf8' });
 // Model instantaneous MSE append at the measured reply time. This measures
 // missing playable time, not browser waiting events, decode or display.
 import assert from 'node:assert/strict';
@@ -7,7 +10,7 @@ import { fixture, flush } from './frame-player-fixture.mjs';
 async function replay(file) {
   const { summary, groups } = JSON.parse(await readFile(file, 'utf8'));
   assert.ok(summary.replay && groups.length === summary.accepted && !summary.drops);
-  const page = fixture('granted', { slowMse: true });
+  const page = fixture('granted', { slowMse: true, player: historical });
   const video = page.document.createElement('video');
   let credits = 0, tick = 0, pictures = 0, previousAt, emptyMs = 0, gaps = 0;
   video.paused = true;

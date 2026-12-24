@@ -7,13 +7,13 @@ Web VFG adds real-time frame interpolation to web videos in Chrome on Windows.
 ## Highlights
 
 - **Local RTX frame interpolation.** An NVIDIA RTX GPU generates intermediate frames on your PC, targeting twice the source frame rate, such as 30 → 60 FPS.
-- **Lossless HEVC encoding.** NVENC encodes the enhanced frames for playback in Chrome. The HEVC encode and decode preserve the NV12 pixel values supplied to the encoder.
-- **NVIDIA RTX Video compatibility.** RTX Video HDR and RTX Video Super Resolution (VSR) can further enhance Web VFG’s output during playback in Chrome. [NVIDIA RTX Video features](https://www.nvidia.com/en-us/geforce/news/nvidia-app-beta-update-rtx-vsr-hdr-controls-and-more/)
+- **Lossless HEVC encoding.** NVENC encodes only the generated frames. Chrome combines them with the original frames on a local video track. The HEVC encode and decode preserve the NV12 pixel values supplied to the encoder.
+- **NVIDIA RTX Video.** RTX Video HDR and Super Resolution (VSR) have not been verified on the generated track. [NVIDIA RTX Video features](https://www.nvidia.com/en-us/geforce/news/nvidia-app-beta-update-rtx-vsr-hdr-controls-and-more/)
 - **Original player and controls.** Audio, controls, and the playback timeline stay with the original player. The original picture keeps playing whenever enhancement is unavailable.
 
 ## Requirements
 
-- Windows x64 and Chrome 148 or later.
+- Windows x64 and Chrome 148 or later with HEVC decoding via WebCodecs and MediaStreamTrackGenerator support.
 - An NVIDIA Ada Lovelace or Blackwell GPU, such as a GeForce RTX 40 or 50 series, with a compatible driver. [NVIDIA hardware requirements](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 - SDR video that Chrome can read, played at 1× speed and without DRM. Compatibility depends on the site and video.
 

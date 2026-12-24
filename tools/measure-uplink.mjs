@@ -38,19 +38,13 @@ const unguardedReadback = process.env.WEBVFG_UPLINK_UNGUARDED_READBACK === '1';
 const deferredSend = process.env.WEBVFG_UPLINK_DEFER_SEND === '1';
 const readbackSlots = Number(process.env.WEBVFG_BENCH_READBACK_SLOTS ?? 2);
 assert.ok([1, 2].includes(readbackSlots), 'Use one or two readback slots.');
-const leadOverride = process.env.WEBVFG_MSE_TARGET_MS;
-const startupOverride = process.env.WEBVFG_MSE_STARTUP_MS;
 const expectedTransport = 'direct';
 assert.ok(!process.env.WEBVFG_BENCH_TRANSPORT || process.env.WEBVFG_BENCH_TRANSPORT === expectedTransport,
   'Only direct WebSocket transport is supported.');
-assert.ok(!(checkPixels && traceMse), 'Pixel and MSE trace diagnostics must run separately.');
+assert.ok(!(checkPixels && traceMse), 'Pixel and display trace diagnostics must run separately.');
 assert.ok(!traceChrome || (youtube && !checkPixels && !traceMse && !sampleNv12),
   'Chrome uplink tracing requires its own direct YouTube run.');
 assert.ok(!sampleNv12 || (youtube && !checkPixels && !traceMse), 'NV12 sampling requires its own YouTube run.');
-for (const value of [leadOverride, startupOverride]) {
-  assert.ok(value === undefined || (/^\d+$/.test(value) && Number(value) <= 100),
-    'MSE test overrides require an integer from 0 to 100 ms.');
-}
 const size = youtube ? undefined : (await stat(file)).size;
 const server = youtube ? undefined : createServer((request, response) => {
   if (request.url !== '/sample.mp4') {
@@ -215,11 +209,13 @@ function samplePixelHashes() {
     if (!video) return;
     observer.disconnect();
     async function next(now, metadata) {
-      const tick = Math.round(metadata.mediaTime * 90000);
-      if (metadata.mediaTime < .75) video.requestVideoFrameCallback(next);
-      if (tick === 0 || metadata.mediaTime >= .75) return;
-      const frame = new VideoFrame(video, { timestamp: Math.round(metadata.mediaTime * 1e6) });
+      const tick = Math.round(metadata.mediaTime * 1e6);
+      const ticks = JSON.parse(video.dataset.outputTicks || '[]');
+      if (ticks.length < 32 || tick < ticks.at(-1)) video.requestVideoFrameCallback(next);
+      if (!ticks.includes(tick)) return;
+      const frame = new VideoFrame(video);
       try {
+        if (frame.timestamp !== tick) return;
         const bytes = new Uint8Array(frame.allocationSize());
         await reader.call(frame, bytes);
         let nv12 = bytes;
@@ -244,7 +240,7 @@ try {
   const version = await command('Browser.getVersion');
   const gpuInfo = (await command('SystemInfo.getInfo')).gpu;
   for (const feature of ['disable_vp_super_resolution', 'disable_vp_auto_hdr']) assert.ok(gpuInfo.driverBugWorkarounds.includes(feature));
-  if (readbackSlots === 1 || checkPixels || sampleNv12 || deferredSend || unguardedReadback || leadOverride !== undefined || startupOverride !== undefined) {
+  if (readbackSlots === 1 || checkPixels || sampleNv12 || deferredSend || unguardedReadback) {
     const instrumented = join(dir, 'test-extension');
     await cp(extensionPath, instrumented, { recursive: true });
     extensionPath = instrumented;
@@ -275,21 +271,11 @@ try {
           }, { priority: 'user-blocking', signal: listeners.signal }).catch(() => { captureDrainPosted = false; });
         }`);
     }
-    if (leadOverride !== undefined) {
-      const marker = /const asyncHevcTargetLeadMs = \d+;/;
-      assert.match(player, marker);
-      player = player.replace(marker, `const asyncHevcTargetLeadMs = ${Number(leadOverride)};`);
-    }
-    if (startupOverride !== undefined) {
-      const marker = /const asyncHevcStartupMs = \d+;/;
-      assert.match(player, marker);
-      player = player.replace(marker, `const asyncHevcStartupMs = ${Number(startupOverride)};`);
-    }
     const send = '    function sendInput(ready) {';
     const marker = '        stream.send(packet);';
     if (checkPixels) {
       assert.ok(player.includes(send) && player.includes(marker));
-      const append = '      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, hevcDuration / 90000);';
+      const append = '      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, original, input);';
       assert.ok(player.includes(append));
       player = player.replace(send, `    const inputHashes = [];
 ${send}`).replace(marker, `        if ((formatFlags & 2) && inputHashes.length < 24) {
@@ -300,7 +286,7 @@ ${send}`).replace(marker, `        if ((formatFlags & 2) && inputHashes.length <
           });
         }
 ${marker}`).replace(append, `        const ticks = JSON.parse(outputVideo.dataset.outputTicks || '[]');
-        if (ticks.length < 32) outputVideo.dataset.outputTicks = JSON.stringify([...ticks, ...hevcEntries.map(entry => entry.tick)].slice(0, 32));
+        if (ticks.length < 32) outputVideo.dataset.outputTicks = JSON.stringify([...ticks, ...hevcEntries.filter(entry => entry.synthetic).map(entry => Math.round(entry.pts * 1000))].slice(0, 32));
 ${append}`);
     }
     if (sampleNv12) {
@@ -478,13 +464,13 @@ ${marker}`);
     sourceWindow: youtube ? [16, 24] : undefined, expectedTransport, loopbackPermission, strictCsp: strictCsp && !youtube,
     anchor: traceMse ? anchor : undefined, chromeUplinkAnchor: traceChrome ? anchor : undefined, deferredSend, unguardedReadback,
     readbackSlots, testUpload: process.env.WEBVFG_TEST_UPLOAD,
-    leadOverride: leadOverride === undefined ? null : Number(leadOverride),
-    startupOverride: startupOverride === undefined ? null : Number(startupOverride), media, start, finish }));
+    media, start, finish }));
   assert.equal(finish.status, undefined);
-  assert.equal(finish.report.settings.pixelFormat, 'hevc-lossless');
+  assert.equal(finish.report.settings.pixelFormat, 'hevc-midpoint-v1');
+  assert.ok(finish.report.settings.annexB && finish.report.media.midpoints > 0 && finish.report.profile.writes.length);
+  assert.equal(finish.report.media.acquired - finish.report.media.released, finish.report.media.held);
   assert.equal(finish.report.settings.asyncUplink, true);
   assert.ok(Math.abs(finish.report.nominalSourceFps / sourceFps - 1) < .03, 'The measured source frame rate must match the argument.');
-  if (leadOverride !== undefined) assert.equal(Math.round(finish.report.media.targetLeadMs), Number(leadOverride));
   assert.equal(finish.report.transport, expectedTransport);
   assert.deepEqual(finish.size, start.size);
   if (youtube) {
@@ -507,7 +493,8 @@ ${marker}`);
   }
   const hardwareTracks = Object.values(media).filter(player => player.kVideoDecoderName === 'D3D11VideoDecoder')
     .flatMap(player => JSON.parse(player.kVideoTracks ?? '[]'));
-  assert.ok(hardwareTracks.some(track => track.codec === 'hevc'), 'HEVC must use D3D11 hardware decode');
+  // WebCodecs does not appear as a media element. Verify its D3D output
+  // events in the GPU trace rather than inferring HEVC from the source track.
   if (!youtube) assert.ok(hardwareTracks.some(track => ['h264', 'av1'].includes(track.codec)),
     'The H.264 or AV1 sample must use D3D11 hardware decode');
   const restore = await popup();
@@ -534,15 +521,15 @@ ${marker}`);
       .update(reference.subarray(index * frameBytes, (index + 1) * frameBytes)).digest('hex'));
     const comparisons = hashes.output.flatMap(([tick, hash]) => {
       const index = hashes.ticks.indexOf(tick);
-      if (index < 0 || index + 1 === referenceHashes.length) return [];
-      const match = hash === referenceHashes[index] ? 'same-tick' : hash === referenceHashes[index + 1] ? 'next-frame' : 'mismatch';
+      if (index < 0) return [];
+      const match = hash === referenceHashes[index] ? 'same-tick' : 'mismatch';
       return [{ tick, index, match }];
     });
     hashes.comparisons = comparisons;
     await writeFile(join(dir, 'pixels.json'), JSON.stringify(hashes));
     const sameTick = comparisons.filter(frame => frame.match === 'same-tick').length;
     assert.ok(sameTick >= 16 && comparisons.every(frame => frame.match !== 'mismatch'), JSON.stringify(comparisons));
-    console.log(`${hashes.input.length} byte-identical input NV12 frames; ${sameTick} HEVC output frames match by PTS, ${comparisons.length - sameTick} match only the next frame`);
+    console.log(`${hashes.input.length} byte-identical input NV12 frames; ${sameTick} HEVC output frames match by PTS`);
   }
   console.log(`Saved ${join(dir, 'run.json')}`);
 } catch (error) {

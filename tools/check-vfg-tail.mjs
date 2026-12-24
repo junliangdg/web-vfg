@@ -45,7 +45,7 @@ if (frames && pairing === 'baseline') {
   player = script.replace('const allowRecovery = bridge', 'const allowRecovery = false && bridge');
   assert.notEqual(player, script);
 }
-const page = fixture('granted', { width, height, fps, player, timePack(copy) {
+const page = fixture('granted', { presentWrites: true, width, height, fps, player, timePack(copy) {
   const begin = performance.now();
   copy();
   packTimes.push(performance.now() - begin);
@@ -97,7 +97,7 @@ try {
       const message = JSON.parse(data);
       if (message.generation === 1) {
         configured = true;
-        fragments?.push(Buffer.from(message.init, 'base64'));
+        assert.ok(message.annexB && message.pixelFormat === 'hevc-midpoint-v1');
       } else if (message.sendTrace) trace.push(...message.sendTrace);
       else throw Error(data);
       outputSocket.receive(message);
@@ -108,11 +108,11 @@ try {
     group.packet = view.getUint32(28, true);
     group.vfgMs = view.getFloat32(36, true);
     const n = view.getUint32(32, true), duration = view.getUint32(52, true);
-    assert.equal(n, group.reset ? 1 : 2);
+    assert.equal(n, group.reset ? 0 : 1);
     assert.equal(view.getUint32(48, true), tick);
     assert.equal(duration, group.reset ? 1500 : Math.round((group.pts - groups[received - 1].pts) * 45000));
     fragments?.push(Buffer.from(data, 56));
-    tick += n * duration;
+    tick += (n + 1) * duration;
     pictures += n;
     received++;
     outputSocket.receive(data);
@@ -149,10 +149,10 @@ try {
   assert.equal(counters.accepted, accepted);
   assert.equal(counters.queueDrops, inputs - accepted);
   assert.equal(counters.received, pictures);
-  assert.equal(counters.appended, pictures);
+  assert.equal(counters.appendedSynthetic, pictures);
   assert.equal(page.openFrames, 0);
   assert.ok(accepted > 1);
-  if (accepted === count) assert.equal(pictures, 2 * count - 1);
+  if (accepted === count) assert.equal(pictures, count - 1);
   if (stats === 'detailed') assert.equal(recent.pendingAdmissions + recent.pendingReplies + recent.pendingFragments, 0);
   for (const [i, row] of trace.entries()) {
     const group = groups[i], details = row[10];
@@ -167,9 +167,9 @@ try {
   if (measurePack) assert.equal(packTimes.length, accepted);
   if (frames) {
     assert.equal(accepted, inputs);
-    assert.equal(pictures, 2 * accepted - counters.singleGroups);
+    assert.equal(pictures, accepted - counters.singleGroups);
     assert.deepEqual(groups.map(group => Math.round(group.pts * fps) - 10), frames.map(row => row.index));
-    await writeFile(output + '.mp4', Buffer.concat(fragments), { flag: 'wx' });
+    await writeFile(output + '.hevc', Buffer.concat(fragments), { flag: 'wx' });
   }
   const summary = { mode, stats, count, accepted, pictures, drops: counters.queueDrops,
     packMode, packMs: measurePack ? tail(packTimes) : undefined,

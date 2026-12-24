@@ -3,7 +3,7 @@
 #include <boost/asio/thread_pool.hpp>
 
 #include "frame_limits.h"
-#include "frame_mp4.h"
+#include "frame_hevc.h"
 #include "frame_worker.h"
 
 #include "platform.h"
@@ -225,7 +225,8 @@ public:
         const std::span packet{data, buffer.size()};
         const auto flags = load<std::uint32_t>(packet, 0);
         const auto pts = load<double>(packet, 4);
-        if (!validInputFlags(flags) || !std::isfinite(pts) || std::abs(pts) > 1e9)
+        if ((!gapReference_ && (flags & gapReferenceInput)) || !validInputFlags(flags) ||
+            !std::isfinite(pts) || std::abs(pts) > 1e9)
             throw HostError("invalid_frame", "Invalid video frame format or size.");
         return {slot, flags, pts, inputFrameBytes(pixelCount_, flags), {}, {}, 0};
     }
@@ -261,12 +262,13 @@ public:
         if (hashPixels_ && (frame.flags & yuvInput) && hashes_.size() < 24)
             hashes_.push_back(json::array{std::llround(frame.pts * 1e6),
                 platform::pixelDigest(worker_.pixels(frame.slot, frame.pixelBytes))});
-        const FrameRequest request{group, frame.slot, frame.flags | (profiling_ ? frameProfileFlag : 0), outputSlot};
+        const auto flags = frame.flags | (profiling_ ? frameProfileFlag : 0);
+        const FrameRequest request{group, frame.slot, flags, outputSlot};
         return {worker_.enhance(request, inputConsumed), Clock::now(), outputSlot};
     }
 
-    Output mux(const Input& input, const EncodedFrame& encoded) {
-        const auto muxStart = Clock::now();
+    Output pack(const Input& input, const EncodedFrame& encoded) {
+        const auto packStart = Clock::now();
         const auto& frame = *input.frame;
         const auto copyMs = milliseconds(frame.copiedAt - frame.copyStart);
         const auto& result = encoded.result;
@@ -274,20 +276,25 @@ public:
         const auto count = result.count;
         const auto delta = previousPts_ ? frame.pts - *previousPts_ : 0;
         previousPts_ = frame.pts;
-        const auto duration = count == 2 && delta >= .010 && delta <= .080 ?
-            static_cast<std::uint32_t>(std::lround(delta * FrameMp4::timescale / 2)) : FrameMp4::timescale / 60;
-        const auto tick = static_cast<std::uint32_t>(muxer_->time());
+        const auto pictures = count + 1u;
+        constexpr unsigned timescale = 90000;
+        const auto duration = pictures == 2 && delta >= .010 && delta <= .080 ?
+            static_cast<std::uint32_t>(std::lround(delta * timescale / 2)) : timescale / 60;
+        const auto tick = nextTick_;
+        nextTick_ += duration * pictures;
         Output output;
-        output.bytes = muxer_->fragment(std::span(result.frames).first(count), duration, outputHeaderSize);
-        const auto muxDone = Clock::now();
-        const auto muxMs = milliseconds(muxDone - muxStart);
-        store(output.bytes, 0, static_cast<float>(copyMs + milliseconds(encoded.ready - started) + muxMs));
+        output.bytes.reserve(outputHeaderSize + result.frame.size());
+        output.bytes.resize(outputHeaderSize);
+        output.bytes.insert(output.bytes.end(), result.frame.begin(), result.frame.end());
+        const auto packDone = Clock::now();
+        const auto packMs = milliseconds(packDone - packStart);
+        store(output.bytes, 0, static_cast<float>(copyMs + milliseconds(encoded.ready - started) + packMs));
         store(output.bytes, 4, epoch());
         store(output.bytes, 20, input.arrived);
         store(output.bytes, 32, count);
         store(output.bytes, 36, result.vfgMs);
-        store(output.bytes, 40, result.encode[0]);
-        store(output.bytes, 44, result.encode[1]);
+        store(output.bytes, 40, result.encodeMs);
+        store(output.bytes, 44, 0.0f);
         store(output.bytes, 48, tick);
         store(output.bytes, 52, duration);
         output.profile = profiling_;
@@ -306,8 +313,8 @@ public:
             } else {
                 output.stages.emplace_back(nullptr);
             }
-            output.stages.push_back(json::object{{"muxQueueMs", milliseconds(muxStart - encoded.ready)},
-                {"muxMs", muxMs},
+            output.stages.push_back(json::object{{"muxQueueMs", milliseconds(packStart - encoded.ready)},
+                {"muxMs", packMs},
                 {"bitstreamRecoveryMs", result.bitstreamRecoveryMs}, {"bitstreamDeliveryMs", result.bitstreamDeliveryMs},
                 {"encodeWaitMs", result.encodeWaitMs}});
             auto& details = output.stages.back().as_object();
@@ -317,7 +324,7 @@ public:
             if (input.readChunks) {
                 details["socketTiming"] = json::object{{"first", monotonicMs(input.firstChunk)},
                     {"received", monotonicMs(input.received)}, {"admitted", monotonicMs(frame.copiedAt)},
-                    {"muxed", monotonicMs(muxDone)}};
+                    {"muxed", monotonicMs(packDone)}};
             }
 #endif
             if (result.runMs >= 0) details["vfgRunMs"] = result.runMs;
@@ -345,6 +352,8 @@ public:
             profiling_ = enabled->as_bool();
             return {};
         }
+        if (string(config, "output") != "midpoint-v1")
+            throw HostError("invalid_configuration", "Unsupported frame output format.");
         const auto size = frameSize(config);
         const auto generation = integer(config, "generation");
         if (string(config, "type") != "configure" || !size || generation < 1 || generation > INT32_MAX)
@@ -353,17 +362,20 @@ public:
         auto sequence = std::exchange(startup_->sequence, {});
         const bool prewarmed = !sequence.empty() && startup_->size == *size && worker_.running();
         if (!prewarmed) sequence = worker_.start(root_, width, height);
-        muxer_.emplace(width, height, sequence);
         pixelCount_ = static_cast<std::size_t>(width * height);
+        const auto reference = config.if_contains("gapReferenceV1");
+        gapReference_ = reference && reference->is_bool() && reference->as_bool();
         previousPts_.reset();
+        nextTick_ = 0;
         Output output;
-        output.text = json::serialize(json::object{
+        json::object response{
             {"inputWidth", width}, {"inputHeight", height}, {"width", width}, {"height", height},
-            {"generation", generation}, {"pixelFormat", "hevc-lossless"}, {"nv12", true},
+            {"generation", generation}, {"pixelFormat", "hevc-midpoint-v1"}, {"nv12", true},
             {"i420Input", true}, {"yuvColorV1", true}, {"timedPackets", true}, {"uploadTiming", true},
             {"returnDiagnostics", true}, {"asyncUplink", true}, {"prewarmed", prewarmed},
-            {"mime", muxer_->mime}, {"init", platform::base64(muxer_->initialization)}
-        });
+            {"gapReferenceV1", gapReference_}, {"mime", hevcMime(sequence)}, {"annexB", true}
+        };
+        output.text = json::serialize(response);
         return output;
     }
 
@@ -372,20 +384,21 @@ private:
     std::filesystem::path trace_;
     const std::shared_ptr<PreparedWorker> startup_;
     FrameWorker& worker_;
-    std::optional<FrameMp4> muxer_;
     std::optional<double> previousPts_;
+    std::uint32_t nextTick_{};
     std::size_t pixelCount_{};
     bool profiling_{};
+    bool gapReference_{};
     bool hashPixels_{};
     json::array hashes_;
 };
 
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
-    Connection(beast::tcp_stream stream, asio::thread_pool& workers, asio::thread_pool& muxers,
+    Connection(beast::tcp_stream stream, asio::thread_pool& workers, asio::thread_pool& packers,
                const std::filesystem::path& root, std::shared_ptr<PreparedWorker> prepared, std::function<void()> closed)
-        : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), muxDeadline_(network_),
-          workers_(workers), muxers_(muxers),
+        : socket_(std::move(stream)), network_(socket_.get_executor()), deadline_(network_), packDeadline_(network_),
+          workers_(workers), packers_(packers),
           processor_(root, std::move(prepared)), closed_(std::move(closed)) {}
 
     void start(http::request<http::empty_body> request) {
@@ -444,7 +457,7 @@ public:
         const auto self = shared_from_this();
         closedFlag_ = true;
         deadline_.cancel();
-        muxDeadline_.cancel();
+        packDeadline_.cancel();
         beast::error_code ignored;
         beast::get_lowest_layer(socket_).socket().close(ignored);
         if (downlink_) asio::post(outputNetwork_, [self] {
@@ -482,14 +495,14 @@ private:
         Clock::time_point start, end;
         unsigned blockers;
     };
-    enum ReadBlocker : unsigned { frameWorker = 1, hevcDownlink = 2, controlDownlink = 4, muxQueue = 8 };
+    enum ReadBlocker : unsigned { frameWorker = 1, hevcDownlink = 2, controlDownlink = 4, packQueue = 8 };
 
     std::size_t reservedOutputs() const {
         return std::ranges::count(outputSlots_, true);
     }
 
     bool outputFull(std::size_t reserved) const {
-        // Include reserved results so mux completion can always hand off to the output queue.
+        // Include reserved results so packet assembly can always hand off to the output queue.
         return outgoingVideo_ + reserved >= 4 || outgoingCount_ + reserved >= 12;
     }
 
@@ -505,7 +518,7 @@ private:
             const auto reserved = reservedOutputs();
             const bool full = outputFull(reserved);
             if (processingControl_ || processingFrame_) blockers |= frameWorker;
-            if (reserved == outputSlots_.size() || (reserved && full)) blockers |= muxQueue;
+            if (reserved == outputSlots_.size() || (reserved && full)) blockers |= packQueue;
             if (full && outgoingCount_) blockers |= outgoingVideo_ ? hevcDownlink : controlDownlink;
         }
         if (blockers == readBlockers_) return;
@@ -684,7 +697,7 @@ private:
             return;
         }
         if (reserved || pending_.empty() || !pending_.front()->text) return;
-        // Reconfiguration may replace mappings and the muxer only after all prior groups finish.
+        // Reconfiguration may replace mappings and the output clock only after all prior groups finish.
         auto input = std::move(pending_.front());
         pending_.pop();
         processingControl_ = true;
@@ -760,29 +773,29 @@ private:
     }
 
     void startMux() {
-        if (muxing_ || encoded_.empty()) return;
+        if (packing_ || encoded_.empty()) return;
         auto job = std::move(encoded_.front());
         encoded_.pop();
-        muxing_ = true;
-        muxDeadline_.expires_after(3s);
+        packing_ = true;
+        packDeadline_.expires_after(3s);
         const auto self = shared_from_this();
-        muxDeadline_.async_wait([self](beast::error_code error) {
-            if (!error && self->muxing_ && Clock::now() >= self->muxDeadline_.expiry())
-                self->fail("frame_processing_failed", "The fMP4 muxer timed out.");
+        packDeadline_.async_wait([self](beast::error_code error) {
+            if (!error && self->packing_ && Clock::now() >= self->packDeadline_.expiry())
+                self->fail("frame_processing_failed", "HEVC packet assembly timed out.");
         });
-        asio::post(muxers_, [self, job = std::move(job)]() mutable {
+        asio::post(packers_, [self, job = std::move(job)]() mutable {
             std::optional<Output> output;
             std::string error;
             try {
-                output = self->processor_.mux(*job.first, job.second);
+                output = self->processor_.pack(*job.first, job.second);
             } catch (const std::exception& failure) {
                 error = failure.what();
             }
             asio::post(self->network_, [self, slot = job.second.outputSlot, output = std::move(output),
                                         error = std::move(error)]() mutable {
                 if (self->closedFlag_ || self->failing_) return;
-                self->muxDeadline_.cancel();
-                self->muxing_ = false;
+                self->packDeadline_.cancel();
+                self->packing_ = false;
                 if (!output) return self->fail("frame_processing_failed", error);
                 self->outputSlots_[slot] = false;
                 self->send(std::move(*output));
@@ -927,14 +940,25 @@ private:
                 ingress_.clear();
             }
         }
-        if (!outgoingCount_ && failing_) return close();
+        if (!outgoingCount_ && failing_) {
+            // A completed write may still be buffered. Give the receiver a
+            // chance to read the error before tearing down either TCP stream.
+            // fail() already armed the deadline for an unresponsive peer.
+            asio::post(outputNetwork_, [self = shared_from_this()] {
+                if (self->outputClosed_) return;
+                self->downlink_->async_close(ws::close_code::internal_error, [self](beast::error_code) {
+                    asio::post(self->network_, [self] { self->close(); });
+                });
+            });
+            return;
+        }
         schedule();
     }
 
     void fail(std::string_view code, std::string_view diagnostic) {
         if (closedFlag_ || failing_) return;
         failing_ = true;
-        muxDeadline_.cancel();
+        packDeadline_.cancel();
         processor_.cancel();
         discardQueuedWork();
         // Bound shutdown even if Chrome has stopped reading the socket.
@@ -949,9 +973,9 @@ private:
     std::optional<FrameSocket> downlink_;
     std::array<std::byte, 1> unexpectedDownlink_{};
     asio::any_io_executor network_, outputNetwork_;
-    asio::steady_timer deadline_, muxDeadline_;
+    asio::steady_timer deadline_, packDeadline_;
     asio::thread_pool& workers_;
-    asio::thread_pool& muxers_;
+    asio::thread_pool& packers_;
     FrameProcessor processor_;
     std::function<void()> closed_;
     std::queue<std::shared_ptr<Input>> pending_, ready_;
@@ -974,7 +998,7 @@ private:
     bool failing_{};
     bool processingControl_{};
     bool processingFrame_{};
-    bool muxing_{};
+    bool packing_{};
     bool reading_{};
     bool outputClosed_{}; // Accessed by the output executor.
     bool sendBufferTried_{};
@@ -1011,7 +1035,7 @@ public:
             stopSession();
         });
         workers_.join();
-        muxers_.join();
+        packers_.join();
         asio::post(outputIo_, [this] { outputListener_.close(); });
         outputWork_.reset();
         outputThread_.join();
@@ -1269,7 +1293,7 @@ private:
                         preparation_.reset();
                         preparationTimer_.cancel();
                     }
-                    session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, muxers_, root_,
+                    session_->connection = std::make_shared<Connection>(std::move(upgrade->stream), workers_, packers_, root_,
                         std::move(prepared), [this, id] {
                             if (session_ && session_->id == id) session_.reset();
                         });
@@ -1303,7 +1327,7 @@ private:
     asio::io_context outputIo_{1};
     asio::executor_work_guard<asio::io_context::executor_type> outputWork_{asio::make_work_guard(outputIo_)};
     asio::thread_pool workers_{1};
-    asio::thread_pool muxers_{1};
+    asio::thread_pool packers_{1};
     asio::steady_timer preparationTimer_{io_};
     tcp::acceptor listener_, outputListener_;
     const unsigned port_, outputPort_;
