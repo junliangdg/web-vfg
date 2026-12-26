@@ -13,8 +13,8 @@ function videoPage(width, height, takingFramesFails = false, cors, locale) {
   let onMessage;
   const videos = [];
   const notifications = [];
-  const document = { URL: domain + '/watch', querySelectorAll: () => videos };
-  const window = { innerWidth: 1920, innerHeight: 1080 };
+  const document = Object.assign(new EventTarget(), { URL: domain + '/watch', querySelectorAll: () => videos });
+  const window = Object.assign(new EventTarget(), { innerWidth: 1920, innerHeight: 1080 });
   document.defaultView = window;
   class Video {
     constructor(width, height, takingFramesFails) {
@@ -44,7 +44,7 @@ function videoPage(width, height, takingFramesFails = false, cors, locale) {
   }
   const video = new Video(width, height, takingFramesFails);
   videos.push(video);
-  vm.runInContext(frameScript, extensionContext({ chrome: { runtime: { onMessage: { addListener: listener => { onMessage = listener; } },
+  vm.runInContext(frameScript, extensionContext({ chrome: { storage: { onChanged: event() }, runtime: { onMessage: { addListener: listener => { onMessage = listener; } },
     sendMessage: async message => { notifications.push(structuredClone(message)); } } },
     location: { origin: domain }, origin: domain, URL, document, window, VideoFrame, HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
     HTMLVideoElement: Video, webVfgMediaCors: cors }, locale));
@@ -443,10 +443,12 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
   let onMessage, onNativeMessage, onSocketError, onGranted, onRevoked, inspections = 0, wake;
   const frames = [{ frameId: 0, documentId: 'document', url: tab.url }, ...embeddedFrames];
   const messages = [], nativeActions = [], broadcasts = [];
+  let disconnects = 0, idleCheck;
   const chrome = {
     runtime: {
       getURL: file => 'chrome-extension://example/' + file,
       connectNative: () => ({
+        disconnect() { disconnects++; },
         onMessage: { addListener: listener => { onNativeMessage = listener; } },
         onDisconnect: event(),
         postMessage: packet => {
@@ -497,8 +499,11 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
   };
   let now = Date.now();
   vm.runInContext(workerScript, extensionContext({ chrome, URL, performance, crypto, AbortController, Date: { now: () => now },
-    clearTimeout() {}, setTimeout() {} }, locale));
+    clearTimeout(timer) { if (timer && timer === idleCheck) idleCheck = undefined; },
+    setTimeout(callback, delay) { if (delay === 30000) return idleCheck = callback; } }, locale));
   return {
+    get disconnects() { return disconnects; },
+    async checkIdle() { assert.ok(idleCheck); idleCheck(); await new Promise(setImmediate); },
     advance(ms) { now += ms; },
     messages,
     nativeActions,
@@ -550,6 +555,25 @@ assert.equal((await disabledRestart.send('preferences')()).enabled, false);
 assert.equal(disabledRestart.inspections, 0);
 
 const playingVideo = { canStart: true, playing: true, width: 1920, height: 1080 };
+const idleWorker = worker(true, [], { document: playingVideo });
+await idleWorker.send('status')();
+await idleWorker.send('stop')({ popupId: 'closed' });
+await idleWorker.send('inspect')({ popupId: 'closed' });
+await idleWorker.sourceMessage('webvfg-source-resumed');
+assert.deepEqual(idleWorker.nativeActions, []);
+await idleWorker.send('inspect')({ popupId: 'reopened' });
+await idleWorker.checkIdle();
+assert.equal(idleWorker.disconnects, 0);
+await idleWorker.sourceMessage('webvfg-source-preparation-invalidated');
+await idleWorker.checkIdle();
+assert.equal(idleWorker.disconnects, 1);
+await idleWorker.send('status')();
+assert.deepEqual(idleWorker.nativeActions, ['prepare', 'cancel-prepare', 'status']);
+await idleWorker.send('inspect')({ popupId: 'reopened' });
+await idleWorker.send('stop')({ popupId: 'reopened' });
+assert.equal(idleWorker.disconnects, 2);
+await idleWorker.send('inspect')({ popupId: 'reopened' });
+assert.equal(idleWorker.nativeActions.at(-1), 'status');
 const preparationWorker = worker(true, [], { document: playingVideo });
 await preparationWorker.send('inspect')({ popupId: 'popup-one' });
 await preparationWorker.send('inspect')({ popupId: 'popup-one' });
@@ -579,7 +603,12 @@ assert.deepEqual(cadenceWorker.broadcasts, [{ type: 'webvfg-refresh-popup', tabI
 await cadenceWorker.send('stop')();
 assert.equal(state.statsMode, 'compact');
 
-const running = worker(true, [], {}, [], { state: 'running', owner: '1:document' });
+const running = worker(true, [], { document: playingVideo }, [], { state: 'running', owner: '1:document' });
+await running.send('inspect')({ popupId: 'settings' });
+await running.sourceMessage('webvfg-source-preparation-invalidated');
+await running.checkIdle();
+assert.equal(running.disconnects, 0);
+running.messages.length = 0;
 await running.send('status')();
 await running.send('source-limits')({ resolution: 720, frameRate: 24 });
 assert.deepEqual(running.messages, [{ type: 'webvfg-frame-limits', limits: { longSide: 1280, shortSide: 720, frameRate: 24 } }]);
@@ -640,7 +669,7 @@ const corsWorker = worker(true, [], { document: needsCors });
 await corsWorker.send('follow')();
 assert.deepEqual(corsWorker.messages.map(message => message.type), ['webvfg-frame-inspect', 'webvfg-frame-loopback', 'webvfg-frame-cors']);
 assert.deepEqual(corsWorker.messages[2].limits, corsWorker.messages[0].limits);
-assert.deepEqual(corsWorker.nativeActions, ['status']);
+assert.deepEqual(corsWorker.nativeActions, []);
 await corsWorker.send('stop')();
 
 const denied = worker(true, [], { document: { canStart: true } }, [], { state: 'idle' }, 'denied');
@@ -745,7 +774,8 @@ for (const [locale, missingRuntime, unknownError] of [
   ['fr-FR', /native installation is missing.*Install-Web-VFG/, /native host encountered an error/],
 ]) {
   for (const [errorCode, expected] of [['runtime_missing', missingRuntime], ['future_code', unknownError], [undefined, unknownError]]) {
-    const page = worker(true, [], {}, [], { errorCode, error: hostDiagnostic }, 'granted', undefined, undefined, locale);
+    const page = worker(true, [], { document: playingVideo }, [], { errorCode, error: hostDiagnostic }, 'granted', undefined, undefined, locale);
+    await page.send('inspect')({ popupId: 'diagnostic' });
     const { unavailable } = await page.send('status')();
     assert.match(unavailable, expected);
     assert.doesNotMatch(unavailable, /Private Host diagnostic|future_code/);
@@ -1777,7 +1807,7 @@ for (const locale of ['zh-CN', 'en-US']) {
   let nativeStatus = { state: 'idle' };
   let rejectFollow = false;
   let poll;
-  const backend = worker(false, [], {}, [], packet => {
+  const backend = worker(false, [], { document: playingVideo }, [], packet => {
     if (packet.action === 'stop') nativeStatus = { state: 'idle' };
     return nativeStatus;
   });

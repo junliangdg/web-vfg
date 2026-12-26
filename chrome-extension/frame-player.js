@@ -9,6 +9,8 @@
   const sourceCaptures = new WeakMap();
   const awaitingDecodedFrame = new WeakSet();
   const enhancementFailures = new WeakMap();
+  const recoveryDelays = [1000, 3000, 8000];
+  const idleReleaseMs = 30000;
   let lastHandshakeFailure;
   const cors = globalThis.webVfgMediaCors;
   const absoluteTime = () => performance.timeOrigin + performance.now();
@@ -74,6 +76,44 @@
   let status = '';
   let cadenceWatch;
   let preparationWatch;
+  let suspendedVideo, frozenPlayback;
+
+  // Let the background worker recheck the active tab, permissions and user preference.
+  function requestFollow() {
+    if (!session && !document.hidden) void chrome.runtime.sendMessage({ type: 'webvfg-source-resumed' }).catch(() => {});
+  }
+  document.addEventListener('visibilitychange', requestFollow);
+  document.addEventListener('resume', requestFollow);
+  document.addEventListener('freeze', () => {
+    const video = session?.video ?? suspendedVideo?.deref();
+    if (video && video.isConnected && !video.paused && !video.ended && !video.seeking && video.playbackRate === 1) {
+      frozenPlayback = { video: new WeakRef(video), source: video.srcObject || video.currentSrc, time: video.currentTime };
+    }
+    session?.suspend();
+  });
+  function forgetPlayback() {
+    suspendedVideo = frozenPlayback = undefined;
+  }
+  window.addEventListener('pagehide', forgetPlayback);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.enabled?.newValue === false) forgetPlayback();
+  });
+
+  function resumeFrozenPlayback() {
+    const saved = frozenPlayback;
+    forgetPlayback();
+    const video = saved?.video.deref();
+    if (video?.isConnected && video.paused && !video.ended && !video.seeking && !video.error && !video.mediaKeys &&
+        video.playbackRate === 1 && (video.srcObject || video.currentSrc) === saved.source &&
+        Math.abs(video.currentTime - saved.time) < .25 && viewportArea(video) > 0) {
+      void video.play().catch(() => {});
+    }
+  }
+
+  function sourceFailure(video) {
+    const failure = enhancementFailures.get(video);
+    if (failure?.source === (video.srcObject || video.currentSrc)) return failure;
+  }
 
   const even = extent => extent + extent % 2;
   function sourceCadence(video) {
@@ -81,6 +121,7 @@
     if (samples) return samples;
     samples = [];
     sourceCadences.set(video, samples);
+    video.addEventListener('playing', requestFollow);
     let repeatedNumber;
     const reset = () => {
       awaitingDecodedFrame.delete(video);
@@ -239,6 +280,7 @@
   }
 
   function inspectVideos(limits, playingOnly = false, retryFailed = false) {
+    if (document.hidden) return { waiting: true, reason: t('sourceWaitingPlayback') };
     let frameArea = Infinity;
     for (let view = window; view.frameElement; view = view.parent) {
       frameArea = Math.min(frameArea, viewportArea(view.frameElement));
@@ -279,8 +321,8 @@
           }
           continue;
         }
-        const failure = enhancementFailures.get(video);
-        if (!retryFailed && failure && failure.source === (video.srcObject || video.currentSrc)) {
+        const failure = sourceFailure(video);
+        if (!retryFailed && failure && performance.now() < failure.retryAt) {
           unavailable ??= { score: entry.score, startFailed: true, reason: failure.reason };
           continue;
         }
@@ -710,6 +752,7 @@
         releaseWrite = finish;
         const watchdog = setTimeout(() => {
           finish();
+          if (groups[0] !== g) return pump();
           fail(Error('Track write timeout'));
         }, 1000);
         pending.then(() => {
@@ -906,7 +949,10 @@
         inputBuffers.set(data.byteLength, pool);
       }
     };
-    let generation = 0, configurationPhase, missingSince, setupTimer;
+    let generation = 0, configurationPhase, missingSince, setupTimer, idleTimer;
+    let lastPlaybackCheck = Date.now();
+    let recovering = connection.retryFailed ? undefined : sourceFailure(video);
+    let stableSince;
     let trackRetried = false;
     let lastSourcePts, lastSourceNumber, lastOutputNumber, nextOutputTick, pairSegment = 0;
     let outputOrdinalBreaks = 0;
@@ -1319,7 +1365,7 @@
       }
     };
 
-    function stop(message = t('sourceRestored')) {
+    function stop(message = t('sourceRestored'), preserveSource = false) {
       if (!active) return;
       active = false;
       status = message;
@@ -1330,13 +1376,14 @@
       videoListeners?.abort();
       resizeObserver.disconnect();
       clearTimeout(setupTimer);
+      clearTimeout(idleTimer);
       if (animationTicket !== undefined) cancelAnimationFrame(animationTicket);
       stream.close();
       inputBuffers.clear();
       for (const slot of nv12Slots) slot.pixels = undefined;
       clearWaitingInput();
       discardReadbacks();
-      for (const readback of readbacks) clearTimeout(readback.timeout);
+      for (const readback of readbacks) finishCopy(readback);
       releasePendingFrames();
       pending.length = pendingAdmissions.length = 0;
       show(false);
@@ -1345,13 +1392,19 @@
       document.documentElement.dataset.webVfgLastReport = outputVideo.dataset.report;
       document.documentElement.dataset.webVfgLastStatus = message;
       outputVideo.remove();
-      cors?.stopPatched?.();
+      if (!preserveSource) cors?.stopPatched?.();
     }
 
-    function failEnhancement(reason) {
-      const failure = { source: video.srcObject || video.currentSrc, reason };
+    function failEnhancement(reason, transient = false) {
+      const attempts = sourceFailure(video)?.attempts ?? 0;
+      const delay = transient && recoveryDelays[attempts];
+      const failure = { source: video.srcObject || video.currentSrc, reason, attempts: attempts + 1,
+        retryAt: delay ? performance.now() + delay : Infinity };
       enhancementFailures.set(video, failure);
-      stop(reason);
+      stop(reason, !!delay);
+      if (delay) setTimeout(() => {
+        if (sourceFailure(video) === failure) requestFollow();
+      }, delay);
       return failure;
     }
 
@@ -1364,6 +1417,7 @@
 
     function reset(reason) {
       epoch++;
+      stableSince = undefined;
       releasePendingFrames();
       sharedProbe = undefined;
       clearWaitingInput();
@@ -1647,6 +1701,13 @@
       if (ready.packet) recycleInput(ready.packet);
     }
 
+    function finishCopy(ready) {
+      clearTimeout(ready.timeout);
+      ready.anchor?.close();
+      ready.decoded?.close();
+      ready.anchor = ready.decoded = undefined;
+    }
+
     function copyFrame(frame, target, options, ready) {
       const started = ready.measure ? performance.now() : 0;
       let readback;
@@ -1655,7 +1716,14 @@
       } finally {
         if (ready.measure) ready.copyCallMs = (ready.copyCallMs ?? 0) + (performance.now() - started);
       }
-      ready.timeout ??= setTimeout(() => stop(t('frameReadbackTimeout')), readbackTimeoutMs);
+      ready.timeout ??= setTimeout(() => {
+        if (ready.input.epoch === epoch) return failEnhancement(t('frameReadbackTimeout'), true);
+        // Retire a stalled old copy without recycling its destination while Chrome owns it.
+        finishCopy(ready);
+        ready.retired = true;
+        readbacks.splice(readbacks.indexOf(ready), 1);
+        drainCapture();
+      }, readbackTimeoutMs);
       return readback;
     }
 
@@ -1853,7 +1921,7 @@
         return;
       }
       const input = { epoch, segment, pts, now, presented: metadata.presentedFrames, display: metadata.expectedDisplayTime };
-      const ready = { input, measure: profile };
+      const ready = { input, measure: profile, decoded };
       readbacks.push(ready);
       const inputWidth = width, inputHeight = height;
       const { measure } = ready;
@@ -1878,7 +1946,7 @@
           context.drawImage(decoded, 0, 0, sourceWidth, sourceHeight);
           if (sourceWidth < inputWidth) context.drawImage(padding, sourceWidth - 1, 0, 1, sourceHeight, sourceWidth, 0, 1, sourceHeight);
           if (sourceHeight < inputHeight) context.drawImage(padding, 0, sourceHeight - 1, inputWidth, 1, 0, sourceHeight, inputWidth, 1);
-          anchor = new VideoFrame(padding, { timestamp: decoded.timestamp });
+          ready.anchor = anchor = new VideoFrame(padding, { timestamp: decoded.timestamp });
           if (geometry || normalize) frame = anchor;
         }
         const choice = geometry ? 'geometry' : native;
@@ -1952,11 +2020,9 @@
         if (input.epoch !== epoch) return;
         stop(frameReadError(error));
       }).finally(() => {
-        clearTimeout(ready.timeout);
-        if (anchor !== decoded) anchor.close();
-        decoded.close();
+        finishCopy(ready);
         ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;
-        if (!ready.complete) releaseReadback(ready);
+        if (!ready.complete && !ready.retired) releaseReadback(ready);
         drainCapture();
       });
       return true;
@@ -2048,6 +2114,9 @@
     function renderVideo(now) {
       const discover = now - lastDiscovery > 500;
       if (discover) {
+        const wall = Date.now();
+        if (wall - lastPlaybackCheck > 3000) resetPlaybackClock();
+        lastPlaybackCheck = wall;
         lastDiscovery = now;
         if (video.isConnected && !document.hidden && presentation !== 'original') {
           const area = viewportArea(video);
@@ -2107,7 +2176,10 @@
             }
             return;
           }
-          if (configuration.errorCode || configuration.error) throw hostError(configuration);
+          if (configuration.errorCode || configuration.error) {
+            const transient = configuration.errorCode === 'worker_timeout' || configuration.errorCode === 'frame_processing_failed';
+            return failEnhancement(sentences(hostError(configuration).message, t('videoRetained')), transient);
+          }
           if (configuration.generation !== generation) return;
           if (configuration.inputWidth !== width || configuration.inputHeight !== height) throw new LocalizedError(t('frameProtocolMismatch'));
           if (configuration.pixelFormat !== 'hevc-midpoint-v1' || configuration.annexB !== true ||
@@ -2161,6 +2233,13 @@
             }
             if (entry.synthetic) counters.drawnSynthetic++;
             show(true);
+            if (recovering) {
+              stableSince ??= now;
+              if (now - stableSince >= 5000) {
+                if (sourceFailure(video) === recovering) enhancementFailures.delete(video);
+                recovering = undefined;
+              }
+            }
             lastDrawn = now;
             counters.drawn++;
             if (!profile || entry.profileWindow !== profileWindow) return;
@@ -2266,7 +2345,7 @@
       drainCapture();
     };
     stream.onerror = error => {
-      const failure = failEnhancement(error.message);
+      const failure = failEnhancement(error.message, !error.handshake);
       if (error.handshake) lastHandshakeFailure = { sessionId: connection.sessionId, failure };
     };
     setupTimer = setTimeout(() => failEnhancement(t('hostStartupTimeout')), 18000);
@@ -2274,6 +2353,30 @@
     const invalidateGeometry = () => { checkGeometry = true; };
     const resizeObserver = new ResizeObserver(invalidateGeometry);
     const playbackResetReasons = { seeking: 'statsOutputSeeking', seeked: 'statsOutputSeeking', waiting: 'statsOutputSourceWaiting' };
+    function resetPlaybackClock() {
+      lastPlaybackCheck = Date.now();
+      clearIntervals();
+      checkGeometry = true;
+      reset();
+    }
+    function idle() {
+      return document.hidden || video.paused || video.ended;
+    }
+    function suspend() {
+      suspendedVideo = new WeakRef(video);
+      stop(undefined, true);
+    }
+    function updateIdleTimer() {
+      if (idle()) {
+        idleTimer ??= setTimeout(() => {
+          idleTimer = undefined;
+          if (idle()) suspend();
+        }, idleReleaseMs);
+      } else {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    }
     function bindVideo() {
       allowedSample = undefined;
       resetSharedReadback();
@@ -2290,11 +2393,15 @@
         }
       }
       for (const event of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'emptied', 'waiting', 'ratechange', 'enterpictureinpicture', 'leavepictureinpicture']) {
-        video.addEventListener(event, () => reset(playbackResetReasons[event]), scoped);
+        video.addEventListener(event, () => {
+          reset(playbackResetReasons[event]);
+          updateIdleTimer();
+        }, scoped);
       }
       video.addEventListener('emptied', resetSharedReadback, scoped);
       video.addEventListener('encrypted', () => stop(t('sourceProtectedStop')), scoped);
       resizeObserver.observe(video);
+      updateIdleTimer();
       boundCadence = sourceCadence(video);
       sourceCaptures.set(video, capture);
       const bound = video;
@@ -2315,6 +2422,7 @@
     function replaceVideo(replacement) {
       if (missingSince === undefined) detachVideo();
       video = replacement;
+      recovering = sourceFailure(video);
       if ('webVfgHidden' in video.dataset) restoreStyle(video, (copiedStyle ?? []).filter(([name, , , applied, priority]) =>
         video.style.getPropertyValue(name) === applied && video.style.getPropertyPriority(name) === priority));
       copiedStyle = undefined;
@@ -2338,7 +2446,10 @@
     outputVideo.addEventListener('webvfg-profile', () => { debugProfiling = true; updateProfiling(); }, events);
     outputVideo.addEventListener('webvfg-profile-stop', () => { debugProfiling = false; updateProfiling(); }, events);
     document.addEventListener('fullscreenchange', syncPresentation, events);
-    document.addEventListener('visibilitychange', () => reset(), events);
+    document.addEventListener('visibilitychange', () => {
+      resetPlaybackClock();
+      updateIdleTimer();
+    }, events);
     window.addEventListener('pagehide', () => stop(), events);
     setStatsMode(connection.statsMode);
     animationTicket = requestAnimationFrame(render);
@@ -2347,7 +2458,7 @@
       limits = updated;
       sourceAllowed();
     }
-    return { connect: stream.connect, stop, setStatsMode, setLimits, renderStatus, playing: () => video.isConnected &&
+    return { connect: stream.connect, stop, suspend, get video() { return video; }, setStatsMode, setLimits, renderStatus, playing: () => video.isConnected &&
       (presentation === 'original' || (!video.paused && !video.ended && viewportArea(video) > 0)) };
   }
 
@@ -2355,6 +2466,7 @@
     if (message.type === 'webvfg-frame-embeds') return reply(visibleEmbeds());
     if (message.type === 'webvfg-frame-inspect') {
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
+      if (message.autoFollow && !document.hidden) resumeFrozenPlayback();
       if (cors?.pending()) return reply({ canStart: false, canStop: false, status: t('sourceCorsChecking') });
       const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, patchMode, failedHls, hlsPermission, autoPatch, startFailed, waiting, cadenceVideo } =
         inspectVideos(message.limits, message.playingOnly, message.retryFailed);
@@ -2418,15 +2530,19 @@
       session?.setLimits(message.limits);
       return reply({});
     }
-    if (message.type === 'webvfg-frame-stop' && session) session.stop();
+    if (message.type === 'webvfg-frame-stop') {
+      forgetPlayback();
+      session?.stop();
+    }
     if (message.type === 'webvfg-frame-start' && !session) {
       watchPreparation();
       const { video, reason } = inspectVideos(message.limits, message.playingOnly, message.retryFailed);
       if (!video || reason) return reply({ error: reason });
       try {
+        forgetPlayback();
         lastHandshakeFailure = undefined;
         session = start(video, message);
-        enhancementFailures.delete(video);
+        if (message.retryFailed) enhancementFailures.delete(video);
         status = t('hostInitializing');
         void session.connect().then(() => reply({ status }), error =>
           reply({ error: userMessage(error, 'playerStartFailed'), handshake: error.handshake }));

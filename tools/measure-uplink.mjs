@@ -10,13 +10,15 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const [file, presentMon, output, fps = '30'] = process.argv.slice(2);
+const lifecycle = presentMon === '--lifecycle';
 const sourceFps = Number(fps);
 const strictCsp = process.env.WEBVFG_BENCH_STRICT_CSP === '1';
 assert.ok(file && presentMon && output,
-  'Usage: node tools/measure-uplink.mjs <sample.mp4|YouTube watch URL> <PresentMon.exe> <new-report-dir> [source-fps]');
+  'Usage: node tools/measure-uplink.mjs <sample.mp4|YouTube watch URL> <PresentMon.exe|--lifecycle> <new-report-dir> [source-fps]');
 assert.ok(Number.isInteger(sourceFps) && sourceFps >= 1 && sourceFps <= 60, 'Use an integer source frame rate up to 60 FPS.');
 const watch = URL.parse(file);
 const youtube = watch?.origin === 'https://www.youtube.com' && watch.pathname === '/watch' && watch.searchParams.has('v');
+assert.ok(!lifecycle || !youtube, 'Use a local sample for lifecycle tests.');
 const heightTarget = Number(process.env.WEBVFG_BENCH_HEIGHT ?? 1440);
 assert.ok(!youtube || [720, 1080, 1440, 2160].includes(heightTarget), 'Invalid YouTube resolution target.');
 const source = youtube ? '#movie_player video.html5-main-video:not([data-web-vfg])' : 'video:not([data-web-vfg])';
@@ -234,7 +236,7 @@ function samplePixelHashes() {
   }).observe(document.body, { childList: true, subtree: true });
 }
 
-try {
+async function run() {
   const version = await command('Browser.getVersion');
   const gpuInfo = (await command('SystemInfo.getInfo')).gpu;
   for (const feature of ['disable_vp_super_resolution', 'disable_vp_auto_hdr']) assert.ok(gpuInfo.driverBugWorkarounds.includes(feature));
@@ -322,14 +324,14 @@ ${marker}`);
     const navigation = await command('Page.navigate', { url }, session);
     assert.ok(!navigation.errorText, navigation.errorText);
   }
-  await foreground(true);
+  if (!lifecycle) await foreground(true);
   if (youtube) {
     await youtubeSource(session);
     assert.equal(await evaluate(session,
       "navigator.permissions.query({ name: 'loopback-network' }).then(permission => permission.state)"), loopbackPermission);
   } else {
     await until(() => evaluate(session, `${selectSource}?.readyState >= 2`), 'source decoder');
-    await evaluate(session, `(() => { const video=${selectSource}; video.volume=.05; void video.play(); })()`, true);
+    await evaluate(session, `(() => { const video=${selectSource}; video.volume=${lifecycle ? .001 : .05}; video.loop=${lifecycle}; void video.play(); })()`, true);
   }
   if (checkPixels) await evaluate(session, `(${samplePixelHashes.toString()})()`);
   const menu = await popup();
@@ -372,6 +374,11 @@ ${marker}`);
   const transport = (await snapshot()).report.transport;
   console.log('HEVC output:', transport);
   assert.equal(transport, expectedTransport);
+  if (lifecycle) {
+    const { checkLifecycle } = await import('./check-browser-lifecycle.mjs');
+    return checkLifecycle({ command, session, windowId, extension, snapshot, evaluate, selectSource,
+      popup, attach, click, until, dir, version });
+  }
   await foreground(true);
   if (youtube) {
     await evaluate(session, `${selectSource}.currentTime = 9`);
@@ -510,6 +517,10 @@ ${marker}`);
     console.log(`${hashes.input.length} byte-identical input NV12 frames; ${sameTick} HEVC output frames match by PTS`);
   }
   console.log(`Saved ${join(dir, 'run.json')}`);
+}
+
+try {
+  await run();
 } catch (error) {
   await writeFile(join(dir, 'failure.txt'), error.stack);
   throw error;

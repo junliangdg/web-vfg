@@ -9,8 +9,10 @@ export const direct = { port: 14200, ticket: 'direct-ticket', outputPort: 14201,
 export const connection = { sessionId: 'session', direct, limits: { longSide: 1920, shortSide: 1080, frameRate: 60 } };
 
 export function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true,
-  locale, slowMse = false, frame = {}, player = script, onWrap, timePack, PerformanceObserver, track, presentWrites = false } = {}) {
-  const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [];
+  locale, slowMse = false, frame = {}, player = script, onWrap, timePack, PerformanceObserver, track, presentWrites = false,
+  wallClock = Date } = {}) {
+  const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [], notifications = [];
+  let messageHandler;
   let openFrames = 0;
   const autoTrack = track === undefined;
   const timestamps = new Map();
@@ -118,7 +120,8 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   const window = new EventTarget();
   const context = {
     recordWrite: (tick, ts) => timestamps.set(tick, ts),
-    timePack, PerformanceObserver, ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window, isSecureContext: secure,
+    timePack, PerformanceObserver, ArrayBuffer, AbortController, AbortSignal, atob, document, WebSocket: Socket, window,
+    isSecureContext: secure, Date: wallClock,
     fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
     URL: class extends URL {
       static createObjectURL(source) { queueMicrotask(() => source.dispatchEvent(new Event('sourceopen'))); return 'blob:test'; }
@@ -180,7 +183,8 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
       timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout(id) { timers.delete(id); }, requestAnimationFrame(callback) { animation = callback; return 1; },
     cancelAnimationFrame() { animation = undefined; },
-    chrome: { runtime: { onMessage: { addListener() {} } } },
+    chrome: { storage: { onChanged: { addListener() {} } }, runtime: { onMessage: { addListener(handler) { messageHandler = handler; } },
+      async sendMessage(message) { notifications.push(message.type); } } },
   };
   if (track) Object.assign(context, {
     VideoDecoder: class {
@@ -209,6 +213,8 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   vm.runInContext(player.replace('  chrome.runtime.onMessage.addListener',
     '  globalThis.pipeline = { framePairing, frameStream, loopbackState, requestLoopback, verifyLoopback, sourceCadence, start' + legacy + ' };\n  chrome.runtime.onMessage.addListener'), extensionContext(context, locale));
   return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document, window,
+    notifications,
+    message(message) { return new Promise(resolve => messageHandler(message, {}, resolve)); },
     copyOptions, get openFrames() { return openFrames; },
     get panel() { return panel; },
     get outputVideo() { return outputVideo; },

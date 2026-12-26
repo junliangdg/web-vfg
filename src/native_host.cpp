@@ -1050,13 +1050,13 @@ public:
 
     ~Host() {
         onNetwork([this] {
-            listener_.close();
+            stopAccepting(listener_, handshakes_);
             cancelPreparation();
             stopSession();
         });
         workers_.join();
         packers_.join();
-        asio::post(outputIo_, [this] { outputListener_.close(); });
+        asio::post(outputIo_, [this] { stopAccepting(outputListener_, outputHandshakes_); });
         outputWork_.reset();
         outputThread_.join();
         io_.stop();
@@ -1230,17 +1230,25 @@ private:
         beast::flat_buffer buffer{handshakeHeaderLimit};
         http::request_parser<http::empty_body> parser;
     };
+    using Handshakes = std::vector<std::shared_ptr<Upgrade>>;
 
-    void accept(tcp::acceptor& listener, unsigned& handshakes) {
+    static void stopAccepting(tcp::acceptor& listener, const Handshakes& handshakes) {
+        beast::error_code ignored;
+        listener.close(ignored);
+        // Closing the acceptor leaves already accepted sockets open.
+        for (const auto& upgrade : handshakes) upgrade->stream.close();
+    }
+
+    void accept(tcp::acceptor& listener, Handshakes& handshakes) {
         listener.async_accept([this, &listener, &handshakes](beast::error_code error, tcp::socket socket) {
             if (!listener.is_open()) return;
-            if (!error && handshakes < 16) {
-                ++handshakes;
+            if (!error && handshakes.size() < 16) {
                 auto upgrade = std::make_shared<Upgrade>(std::move(socket));
+                handshakes.push_back(upgrade);
                 upgrade->stream.expires_after(4s);
                 http::async_read(upgrade->stream, upgrade->buffer, upgrade->parser,
                     [this, &listener, &handshakes, upgrade](beast::error_code readError, std::size_t) {
-                        --handshakes;
+                        std::erase(handshakes, upgrade);
                         if (!listener.is_open()) return;
                         if (&listener == &listener_) upgradeSocket(upgrade, false, readError);
                         else asio::post(io_, [this, upgrade, readError] {
@@ -1355,7 +1363,7 @@ private:
     std::optional<Preparation> preparation_;
     std::optional<HandshakeStatus> handshake_;
     std::vector<PermissionProbe> permissionProbes_;
-    unsigned handshakes_{}, outputHandshakes_{};
+    Handshakes handshakes_, outputHandshakes_;
     std::thread thread_, outputThread_;
 };
 

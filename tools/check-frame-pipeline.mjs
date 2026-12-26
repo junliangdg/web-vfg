@@ -87,9 +87,9 @@ stream.close();
 assert.ok(fast.sockets.every(socket => socket.readyState === 3));
 
 async function configurePage(page, capabilities) {
-  const [upload] = page.sockets;
+  const upload = page.sockets.at(-1);
   upload.open();
-  const [, output] = page.sockets;
+  const output = page.sockets.at(-1);
   output.open();
   await replyConfiguration(upload, output, capabilities);
   return { upload, output };
@@ -112,6 +112,170 @@ function uploaded(socket) {
 const timestamp = packet => new DataView(packet).getFloat64(4, true);
 function fragmentFor(packet, tick) {
   return trackReply(tick, !(new DataView(packet).getUint32(0, true) & 1));
+}
+
+function lifecyclePage(options) {
+  const page = fixture('granted', { fps: 30, ...options });
+  page.video.currentSrc = 'https://video.example/movie.mp4';
+  page.sourceCadence(page.video);
+  for (let i = 0; i < 10; i++) page.frame(i);
+  const inspect = (retryFailed = false) => page.message({ type: 'webvfg-frame-inspect', ...connection,
+    playingOnly: true, autoFollow: true, retryFailed });
+  async function connect() {
+    const started = page.message({ type: 'webvfg-frame-start', ...connection, playingOnly: true });
+    const sockets = await configurePage(page);
+    assert.equal((await started).error, undefined);
+    return sockets;
+  }
+  function hide(hidden) {
+    page.document.hidden = hidden;
+    page.document.dispatchEvent(new Event('visibilitychange'));
+  }
+  return { page, inspect, connect, hide };
+}
+
+for (const mode of ['upload', 'output', 'worker_timeout', 'frame_processing_failed']) {
+  const { page, inspect, connect, hide } = lifecyclePage();
+  for (const delay of [1000, 3000, 8000, undefined]) {
+    const sockets = await connect();
+    hide(true);
+    if (sockets[mode]) sockets[mode].onclose({ code: 1006 });
+    else sockets.output.receive({ errorCode: mode, error: 'worker failed' });
+    assert.ok(page.sockets.every(socket => socket.readyState === 3));
+    assert.equal((await inspect()).canStart, false);
+    hide(false);
+    assert.equal(page.notifications.at(-1), 'webvfg-source-resumed');
+    page.advance(delay ? delay - 1 : 60000);
+    assert.ok((await inspect()).startFailed);
+    if (!delay) break;
+    page.advance(1);
+    page.timeout();
+    assert.ok((await inspect()).canStart);
+  }
+  assert.ok((await inspect(true)).canStart);
+}
+
+{
+  const { page, inspect, connect } = lifecyclePage();
+  const { output } = await connect();
+  output.receive({ errorCode: 'invalid_configuration', error: 'invalid' });
+  page.advance(60000);
+  assert.ok((await inspect()).startFailed);
+}
+
+for (const mode of ['hidden', 'pause', 'ended']) {
+  const { page, inspect, connect, hide } = lifecyclePage();
+  await connect();
+  if (mode === 'hidden') hide(true);
+  else {
+    page.video.paused = true;
+    page.video.ended = mode === 'ended';
+    page.video.dispatchEvent(new Event(mode));
+  }
+  page.advance(30000);
+  page.timeout();
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  assert.equal(page.outputVideo.srcObject, null);
+  assert.equal((await inspect()).canStart, false);
+  if (mode === 'hidden') hide(false);
+  else {
+    page.video.paused = page.video.ended = false;
+    page.video.dispatchEvent(new Event('playing'));
+  }
+  assert.ok((await inspect()).canStart);
+  assert.equal(page.notifications.at(-1), 'webvfg-source-resumed');
+}
+
+for (const mode of ['playing', 'idle', 'paused', 'changed', 'seek', 'stop', 'rejected']) {
+  const { page, inspect, connect, hide } = lifecyclePage();
+  await connect();
+  let plays = 0;
+  page.video.play = async () => { plays++; if (mode === 'rejected') throw Error('denied'); };
+  hide(true);
+  if (mode === 'idle') { page.advance(30000); page.timeout(); }
+  page.video.paused = mode === 'paused';
+  page.document.dispatchEvent(new Event('freeze'));
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  page.video.paused = true;
+  if (mode === 'changed') page.video.currentSrc += '?changed';
+  if (mode === 'seek') page.video.currentTime += 10;
+  if (mode === 'stop') await page.message({ type: 'webvfg-frame-stop' });
+  page.document.dispatchEvent(new Event('resume'));
+  await inspect();
+  assert.equal(plays, 0);
+  hide(false);
+  await inspect();
+  await inspect();
+  assert.equal(plays, Number(['playing', 'idle', 'rejected'].includes(mode)), mode);
+}
+
+{
+  const { page, connect, hide } = lifecyclePage();
+  const { upload } = await connect();
+  page.frame(10);
+  hide(true);
+  page.advance(3000);
+  page.timeout();
+  assert.equal(page.openFrames, 0);
+  hide(false);
+  page.frame(120);
+  page.copies[1]();
+  await flush();
+  page.copies[0]();
+  await flush();
+  assert.equal(uploaded(upload).length, 1);
+  assert.equal(timestamp(uploaded(upload)[0]), 4);
+  assert.ok(new DataView(uploaded(upload)[0]).getUint32(0, true) & 1);
+  await page.message({ type: 'webvfg-frame-stop' });
+  assert.equal(page.openFrames, 0);
+}
+{
+  const { page, connect } = lifecyclePage();
+  await connect();
+  page.frame(10);
+  page.frame(11);
+  await page.message({ type: 'webvfg-frame-stop' });
+  assert.equal(page.openFrames, 0);
+  page.copies[1]();
+  page.copies[0]();
+  await flush();
+  assert.equal(page.openFrames, 0);
+}
+console.log('Background suspension, freeze, bounded recovery and stale readback passed.');
+
+{
+  // A long system sleep can advance wall time independently of the compositor clock.
+  let wall = 0;
+  const { page, inspect, connect } = lifecyclePage({ wallClock: { now: () => wall }, presentWrites: true });
+  (await connect()).output.onclose({ code: 1006 });
+  page.advance(1000);
+  page.timeout();
+  const { upload, output } = await connect();
+  let tick = 0;
+  for (let i = 40; i <= 205; i++) {
+    page.frame(i);
+    page.render();
+    page.copies.at(-1)();
+    await flush();
+    const input = uploaded(upload).at(-1);
+    upload.receive({ accepted: timestamp(input) });
+    output.receive(fragmentFor(input, tick));
+    tick += i === 40 ? 1500 : 3000;
+    await flush();
+  }
+  assert.ok(page.report().counters.drawnSynthetic > 100);
+  const resets = page.report().counters.resets;
+  wall += 120000;
+  page.render(7500);
+  assert.equal(page.report().counters.resets, resets + 1);
+  assert.ok(!('webVfgHidden' in page.video.dataset));
+  page.frame(226);
+  page.copies.at(-1)();
+  await flush();
+  assert.equal(new DataView(uploaded(upload).at(-1)).getUint32(0, true) & 1, 1);
+  output.onclose({ code: 1006 });
+  page.advance(1000);
+  assert.ok((await inspect()).canStart, 'Stable playback replenishes the automatic retry budget');
 }
 
 for (const [stage, fail, expected] of [

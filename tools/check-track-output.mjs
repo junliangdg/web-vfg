@@ -102,10 +102,10 @@ for (const overrides of [{ pixelFormat: 'hevc-lossless' }, { annexB: false }, { 
   assert.ok(page.sockets.every(socket => socket.readyState === 3));
   assert.match(page.document.documentElement.dataset.webVfgLastStatus, /生成视频轨不可用/);
 }
-for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect']) {
+for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect', 'staleWrite']) {
   let finish;
   const track = { async write() {
-    if (mode === 'disconnect') return new Promise(resolve => { finish = resolve; });
+    if (mode === 'disconnect' || (mode === 'staleWrite' && !finish)) return new Promise(resolve => { finish = resolve; });
     if (mode === 'timeout') return new Promise(() => {});
     if (mode === 'rejected') throw Error('write failed');
   } };
@@ -120,6 +120,24 @@ for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect']) {
     await submit(page, up, 10);
     down.receive(reply(false));
     page.advance(66); page.timeout(); await flush();
+    if (mode === 'staleWrite') {
+      page.document.hidden = true;
+      page.document.dispatchEvent(new Event('visibilitychange'));
+      page.advance(1000);
+      page.timeout();
+      page.document.hidden = false;
+      page.document.dispatchEvent(new Event('visibilitychange'));
+      assert.equal(page.openFrames, 0);
+      assert.equal(configs(up).length, 1);
+      assert.equal(await submit(page, up, 45), 3);
+      down.receive(reply(false, 1500));
+      page.advance(66); page.timeout(); await flush();
+      finish();
+      await flush();
+      assert.equal(page.report().media.queued, 0);
+      assert.equal(page.openFrames, 0);
+      continue;
+    }
     if (mode === 'disconnect') {
       assert.equal(page.openFrames, 1);
       down.onclose({ code: 1006 });

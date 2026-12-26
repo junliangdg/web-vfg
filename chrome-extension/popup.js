@@ -162,7 +162,7 @@ autoEnhance.addEventListener('change', () => run(async () => {
     await request({ type: 'follow', tabId: canFollowTab() ? tab.id : undefined });
     enabled = true;
   } else {
-    await request({ type: 'stop' });
+    await request({ type: 'stop', popupId });
     enabled = false;
   }
 }, autoEnhance));
