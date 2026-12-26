@@ -34,8 +34,6 @@ const traceMse = process.env.WEBVFG_MSE_TRACE === '1';
 const traceChrome = process.env.WEBVFG_UPLINK_CHROME_TRACE === '1';
 const traceTasks = traceChrome && process.env.WEBVFG_UPLINK_TRACE_TASK_FLOW === '1';
 const traceNetwork = traceChrome || process.env.WEBVFG_UPLINK_NETLOG === '1';
-const unguardedReadback = process.env.WEBVFG_UPLINK_UNGUARDED_READBACK === '1';
-const deferredSend = process.env.WEBVFG_UPLINK_DEFER_SEND === '1';
 const readbackSlots = Number(process.env.WEBVFG_BENCH_READBACK_SLOTS ?? 2);
 assert.ok([1, 2].includes(readbackSlots), 'Use one or two readback slots.');
 const expectedTransport = 'direct';
@@ -240,7 +238,7 @@ try {
   const version = await command('Browser.getVersion');
   const gpuInfo = (await command('SystemInfo.getInfo')).gpu;
   for (const feature of ['disable_vp_super_resolution', 'disable_vp_auto_hdr']) assert.ok(gpuInfo.driverBugWorkarounds.includes(feature));
-  if (readbackSlots === 1 || checkPixels || sampleNv12 || deferredSend || unguardedReadback) {
+  if (readbackSlots === 1 || checkPixels || sampleNv12) {
     const instrumented = join(dir, 'test-extension');
     await cp(extensionPath, instrumented, { recursive: true });
     extensionPath = instrumented;
@@ -250,26 +248,6 @@ try {
       const marker = 'const readbackConcurrency = 2;';
       assert.ok(player.includes(marker));
       player = player.replace(marker, 'const readbackConcurrency = 1;');
-    }
-    if (unguardedReadback) {
-      const marker = 'const protectUplinkReadback = true;';
-      assert.ok(player.includes(marker));
-      player = player.replace(marker, 'const protectUplinkReadback = false;');
-    }
-    if (deferredSend) {
-      const setup = '    let waitingInput;';
-      const drain = '        ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;\n        if (!ready.complete) releaseReadback(ready);\n        drainCapture();';
-      assert.ok(player.includes(setup) && player.includes(drain));
-      player = player.replace(setup, `${setup}\n    let captureDrainPosted = false;`).replace(drain, `        ready.complete = active && input.epoch === epoch && ready.copiedAt !== undefined;
-        if (!ready.complete) releaseReadback(ready);
-        if (!globalThis.scheduler) drainCapture();
-        else if (!captureDrainPosted) {
-          captureDrainPosted = true;
-          scheduler.postTask(() => {
-            captureDrainPosted = false;
-            drainCapture();
-          }, { priority: 'user-blocking', signal: listeners.signal }).catch(() => { captureDrainPosted = false; });
-        }`);
     }
     const send = '    function sendInput(ready) {';
     const marker = '        stream.send(packet);';
@@ -462,7 +440,7 @@ ${marker}`);
     return { input:JSON.parse(data.inputHashes), ticks:JSON.parse(data.outputTicks), output:window.outputHashes };})()`) : undefined;
   await writeFile(join(dir, 'run.json'), JSON.stringify({ version, sourceFps, url, sample: youtube ? url : resolve(file), selection, gpuPid, fromQpc, untilQpc,
     sourceWindow: youtube ? [16, 24] : undefined, expectedTransport, loopbackPermission, strictCsp: strictCsp && !youtube,
-    anchor: traceMse ? anchor : undefined, chromeUplinkAnchor: traceChrome ? anchor : undefined, deferredSend, unguardedReadback,
+    anchor: traceMse ? anchor : undefined, chromeUplinkAnchor: traceChrome ? anchor : undefined,
     readbackSlots, testUpload: process.env.WEBVFG_TEST_UPLOAD,
     media, start, finish }));
   assert.equal(finish.status, undefined);

@@ -6,8 +6,8 @@ import { connection, direct, fixture, flush, script, startPage } from './frame-p
 
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
 const fast = fixture();
-await import('./midpoint-study/check-unified.mjs');
-await import('./midpoint-study/check-gap.mjs');
+await import('./check-track-output.mjs');
+await import('./check-gap-reference.mjs');
 for (const [permission, expected] of [['prompt', 'prompt'], ['denied', 'denied'], ['unavailable', 'unsupported']]) {
   const page = fixture(permission);
   assert.equal(await page.loopbackState(), expected);

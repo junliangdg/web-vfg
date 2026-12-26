@@ -81,27 +81,9 @@ node tools/check-frame-pipeline.mjs
 node tools/check-mvp-policy.mjs
 ~~~
 
-仅需重录时运行以下命令。使用[编号样片](#源帧交付与共享打包)、本机开发版 Release Host 和 build/sdk-cache/PresentMon-2.6.0-x64.exe。保持测试窗口前台可见，目录每批新建。BBBB 表示始终运行当前代码，ABBA 对照变量分别为 CSS 宽度和页面忙任务时长。第一批不加负载，第二批固定宽 1280，负载轮起始相位 5 ms。普通调度测试继续默认无界面。
+历史重录使用旧版播放器。使用[编号样片](#源帧交付与共享打包)、本机开发版 Release Host 和 build/sdk-cache/PresentMon-2.6.0-x64.exe。保持测试窗口前台可见，目录每批新建。BBBB 表示始终运行当前代码，ABBA 对照变量分别为 CSS 宽度和页面忙任务时长。第一批不加负载，第二批固定宽 1280，负载轮起始相位 5 ms。普通调度测试继续默认无界面。
 
-~~~powershell
-$player = 'chrome-extension/frame-player.js'
-$env:WEBVFG_DISPLAY_TRACE = '1'
-try {
-    $env:WEBVFG_DISPLAY_WIDTHS = '1280,960,960,1280'
-    $env:WEBVFG_DISPLAY_LOADS = '0,0,0,0'
-    node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-screen-size $player 60 0 BBBB
-    if ($LASTEXITCODE -ne 0) { throw '显示尺寸对照未完成' }
-    $env:WEBVFG_DISPLAY_WIDTHS = '1280,1280,1280,1280'
-    $env:WEBVFG_DISPLAY_LOADS = '0,21,21,0'
-    node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-screen-load $player 60 0 BBBB '0,5,5,0'
-    if ($LASTEXITCODE -ne 0) { throw '页面负载对照未完成' }
-    node tools/check-display-frames.mjs build/repeat-screen-size build/repeat-screen-load
-} finally {
-    $env:WEBVFG_DISPLAY_WIDTHS = $null
-    $env:WEBVFG_DISPLAY_LOADS = $null
-    $env:WEBVFG_DISPLAY_TRACE = $null
-}
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 ## 页面主线程开销复核
 
@@ -114,7 +96,6 @@ A 为本轮修改前、已含此前的单路径配对优化的本机快照 `buil
 ~~~powershell
 $base = 'build/p0-main-before.js'
 node tools/check-page-cost.mjs $base build/delivery-read-final-60/strict.json build/p0-60.nv12 build/repeat-cost.json
-node tools/summarize-page-scheduling.mjs build/main-idle-60 build/main-phase-60 build/main-busy-60 build/main-busy-30 build/main-shift-60 build/main-shift-30 build/main-final-60
 node tools/check-frame-pipeline.mjs
 node tools/check-mvp-policy.mjs
 ~~~
@@ -131,13 +112,9 @@ Node 24.19，逐次重放 720p60 的 1–5 秒空闲和忙时各两段。每档�
 
 ### 本机回调与合成提交
 
-固定重放没有浏览器调度。为核对真实 rVFC，另用独立无界面 Chrome 159.0.8154.59、本机 Release Host、RTX 4070 Ti，Boost 与面板关闭。仅访问本地严格 CSP 页，媒体允许本站与 blob，禁止页面 worker、frame、connect。隔离脚本调用播放器，Node 启停 Host，通过调试管道传递临时连接参数。样片为无声 720p 编号视频，按 2、6 秒起首个源回调划窗。按各轮计数之和除以实际墙钟时长，窗口边界可有在途帧。以下按需重录，输出目录须尚不存在。
+固定重放没有浏览器调度。为核对真实 rVFC，另用独立无界面 Chrome 159.0.8154.59、本机 Release Host、RTX 4070 Ti，Boost 与面板关闭。仅访问本地严格 CSP 页，媒体允许本站与 blob，禁止页面 worker、frame、connect。隔离脚本调用播放器，Node 启停 Host，通过调试管道传递临时连接参数。样片为无声 720p 编号视频，按 2、6 秒起首个源回调划窗。按各轮计数之和除以实际墙钟时长，窗口边界可有在途帧。重录使用新输出目录。
 
-~~~powershell
-node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-idle-60 $base 60 0 ABBABAAB
-node tools/check-page-scheduling.mjs build/numbered-60.mp4 build/repeat-shift-60 $base 60 21 ABBABAAB '0,0,5,5,10,10,15,15'
-node tools/check-page-scheduling.mjs build/numbered-30.mp4 build/repeat-shift-30 $base 30 32 ABBA '0,0,5,5'
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 | 每秒，A → B | 源回调 | 接纳 | 回包 | 完成追加 | 合成提交 | 有效增强回调 | 每次增强回调 µs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -158,29 +135,9 @@ node tools/check-page-scheduling.mjs build/numbered-30.mp4 build/repeat-shift-30
 
 ### 2026-12-19 单路径离线结果
 
-Windows、Node 24.19、FFmpeg 7.1、本机 Release Host、RTX 4070 Ti，Boost 关闭。使用[源帧交付记录](#源帧交付与共享打包)与[普通页负载记录](#worker-读回复测)。以下命令在仓库根目录执行。复测时更换输出前缀，避免覆盖已有报告。无需启动 Chrome。
+Windows、Node 24.19、FFmpeg 7.1、本机 Release Host、RTX 4070 Ti，Boost 关闭。使用[源帧交付记录](#源帧交付与共享打包)与[普通页负载记录](#worker-读回复测)。原试验无需启动 Chrome。复现时使用新输出前缀。
 
-~~~powershell
-node tools/analyze-source-delivery.mjs build/delivery30/strict.json build/delivery60/strict.json build/delivery30-visibility/strict.json build/delivery60-visibility/strict.json
-node tools/replay-worker-readback.mjs build/delivery-read-retry-30/strict.json build/delivery-read-final-60/strict.json build/readback-159-30/ordinary.json build/readback-159-30-load/ordinary.json
-$ffmpeg = 'build/sdk-cache/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe'
-& $ffmpeg -hide_banner -loglevel error -n -i build/numbered-60.mp4 -vf 'trim=start=1:end=5,format=nv12' -f rawvideo build/p0-60.nv12
-foreach ($run in 'idle','5a','5b','6b','6a','5b2','5a2','6a2','6b2') {
-  $index = if ($run -eq 'idle') {1} else {[string]$run[0]}
-  $pairing = if ($run -match 'a') {'baseline'} else {'current'}
-  node tools/check-vfg-tail.mjs build/p0-60.nv12 off "build/p0-$run.json" 4 detailed 0 replay build/delivery-read-final-60/strict.json $index $pairing
-  if ($LASTEXITCODE -ne 0) {break}
-}
-node tools/replay-gap-buffer.mjs build/p0-idle.json build/p0-5a.json build/p0-5b.json build/p0-5a2.json build/p0-5b2.json build/p0-6a.json build/p0-6b.json build/p0-6a2.json build/p0-6b2.json
-foreach ($run in 'idle','5b','6b') {
-  & $ffmpeg -hide_banner -loglevel error -xerror -n -i "build/p0-$run.json.mp4" -vf extractplanes=y -fps_mode passthrough -f rawvideo "build/p0-$run.y"
-  if ($LASTEXITCODE -ne 0) {break}
-}
-node tools/check-gap-replay.mjs build/p0-idle build/p0-5a build/p0-5b
-node tools/check-gap-replay.mjs build/p0-idle build/p0-6a build/p0-6b
-node tools/check-frame-pipeline.mjs
-node tools/check-mvp-policy.mjs
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 记录 1 为空闲完整输入，记录 5、6 为 21 ms 负载下的两次共享 NV12 读回。下标从零开始。A 在测试副本中关闭一次缩短恢复期，B 使用现行代码。原片按 PTS 取像素，核对记录中的抽样字节。由记录的像素就绪时间决定送入节奏，同组按源序排队，模拟回调与读回，按 60 FPS 槽还原 PTS 并保留序号差。另按记录中微秒精度的 PTS 复核，两种方案逐组配对决定一致。使用真实双连接、ACK、GPU 推理和无损 HEVC，收到回包后模拟立即追加，另以实测回包时刻重放播放控制。
 
@@ -188,36 +145,7 @@ node tools/check-mvp-policy.mjs
 
 ## 压缩源独立硬解
 
-以下为已暂缓的历史原型复测，单路径回归无需运行。
-
-[2026-12-19 实验记录](frame-pipeline-experiments.md#压缩源独立硬解与预读)。先准备[编号样片与两组严格页历史记录](#源帧交付与共享打包)。以下命令使用新目录，需本地 FFmpeg 7.1、支持 D3D11VA 的 GPU 及开发版 Release Host。时钟检查可单独复用本机报告。
-
-~~~powershell
-$dir = 'build/compressed-repeat'
-$ffmpeg = 'build/sdk-cache/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe'
-node tools/check-compressed-source.mjs $dir
-node tools/check-compressed-clock.mjs $dir
-foreach ($fps in 30,60) {
-    node tools/replay-compressed-source.mjs $dir $fps "build/delivery$fps/strict.json" --record
-}
-~~~
-
-下列为需要复核严格 CSP、跨域、媒体时钟或 HEVC 回显时的本机无界面 Chrome 对照。每轮复测需要新目录。若系统不支持 HEVC，检查报告中的 hevc 标记，不计为回显通过。
-
-~~~powershell
-& $ffmpeg -n -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=7' -c:a aac -movflags '+empty_moov+default_base_moof' -frag_duration 1000000 "$dir/clock.mp4"
-node tools/check-compressed-access.mjs $dir build/repeat-access
-foreach ($fps in 30,60) {
-    & $ffmpeg -n -i "build/numbered-$fps.mp4" -i "$dir/clock.mp4" -map 0:v -map 1:a -c copy -movflags +faststart "$dir/$fps-clock.mp4"
-    node tools/replay-compressed-mse.mjs $dir $fps "build/repeat-mse-$fps"
-    node tools/replay-compressed-mse.mjs $dir $fps "build/repeat-shift-$fps" "build/delivery$fps/strict.json"
-}
-$early = 'build/compressed-repeat-early'
-New-Item -ItemType Directory -Path $early
-Copy-Item -Path "$dir/60.mp4","$dir/60.json","$dir/60-clock.mp4" -Destination $early
-node tools/replay-compressed-source.mjs $early 60 build/delivery60/strict.json --record --early
-node tools/replay-compressed-mse.mjs $early 60 build/repeat-paced-60
-~~~
+该原型已暂缓。[实验记录](frame-pipeline-experiments.md#压缩源独立硬解与预读)保留了硬解、时钟和回放对照。原试验需要本地 FFmpeg 7.1、支持 D3D11VA 的 GPU、开发版 Release Host、编号样片和严格页记录。历史命令和依赖见[归档复现](#历史实验复现)。
 
 实际报告在 build/compressed-probe2 的 30、60 JSON，build/compressed-access3/strict.json，build/compressed-live 和 build/compressed-early 的 *-host.json，以及 build/compressed-mse30、compressed-mse60、compressed-mse-early-30、compressed-mse-early-60、compressed-mse-paced-60 下的 strict.json。已核对硬解帧序和 PTS、跨块分片、无初始化段与截断、B 帧 seek、过期时钟和旧段作废、现行握手及额度、MSE 回放。720p60 提前供帧两轮各接纳 240/240，生成 479 张。流水线、MVP 和差异检查通过。未测试实际站点、扬声器、屏幕实显及生产端到端的暂停与跳转。
 
@@ -417,7 +345,7 @@ node tools/check-mvp-policy.mjs
 node tools/check-frame-pipeline.mjs
 ```
 
-策略脚本覆盖源视频门槛、设置和跨域试读。帧流水线脚本覆盖帧链路、回显和资源释放。涉及 C++ Host 或 GPU Worker 时运行 `cmake --preset windows-dev` 和 `cmake --build --preset windows-release`，按改动范围做实播或像素校验。[策略回归](../tools/check-mvp-policy.mjs) · [帧流水线回归](../tools/check-frame-pipeline.mjs) · [构建与注册](development.md#从源码构建)
+策略脚本覆盖源视频门槛、设置和跨域试读。帧流水线脚本覆盖帧链路、生成轨、短缺口参考和资源释放。Windows 标签 CI 运行这两项回归和发行打包。涉及 C++ Host 或 GPU Worker 时运行 `cmake --preset windows-dev` 和 `cmake --build --preset windows-release`，按改动范围做实播或像素校验。[策略回归](../tools/check-mvp-policy.mjs) · [帧流水线回归](../tools/check-frame-pipeline.mjs) · [构建与注册](development.md#从源码构建)
 
 | 场景 | 预期与验证方式 |
 | --- | --- |
@@ -630,8 +558,8 @@ cmake --preset windows-dev
 cmake --build --preset windows-release
 node tools/check-mvp-policy.mjs
 node tools/check-frame-pipeline.mjs
-node tools/midpoint-study/check.mjs
-node tools/midpoint-study/check-clock.mjs
+node tools/check-track-scheduling.mjs
+node tools/check-track-clock.mjs
 node tools/check-4k-readback.mjs
 node tools/check-display-frames.mjs
 node tools/check-frame-input.mjs
@@ -642,9 +570,9 @@ node tools/check-native-colors.mjs --midpoint build/midpoint/new-1440 ffmpeg
 
 使用 FFmpeg 7.1 和新目录。两档原生测试分别验证 26 / 15 张生成帧，包含 24 组平面布局与色彩位、RGBA 及全范围切换。色块最大误差为零，编码前与 FFmpeg 解码后 NV12 分别有 23,003,136 / 82,944,000 字节完全一致，报告位于 build/midpoint/vfga-colors 和 vfga-1440。720p60 三秒模拟页面接真实 Host，180 组全部接纳、179 张生成帧、无丢弃，见 vfga-tail.json。真实双分辨率 Worker 覆盖前后 seek、排队重配、暂停下行、分别断开两条连接与重启。缺失或未知 output、非法输入、断点 IDR 和三代重配通过。旧 VFG9 Host 配新 VFGA Worker 实测返回 initialization_failed，提示 IPC 版本不匹配。
 
-主回归包含 check-unified.mjs。已复跑旧面板记录 27 个窗口、三档页面成本与源回调 A/B。回放按返回编码张数分别核对计数，旧方案包含原帧，生成轨仅计插帧。模拟成本含测试解码与写入回调，不推算实播速度。模拟无 API、格式不匹配、换代、旧解码回调、写入拒绝、超时、轨道结束、无匹配回调和重建失败。独立虚拟时钟按 1080p60 连续推进 30 分钟，108,000 组归还，215,999 次模拟回调，峰值四组，稳态相对计划偏差最大 0.34 ms，剩余引用和计时器为零。实际长时漂移、RTX Video 开启、其他设备和站点尚待验证。
+主回归包含生成轨输出检查。已复跑旧面板记录 27 个窗口、三档页面成本与源回调 A/B。回放按返回编码张数分别核对计数，旧方案包含原帧，生成轨仅计插帧。模拟成本含测试解码与写入回调，不推算实播速度。模拟无 API、格式不匹配、换代、旧解码回调、写入拒绝、超时、轨道结束、无匹配回调和重建失败。独立虚拟时钟按 1080p60 连续推进 30 分钟，108,000 组归还，215,999 次模拟回调，峰值四组，稳态相对计划偏差最大 0.34 ms，剩余引用和计时器为零。实际长时漂移、RTX Video 开启、其他设备和站点尚待验证。
 
-后续复测使用隔离工具。先构建下文指定的 midpoint-base 历史 Host，当前 Host 按上文构建。prepare.mjs 默认准备 U，live.ps1 使用 AUUA，只有 A 读取历史 Host。恢复或色条单独用 U，先准备相应样片。下方各阶段旧命令和数字记录当时的版本。
+现行生成轨使用上述回归入口复测。原始 A/U 实播对照见[归档复现](#历史实验复现)。
 
 ## 仅回传插帧的隔离验收（历史）
 
@@ -652,18 +580,7 @@ node tools/check-native-colors.mjs --midpoint build/midpoint/new-1440 ffmpeg
 
 在已完成 Windows 开发构建、注册和依赖准备的工作区使用 pwsh 7。从仓库根目录执行，历史回放从 `264b902` 取源，基线和试验分别写入新目录 `build/midpoint-base` 和 `build/midpoint`。依赖本地 NVENC、Boost 1.89、NVRTC、VFX、FFmpeg 和 PresentMon 缓存。实播脚本使用分开的 Chrome 配置，为实播各版本 临时增加独立的当前用户 Native Messaging 注册，退出清除。已有同名项时停止。再次采样需换报告名前缀。
 
-```powershell
-pwsh -NoProfile -File tools/midpoint-study/build.ps1 -Baseline -Directory midpoint-base
-pwsh -NoProfile -File tools/midpoint-study/build.ps1
-node tools/midpoint-study/prepare.mjs
-node tools/midpoint-study/check.mjs
-pwsh -NoProfile -File tools/midpoint-study/replay.ps1
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 live ABBA
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 small ABBA direct-ws-1440p30
-node tools/midpoint-study/report.mjs live-1-A live-2-B live-3-B live-4-A small-1-A small-2-B small-3-B small-4-A
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 stress AB 4K60FPS
-node tools/midpoint-study/report.mjs stress-1-A stress-2-B
-```
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 2026-12-23 [结果与局限](frame-pipeline-experiments.md#仅回传插帧与生成轨回显)。本次回放 A 复用已有阶段记录构建 `build/p1-direct/offline`，输入复用 `build/4k-overlap/segment.nv12`。B 构建和隔离补丁重建通过。帧链路、源策略、显示匹配、读回匹配与隔离输出单测通过。4K30、1440p30 各四轮稳态回调匹配通过，独立恢复轮完成。4K60 压力报告生成后因 B 有未匹配回调返回失败。报告中分位数组依次为 P50、P95、P99、最大值，`skipped` 和 `sinceStartUnmatched` 按约 10 秒采样快照求差，固定 PTS 统计另计。B 中生成轨不能沿用 MSE 追加计数判断写入或显示，分别查看 `writes` 和 `display.json`。未完成色彩、全部视频源及跨尺寸回归，保留隔离试验。
 
@@ -671,23 +588,9 @@ node tools/midpoint-study/report.mjs stress-1-A stress-2-B
 
 隔离 B 为固定 125 ms，C 为候选。对同一 4K60、4K30 和 1440p30 样片按源时间对齐。记录首帧到首个插帧、回包到解码、超时归因、重复和未匹配时间戳、接纳、双平面读回、回包、实际显示帧间隔和可匹配实显延迟。要求超时稳定减少，检查是否用少接纳、突发写入或增加延迟换取收益。核对首组、慢消费、暂停、seek、跨尺寸切换、断线和关闭。使用独立静态色块样片在回显视频上采样，原帧与插帧中心区域 RGB 各通道均值最大差不超过 3 个 8 位码值，另核对灰阶和源画面。覆盖 BT.709 限范围及全范围、601、RGBA 路径、奇数尺寸、可读跨域和 MSE，受限源不得绕过权限。记录未通过项。性能与兼容性均达到要求后再考虑生产切换。
 
-历史 B/C 通过独立扩展副本选择回显。现有实播脚本共用支持两种格式的开发 Host 和独立测试注册。故障注入默认使用合入版 P，回放 C 前设置 `STUDY_RECOVERY`。保持测试窗口在前台。先准备扩展再运行单测，时间戳回放会提取生成后的取帧函数。
+历史 B/C 通过独立扩展副本选择回显，共用当时支持两种格式的开发 Host 和独立测试注册。故障注入默认使用当时的合入版 P，回放 C 前设置 `STUDY_RECOVERY`。保持测试窗口在前台。先准备扩展再运行单测，时间戳回放会提取生成后的取帧函数。
 
-```powershell
-$env:STUDY_RECOVERY = 'C'
-node tools/midpoint-study/prepare.mjs
-Remove-Item Env:STUDY_RECOVERY
-node tools/midpoint-study/check.mjs
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 test30 CBBC
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 test60 BCCB 4K60FPS
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 testSmall BCCB direct-ws-1440p30
-node tools/midpoint-study/report.mjs test30-1-C test30-2-B test30-3-B test30-4-C
-node tools/midpoint-study/report.mjs test60-1-B test60-2-C test60-3-C test60-4-B
-node tools/midpoint-study/report.mjs testSmall-1-B testSmall-2-C testSmall-3-C testSmall-4-B
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 testReset C -Recovery
-node tools/midpoint-study/fixtures.mjs
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 testColors C -Compatibility
-```
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 查看 `display.json` 的 `missedGroups` 和 `timeouts`，以后一输入的 PTS 选取超时，写入和回调按自身 PTS 计。边界缺源回调时仅允许同段间隔小于 100 ms 的插值，见 `interpolated`。`leadStudy` 按实测解码时刻计算各档假设预留的迟到数，`downlinkTail` 列出最慢五组。色块检查中 `rgb` 和 `accelerated` 分别指 willReadFrequently 为 true、false 的画布读数。`gpuError` 是后者相对源的最大误差，不能证明使用 GPU。核对所有样片源黑白灰、两类画布原帧与插帧的最大差和时间戳，采样与性能测试分开。
 
@@ -703,33 +606,15 @@ pwsh -NoProfile -File tools/midpoint-study/live.ps1 testColors C -Compatibility
 - 动态 4K60 样本从 10 秒起抽取 21 帧，比较两组各 9 张生成帧，序列 IPIPIPIPI 与 IPPPIPIPP。两种策略编码前 NV12 相同，每组 111,974,400 字节全部与 FFmpeg 整段解码一致，从每个 IDR 独立起解后也逐字节匹配。含连续缺口的禁止延续验证。隔离和合入后的记录在 build/midpoint/reference/pixels-1798117453167、pixels-1798118346564。颜色回归分别在 reference/color-test 和 gap-colors，24 组入口校验，26 张色块最大误差为零，往返 23,003,136 字节一致。
 - gapnet-1-R 在计时后阻塞写轨 720 ms，队列峰值 8，恢复消费。暂停清空，seek、重配和主动关闭解码器后重建通过。cold.txt 记录五次关键帧冷启动，断开下行后恢复原源、音频和控件，cleanup.json 的保留原帧数为零。1440p/4K Worker 实测前后 seek、排队重配、下行暂停和两条连接分别断开重启。没有在正式安装目录上重复 Chrome 计时，没有做跨显卡、长时音画或逐帧 Chrome 屏幕像素比对。
 
-复测使用已构建的开发扩展、本地侧车配置、缓存的 SDK、4K60FPS.mp4 和 PresentMon。合入后的 R 直接来自当前源码，J/V 通过省略能力请求复现原编码规则。每次采集用未占用的 Name，离线分析传入同一批按顺序排列的目录名。
+复测使用已构建的开发扩展、本地侧车配置、缓存的 SDK、4K60FPS.mp4 和 PresentMon。当时的 R 直接来自合入源码，J/V 通过省略能力请求复现原编码规则。每次采集用未占用的 Name，离线分析传入同一批按顺序排列的目录名。
 
-~~~powershell
-node tools/midpoint-study/prepare-reference.mjs
-pwsh -NoProfile -File tools/midpoint-study/build-reference.ps1
-pwsh -NoProfile -File tools/midpoint-study/build-reference.ps1 -PlainHost
-node tools/midpoint-study/prepare.mjs
-node tools/midpoint-study/prepare-pressure.mjs
-node tools/midpoint-study/prepare-pauses.mjs
-node tools/midpoint-study/prepare-gap.mjs
-node tools/midpoint-study/check-reference-pixels.mjs build/native-player/Release/webvfg-native-host.exe
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name gap60 -Order JRWVVWRJ -Sample 4K60FPS -GapReference
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name gapcheck -Order RJJR -Sample 4K60FPS -GapConfirm
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name gapnet -Order R -Sample 4K60FPS -GapRecovery
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
-~~~powershell
-$first = 'gap60-1-J','gap60-2-R','gap60-3-W','gap60-4-V','gap60-5-V','gap60-6-W','gap60-7-R','gap60-8-J'
-$second = 'gapcheck-1-R','gapcheck-2-J','gapcheck-3-J','gapcheck-4-R'
-$timed = $first + $second
-foreach ($step in 'report','pressure','replay-yield','sample-contention') { node "tools/midpoint-study/$step.mjs" @timed }
-node tools/midpoint-study/analyze-gap.mjs @first
-node tools/midpoint-study/analyze-gap.mjs @second
-node tools/midpoint-study/analyze-gap.mjs gapnet-1-R
-node tools/midpoint-study/compare-spacing.mjs gap60-1-J gap60-2-R gap60-7-R gap60-8-J
-node tools/midpoint-study/compare-spacing.mjs gapcheck-2-J gapcheck-1-R gapcheck-4-R gapcheck-3-J
-~~~
+当前开发构建可单独校验短缺口像素。第一、第二个参数分别为 Host 和 4K60 样片，第三个参数可指定 FFmpeg 可执行文件，默认从 PATH 查找。
+
+```powershell
+node tools/check-gap-reference-pixels.mjs build/native-player/Release/webvfg-native-host.exe build/4K60FPS.mp4 ffmpeg
+```
 
 ### 4K 周期关键帧间隔对照
 
@@ -753,7 +638,7 @@ A 为现行 24 张，B 为候选间隔，其余编码参数、Host 和输入相�
 
 本试验只评估浏览器到回环接收器的上传。源视频取帧、真实 NVENC、实显、生产会话授权与断线恢复另行验收。
 
-2026-12-25 [隔离结果与复跑命令](frame-pipeline-experiments.md#http-post-上传与-websocket-续写)。跨端口上传、预检复用和首包字节检查通过。4K60 忙线程四额度轮收齐 711 / 533 帧，空闲 P95 超出容差，忙线程 Host 收齐 P99 两对方向不一致。HTTP 204 回执头对照仍少收帧，未进入生产整合。Blob 长轮请求失败，未取得可比数据。
+2026-12-25 [隔离结果](frame-pipeline-experiments.md#http-post-上传与-websocket-续写)。跨端口上传、预检复用和首包字节检查通过。4K60 忙线程四额度轮收齐 711 / 533 帧，空闲 P95 超出容差，忙线程 Host 收齐 P99 两对方向不一致。HTTP 204 回执头对照仍少收帧，未进入生产整合。Blob 长轮请求失败，未取得可比数据。
 
 ### 4K60 轻量移交复核
 
@@ -761,34 +646,11 @@ A 为现行 24 张，B 为候选间隔，其余编码参数、Host 和输入相�
 
 首批接纳与配对上升、读回 P95 同时上升，追加反序 V J J V 验证。沿用同一隔离扩展和时间窗，使用现有生产 Host，仅保留媒体、GPU 和时钟标记。独立报告两批配对，检查读回、回包尾部、超时与实显是否有重复回退，不混合跟踪配置做分位数对照。
 
-2026-12-24 [八轮结果](frame-pipeline-experiments.md#4k60-轻量回包移交与下行窗口)。沿用本机已准备的 production、pressure-J、pressure-measure.mjs、已注册开发配置对应的 Host 文本配置、Release Worker 和 PresentMon。以下是本次构建和采集命令。live.ps1 需要新的 Name，使用独立浏览器目录并临时注册测试 Host。
+2026-12-24 [八轮结果](frame-pipeline-experiments.md#4k60-轻量回包移交与下行窗口)。沿用本机已准备的 production、pressure-J、pressure-measure.mjs、已注册开发配置对应的 Host 文本配置、Release Worker 和 PresentMon。原试验在隔离构建中采集。live.ps1 需要新的 Name，使用独立浏览器目录并临时注册测试 Host。
 
-~~~powershell
-cmake --preset windows-dev -B build/midpoint/light-host -DWEBVFG_HOST_BUFFER_STUDY=ON -DWEBVFG_PREPARE_VFX_RUNTIME=OFF
-cmake --build build/midpoint/light-host --config Release --target webvfg-native-host
-Copy-Item -LiteralPath build/native-player/Release/webvfg-native-host.txt -Destination build/midpoint/light-host/Release/webvfg-native-host.txt
-node tools/midpoint-study/prepare-pauses.mjs
-node tools/midpoint-study/check-pauses.mjs
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name light60 -Order JVVJ -Sample 4K60FPS -LightTrace
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name confirm60 -Order VJJV -Sample 4K60FPS -MediaOnly
-~~~
+当时可复用八轮实播数据做离线复算。compare-spacing 的参数按对照、候选、候选、对照排列。
 
-复用保存的八轮实播数据时，只需离线执行以下命令。compare-spacing 的参数按对照、候选、候选、对照排列。
-
-~~~powershell
-$light = 'light60-1-J','light60-2-V','light60-3-V','light60-4-J'
-$confirm = 'confirm60-1-V','confirm60-2-J','confirm60-3-J','confirm60-4-V'
-$runs = $light + $confirm
-node tools/midpoint-study/report.mjs @runs
-node tools/midpoint-study/pressure.mjs @runs
-node tools/midpoint-study/replay-yield.mjs @runs
-node tools/midpoint-study/sample-contention.mjs @runs
-node tools/midpoint-study/analyze-light.mjs @light
-node tools/midpoint-study/compare-transfer.mjs @light
-node tools/midpoint-study/compare-transfer.mjs @confirm
-node tools/midpoint-study/compare-spacing.mjs @light
-node tools/midpoint-study/compare-spacing.mjs confirm60-2-J confirm60-1-V confirm60-4-V confirm60-3-J
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 两批实播均完成，临时注册已清理。八轮均核对原视频、音频及控件恢复。隔离夹具覆盖控制版和移交版、忽略 transfer、分离后异常重配、ACK、完整负载、帧序、seek 及写轨未完成时断线释放。check-frame-pipeline、check-mvp-policy、check-4k-readback、check-display-frames 和 git diff --check 均通过。未做真实断网、跨设备或长时内存验证。诊断轮 TCP 计数与写耗时重叠，生产 Host 复核不采集这些计数。
 
@@ -798,20 +660,9 @@ node tools/midpoint-study/compare-spacing.mjs confirm60-2-J confirm60-1-V confir
 
 必须确认实际移交、有效载荷一致、无丢失与资源泄漏，且长停顿改善能转化为接纳、完整回包或显示的明确收益，才考虑合入。单个窗口的小幅差值仅作线索。保留慢消费者、seek、重配、断线及恢复检查，若无明确收益则保留生产逻辑。
 
-2026-12-24 [单次 Chrome 追踪和隔离 A/B 结果](frame-pipeline-experiments.md#4k60-周期性长停顿与回包移交)。使用已有 production、pressure-J、pressure-measure.mjs 和历史八轮数据。以下只做本机离线复核。split 以流式两遍读取原始轨迹，写入 J 和 V 子目录。按顺序运行，避免同时覆写分析文件。
+2026-12-24 [单次 Chrome 追踪和隔离 A/B 结果](frame-pipeline-experiments.md#4k60-周期性长停顿与回包移交)。使用已有 production、pressure-J、pressure-measure.mjs 和历史八轮数据。离线复核只使用本机记录。split 以流式两遍读取原始轨迹，写入 J 和 V 子目录。按顺序运行，避免同时覆写分析文件。
 
-~~~powershell
-node tools/midpoint-study/prepare-pauses.mjs
-node tools/midpoint-study/check-pauses.mjs
-$runs = 'pause60-1-J/J','pause60-1-J/V'
-node tools/midpoint-study/split-pauses.mjs pause60-1-J
-node tools/midpoint-study/report.mjs @runs
-node tools/midpoint-study/pressure.mjs @runs
-node tools/midpoint-study/replay-yield.mjs @runs
-node tools/midpoint-study/sample-contention.mjs @runs
-node tools/midpoint-study/analyze-pauses.mjs @runs
-node tools/midpoint-study/compare-spacing.mjs @runs
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 本次另执行一次 live.ps1 -Name pause60 -Order J -Sample 4K60FPS -PauseTrace，同一追踪中先 J 后 V。临时注册已清理，原视频、音频和控件恢复。隔离夹具验证包头后非零偏移、完整负载、忽略选项、转移后异常重配、ACK、写轨顺序、seek 和释放。生产检查 check-frame-pipeline、check-mvp-policy、check-4k-readback、check-display-frames 均通过，包含慢消费者、重配、断线清理和生成轨恢复。未对移交版做独立多轮轻量实播、全格式兼容、长时间内存或断网恢复实测。含对象统计的轨迹仅作机制诊断。
 
@@ -821,21 +672,9 @@ node tools/midpoint-study/compare-spacing.mjs @runs
 
 GPU 以相邻源输出通知间隔超过 25 ms 且未被选中作为事后目标，比较全让行和可在提交前计算的规则，报告命中率、独立目标覆盖、误报、替换风险和读回完成代价。两项均检查固定事件回放的偏差和收益上限。只有在独立样本显示稳定净收益空间、且必须验证真实调度反馈时才重采 Chrome。合入还需同条件实播保证接纳、配对、完整回包和匹配实显，并验证慢消费者、seek、重配、断线和额度恢复。
 
-2026-12-24 [隔离结果](frame-pipeline-experiments.md#4k60-首块与选择性让行)。复用已有 build/midpoint/production 及两批本机录制文件。准备脚本会检查生产副本与扩展一致，只写隔离文件。以下步骤不会打开 Chrome。
+2026-12-24 [隔离结果](frame-pipeline-experiments.md#4k60-首块与选择性让行)。复用已有 build/midpoint/production 及两批本机录制文件。准备脚本会检查生产副本与扩展一致，只写隔离文件。离线复核无需启动 Chrome。
 
-~~~powershell
-node tools/midpoint-study/prepare-contention.mjs
-node tools/midpoint-study/check-contention.mjs
-$screen = 'pressure60-1-J','pressure60-2-K','pressure60-3-K','pressure60-4-J'
-$verify = 'handoff60-1-J','handoff60-2-T','handoff60-3-T','handoff60-4-J'
-$runs = $screen + $verify
-node tools/midpoint-study/pressure.mjs @runs
-node tools/midpoint-study/replay-yield.mjs @runs
-node tools/midpoint-study/sample-contention.mjs @runs
-node tools/midpoint-study/replay-contention.mjs @screen
-node tools/midpoint-study/replay-contention.mjs @verify
-node tools/midpoint-study/replay-contention.mjs @runs
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 每轮目录下 contention.json 为逐包与读回决策状态、事后标签，contention-ab.json 为全窗、上行慢包、局部窗口和隔离模型结果。最后三条输出按批及按原版别汇总，分位数组为 P50、P95、P99、最大值。R/G 的页面副本与模型共用 contention-rules.mjs。脚本读取已发帧的观测，不推断未发帧的读回服务时间。
 
@@ -849,22 +688,11 @@ node tools/midpoint-study/replay-contention.mjs @runs
 
 对 GPU 让行方案用同一轨迹估计单次推迟的代价，检查未选中的慢源输出之前有多少次连续后台读回可以打断。保留原始双平面时长并计入等待期间的新回调。若大量推迟却很少覆盖漏选场景，停止在离线阶段。
 
-2026-12-24 [结果与指标](frame-pipeline-experiments.md#4k60-前包续传与槽复用)。用下一节相同的 production 和 unified-measure 副本，以下命令只重建隔离扩展并分析本机已有记录。
+2026-12-24 [结果与指标](frame-pipeline-experiments.md#4k60-前包续传与槽复用)。用下一节相同的 production 和 unified-measure 副本，复算使用隔离扩展及本机已有记录。
 
-~~~powershell
-node tools/midpoint-study/prepare-pressure.mjs
-node tools/midpoint-study/prepare-handoff.mjs
-node tools/midpoint-study/check-handoff.mjs
-node tools/midpoint-study/handoff.mjs pressure60-1-J pressure60-2-K pressure60-3-K pressure60-4-J
-$runs = 'handoff60-1-J','handoff60-2-T','handoff60-3-T','handoff60-4-J'
-node tools/midpoint-study/report.mjs @runs
-node tools/midpoint-study/pressure.mjs @runs
-node tools/midpoint-study/handoff.mjs @runs
-node tools/midpoint-study/replay-yield.mjs @runs
-node tools/midpoint-study/compare-spacing.mjs @runs
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
-仅需重采时运行 `pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name handoffNext -Order JTTJ -Sample 4K60FPS` 并改用对应目录。handoff.json 保存相邻包组包和发送与前包分块停顿的交集及提前复用时刻，yield.json 保存固定时间线下的 GPU 让行估算和待取帧观测。先生成 pressure.json 再运行 replay-yield。T 单独记录组包起点，计时将组包结束至 send 开始之间的处理分列。J 由发送结束倒扣两段用时估算组包起点，包含小量打头和计时误差。
+重采采用 J T T J 顺序及同一 4K60 样片。handoff.json 保存相邻包组包和发送与前包分块停顿的交集及提前复用时刻，yield.json 保存固定时间线下的 GPU 让行估算和待取帧观测。先生成 pressure.json 再运行 replay-yield。T 单独记录组包起点，计时将组包结束至 send 开始之间的处理分列。J 由发送结束倒扣两段用时估算组包起点，包含小量打头和计时误差。
 
 J/M/F/T 的 4K30 和 4K60 隔离检查通过，包括水位与截止、乱序完成、在 send 内改写已释放槽后的包内容、最新帧替换、接纳额度、seek、尺寸重配、断线及发送抛错。生产 check-frame-pipeline、check-mvp-policy、check-4k-readback 和 check-display-frames 及 J/K 的 check-pressure 均通过，覆盖慢写轨、回显额度及恢复。实播仅比较 4K60 的 J/T，四轮均恢复原画面，确认测试专用注册已清理。未分别实播 M/F，未测长时音画漂移或其他硬件。
 
@@ -874,19 +702,11 @@ J/M/F/T 的 4K30 和 4K60 隔离检查通过，包括水位与截止、乱序完
 
 在隔离副本回放 8 ms 封顶、第二槽短等与降低轮询频率。计入前移或后移的等待，使用相同源 PTS，比较任务数、发送时刻、积压风险和回包。只有存在实际优化空间且必须确认浏览器反馈时才交错实播，同时测量字节水位、Host 分块、源覆盖、读回、回包 P99、写轨和显示。仅模型指标下降、接纳或实显持续退化时不合入。确认过期、慢消费、seek、重配和断线后清理。
 
-2026-12-24 [实测结果](frame-pipeline-experiments.md#4k60-上行积压双槽排队和源覆盖)。J/K 各两轮，计时修改只在隔离副本中，未采用调度变更。用已构建的开发扩展和 prepare.mjs 生成的 production、unified-measure.mjs 与 display.mjs。以下命令复用 build/midpoint 中的本机样本，不启动浏览器。
+2026-12-24 [实测结果](frame-pipeline-experiments.md#4k60-上行积压双槽排队和源覆盖)。J/K 各两轮，计时修改只在隔离副本中，未采用调度变更。用已构建的开发扩展和 prepare.mjs 生成的 production、unified-measure.mjs 与 display.mjs。离线回放复用 build/midpoint 中的本机样本。
 
-~~~powershell
-node tools/midpoint-study/prepare-pressure.mjs
-node tools/midpoint-study/check-pressure.mjs
-node tools/midpoint-study/replay-pressure.mjs spacing60-1-U spacing60-2-S spacing60-3-S spacing60-4-U
-node tools/midpoint-study/pressure.mjs spacing60-1-U spacing60-2-S spacing60-3-S spacing60-4-U
-node tools/midpoint-study/report.mjs pressure60-1-J pressure60-2-K pressure60-3-K pressure60-4-J
-node tools/midpoint-study/pressure.mjs pressure60-1-J pressure60-2-K pressure60-3-K pressure60-4-J
-node tools/midpoint-study/compare-spacing.mjs pressure60-1-J pressure60-2-K pressure60-3-K pressure60-4-J
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
-如需新实播，先准备隔离副本，再用 `pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name pressureNext -Order JKKJ -Sample 4K60FPS`，最后三条命令的目录前缀相应替换。pressure-measure 只在测试进程启用 WEBVFG_UPLINK_TRACE_SOCKET_READS。pressure.json 分开保存全窗、局部窗口、逐帧和逐组记录，分位数组为 P50、P95、P99、最大值。旧记录没有采样的字节量和分块时间保持未知。pressure-replay.json 是定时器模型，第二槽短等模型为 pressure.json 中的 delay4。跨进程首块时间保留负值，首块可能在页面发送调用返回前完成。分块间隔只统计至少 2 ms 的项。源输出通知间隔与 Raster 重叠仅代表 GPU 进程线程上的时间相交。
+重采采用 J K K J 顺序及同一 4K60 样片。pressure-measure 只在测试进程启用 WEBVFG_UPLINK_TRACE_SOCKET_READS。pressure.json 分开保存全窗、局部窗口、逐帧和逐组记录，分位数组为 P50、P95、P99、最大值。旧记录没有采样的字节量和分块时间保持未知。pressure-replay.json 是定时器模型，第二槽短等模型为 pressure.json 中的 delay4。跨进程首块时间保留负值，首块可能在页面发送调用返回前完成。分块间隔只统计至少 2 ms 的项。源输出通知间隔与 Raster 重叠仅代表 GPU 进程线程上的时间相交。
 
 隔离检查覆盖 4K30/60 水位、ACK 提前唤醒、等待截止、乱序读回、跳转及断线。另执行生产帧流水线、源策略、读回与显示映射回归。未增加新的驻留队列或扩展权限，未更改正式注册。未测其他设备、长时播放或实际硬件解码引擎忙闲。
 
@@ -898,19 +718,11 @@ node tools/midpoint-study/compare-spacing.mjs pressure60-1-J pressure60-2-K pres
 
 2026-12-24 [实测与取舍](frame-pipeline-experiments.md#4k60-提前写轨与缺口平滑)。四轮隔离实播采用 U S S U，合入后 U 指新生产版。prepare-spacing 从当前构建还原 N（本次原 U）与仅提前的 early，均位于 build/midpoint。N 与实播对照的脚本哈希一致，新生产脚本及开发构建与实播 S 一致。两端均为 VFGA 单路生成轨，无需历史 Host。新采集使用新报告前缀和 N U U N 顺序。
 
-~~~powershell
-cmake --preset windows-dev
-cmake --build --preset windows-release
-node tools/midpoint-study/prepare.mjs
-node tools/midpoint-study/prepare-spacing.mjs
-node tools/midpoint-study/replay-spacing.mjs merged60-2-P merged60-3-P paced60-2-D paced60-5-D paced30-2-D quick1080-1-U
-node tools/midpoint-study/report.mjs spacing60-1-U spacing60-2-S spacing60-3-S spacing60-4-U
-node tools/midpoint-study/compare-spacing.mjs spacing60-1-U spacing60-2-S spacing60-3-S spacing60-4-U
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
-上述回放及报告需要本机留存的原始记录。只在需要重新实播时运行 `pwsh -NoProfile -File tools/midpoint-study/live.ps1 -Name newSpacing -Order NUUN -Sample 4K60FPS`，再将报告命令的目录参数改成对应四轮。stages.json 保存逐组时序、最慢 1% 的回包及插帧就绪明细、写入间隔和重叠估算，display.json 保留回调与独立显示证据，分位数组依次是 P50、P95、P99、最大值。compare-spacing 只比较共同样本，列出 P50、P95、P99。固定 PTS 窗口用 missedGroups，快照差 skipped 另含窗口外的样本。
+离线回放需要留存的原始记录。重采采用 N U U N 顺序及同一 4K60 样片。stages.json 保存逐组时序、最慢 1% 的回包及插帧就绪明细、写入间隔和重叠估算，display.json 保留回调与独立显示证据，分位数组依次是 P50、P95、P99、最大值。compare-spacing 只比较共同样本，列出 P50、P95、P99。固定 PTS 窗口用 missedGroups，快照差 skipped 另含窗口外的样本。
 
-构建与上述历史回放通过。另用此次四轮记录复跑离线调度器，固定到包和解码输出时，提前加平滑的写入间隔 P95 均下降。通过 check-mvp-policy、check-frame-pipeline、check-display-frames、check-4k-readback、midpoint-study/check 和 check-clock。新增 4K60 首次预热、逐步提前、单组上限、原截止前迟到插帧仍写出、下一张目标预留、重置清理、显示 P99 与双平面时间戳检查。30 分钟虚拟时钟为 1080p60，未测真实长时漂移或其他驱动。
+构建与历史回放通过。另用此次四轮记录复跑离线调度器，固定到包和解码输出时，提前加平滑的写入间隔 P95 均下降。通过 check-mvp-policy、check-frame-pipeline、check-display-frames、check-4k-readback、生成轨调度和虚拟时钟检查。新增 4K60 首次预热、逐步提前、单组上限、原截止前迟到插帧仍写出、下一张目标预留、重置清理、显示 P99 与双平面时间戳检查。30 分钟虚拟时钟为 1080p60，未测真实长时漂移或其他驱动。
 
 ### 解码完成时间与读回竞争
 
@@ -934,22 +746,11 @@ node tools/check-native-colors.mjs build/midpoint/verify-generated $ffmpeg --mid
 node tools/check-frame-input.mjs
 node tools/check-4k-readback.mjs
 node tools/check-display-frames.mjs
-node tools/midpoint-study/prepare.mjs
-node tools/midpoint-study/check.mjs
 ~~~
 
 按需实播时使用新的目录前缀。A 禁用生成轨请求，P 使用开发构建的完整选择逻辑。B 至 E 来自历史基线和隔离注入。运行报告复算只读取本地记录，不启动 Chrome。
 
-~~~powershell
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 verify60 ADEEDA 4K60FPS
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 verify30 ADDA 4K30FPS
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 verifySmall ADDA direct-ws-1440p30
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 verifyMerged APPA 4K60FPS
-node tools/midpoint-study/report.mjs verifyMerged-1-A verifyMerged-2-P verifyMerged-3-P verifyMerged-4-A
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 verifyReset P -Recovery
-node tools/midpoint-study/fixtures.mjs
-pwsh -NoProfile -File tools/midpoint-study/live.ps1 verifyColors P -Compatibility
-~~~
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 ## 直收后的接纳与回包长尾
 
@@ -1044,7 +845,7 @@ node tools/summarize-uplink.mjs build/direct-2 build/direct-1
 
 2026-12-24 [对照结果](frame-pipeline-experiments.md#4k60-同步-nvenc-与下一组-cuda-重叠)未达到合入条件。按[60 FPS 回放方法](#复现-60-fps-离线回放)在本机 build/host60 复测，A 使用 U 目录中的 4K Low，B 使用 O 的独立 Host 和 Worker，分别用各自的开发侧车文件。正常节奏用 tools/measure-frame-stages.mjs 和 9 ms 最短追帧间隔。scene.nv12 为 [75,77) 秒，noA/noB 两批 ABBA、BAAB 各轮 960 组。light.nv12 为 [5,7) 秒，lightA/lightB 按 ABBA 各轮 720 组。突发轮 boA/boB 使用 scene.nv12，BAAB 各轮 600 组。用隔离副本 overlap/tools/measure-frame-stages.mjs，每个偶数下标按起点加下标乘源周期发送，下一张仅等额度，PTS 仍相隔 1/60 秒。overlap/src 保留试验源码，overstages 为计时构建。ov.cjs、combine.cjs 可按目录名用加号合并各轮 summary.json 和 stages.csv。previousLockMs 是前组锁流返回时刻减本组上传开始时刻的正部，previousFenceMs 是写输出表面前等候的墙钟。
 
-另跑 pixSync、pixOverlap 成对突发和 pixStagedO 暂存上传，每轮 120 组，前 32 张插帧的 398131200 字节经 FFmpeg 解码与各自编码前相同且跨版本逐帧哈希一致。隔离 Host 通过 check-frame-input.mjs、check-worker-session.mjs 的合成及双分辨率样片回归，含分片、ACK、空组、断点、IDR、前后 seek、排队重配、暂停下行 750 ms、任一路断开与重启。tools/midpoint-study/check-reference-pixels.mjs 的 4K 短缺口参考、连续重置和从各 IDR 重新解码通过。未注入驱动挂死，未测试 Chrome 读回竞争、实显、音画同步或页面原视频恢复。
+另跑 pixSync、pixOverlap 成对突发和 pixStagedO 暂存上传，每轮 120 组，前 32 张插帧的 398131200 字节经 FFmpeg 解码与各自编码前相同且跨版本逐帧哈希一致。隔离 Host 通过 check-frame-input.mjs、check-worker-session.mjs 的合成及双分辨率样片回归，含分片、ACK、空组、断点、IDR、前后 seek、排队重配、暂停下行 750 ms、任一路断开与重启。4K 短缺口像素检查的参考延续、连续重置和从各 IDR 重新解码通过。未注入驱动挂死，未测试 Chrome 读回竞争、实显、音画同步或页面原视频恢复。
 
 ## 4K60 Worker 耗时对照
 
@@ -1134,7 +935,7 @@ Remove-Item Env:WEBVFG_REPLAY_MEMORY,Env:WEBVFG_REPLAY_REUSE_INPUT
 pwsh -NoProfile -File tools/package-windows.ps1 -Build "$report/package" -Output "$report/release"
 ```
 
-跨版本复测用各自匹配的 Host 和 Worker，交错顺序、时钟、样本与比较阈值见[本次 A/B](frame-pipeline-experiments.md#cuda-单一生产后端)。保留旧报告时，可用 `node tools/compare-backend-pixels.mjs BASELINE_DIR CUDA_DIR OUTPUT.json` 对比原帧和插帧。旧 CUDA 的 `pixels.hashes` 还需逐张相等。TCP 诊断使用匹配的 Node SDK 和 `replay-tcp` 目标，组数取 12 的倍数，保证末尾 Host 诊断批完整。
+跨版本复测用各自匹配的 Host 和 Worker，交错顺序、时钟、样本与比较阈值见[本次 A/B](frame-pipeline-experiments.md#cuda-单一生产后端)。旧双帧报告的原帧和插帧对照命令见[归档复现](#历史实验复现)。旧 CUDA 的 `pixels.hashes` 还需逐张相等。TCP 诊断使用匹配的 Node SDK 和 `replay-tcp` 目标，组数取 12 的倍数，保证末尾 Host 诊断批完整。
 
 ### 2026-12-21 生产切换结果
 
@@ -1271,29 +1072,9 @@ Copy-Item -Path "$study/nvrtc-12.8.93/nvidia/cuda_nvrtc/bin/*.dll" -Destination 
 Copy-Item -LiteralPath "$study/cuda-worker/Release/webvfg-windows-boost.dll" -Destination "$ab/cuda/$releaseDir"
 ```
 
-把两套 Release 构建放入对应隔离目录后执行下列命令。`$ffmpeg` 指向与首轮相同的 FFmpeg，报告使用新目录。
+原试验将两套 Release 构建放入对应隔离目录，复用同版本 FFmpeg 并为每轮使用新报告目录。
 
-```powershell
-$ffmpeg = 'ffmpeg.exe'
-foreach ($height in 1440,2160) {
-    foreach ($backend in 'd3d11','cuda') {
-        $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
-        node tools/measure-frame-stages.mjs $benchHost "$study/${height}p.nv12" "$ab/pixels-$backend-$height" $height 60 $ffmpeg
-    }
-    node tools/compare-backend-pixels.mjs "$ab/pixels-d3d11-$height" "$ab/pixels-cuda-$height" "$ab/compare-$height.json"
-    $trial = 0
-    foreach ($backend in 'd3d11','cuda','cuda','d3d11') {
-        $trial++
-        $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
-        node tools/measure-frame-stages.mjs $benchHost "$study/${height}p.nv12" "$ab/perf-$height-$trial-$backend" $height 360
-    }
-}
-foreach ($backend in 'd3d11','cuda') {
-    $benchHost = "$ab/$backend/build/native-player/Release/webvfg-native-host.exe"
-    node tools/check-native-colors.mjs "$ab/colors-$backend" $ffmpeg $benchHost
-    node tools/check-worker-session.mjs $benchHost
-}
-```
+历史命令和依赖见[归档复现](#历史实验复现)。
 
 ### 实验 Worker 实际结果
 
@@ -1490,11 +1271,11 @@ node tools/summarize-uplink.mjs build/mvp-1080p30
 
 也可传入 YouTube `watch` URL。默认锁定 1440p，`WEBVFG_BENCH_HEIGHT` 可设为 720、1080、1440 或 2160。60 FPS 源在命令的输出目录后追加参数 `60`。测量前验证源帧率，在独立测试配置中授予站点回环权限。本地生产链路可设置 `WEBVFG_BENCH_STRICT_CSP=1`。[独立 4K30 原样回送基准](#4k30-原样回送基准)
 
-A/B 各组使用新报告目录，交替运行并保持源轨、媒体区间、分辨率、源帧率、Chrome、驱动、GPU 和显示刷新率一致。比较上游改动时固定 MSE 播放预留。按源 PTS 对齐各组，区分冷启动、稳态和重配。记录源 PTS 覆盖率、接纳率、最长连续漏帧、各段 P50/P95/P99、队列组数和字节峰值、最老帧龄、MSE `waiting`、音画偏差及 PresentMon 实显帧间隔。端到端延迟按帧计算，页面帧回调、`updateend` 和 Windows 实显分别报告。基准报告单列槽内等待、码流回收和交付、fMP4 封装排队及耗时。[视频统计口径](web-vfg-design.md#视频统计) · [浏览器基准脚本](../tools/measure-uplink.mjs) · [汇总脚本](../tools/summarize-uplink.mjs)
+A/B 各组使用新报告目录，交替运行并保持源轨、媒体区间、分辨率、源帧率、Chrome、驱动、GPU 和显示刷新率一致。比较上游改动时固定回显调度参数。按源 PTS 对齐各组，区分冷启动、稳态和重配。记录源 PTS 覆盖率、接纳率、最长连续漏帧、各段 P50/P95/P99、队列组数和字节峰值、最老帧龄、插帧超时、音画偏差及 PresentMon 实显帧间隔。端到端延迟按帧计算，写轨、页面帧回调和 Windows 实显分别报告。[视频统计口径](web-vfg-design.md#视频统计) · [浏览器基准脚本](../tools/measure-uplink.mjs) · [汇总脚本](../tools/summarize-uplink.mjs)
 
 普通测量按组校验 NV12、I420 或 RGBA 的上行字节数，NV12 像素校验与采样仍要求全程 NV12。汇总的 `stageFps` 使用整段墙钟窗口，`inputFormats` 和 `outputFps` 使用固定源 PTS 区间。后者只比较两端时间齐全的同一批回包，旧报告缺字段时显示空值。详情见[分段诊断](frame-pipeline.md#分段诊断)。
 
-先用低开销计时测量，再单独做深度追踪和像素校验。设置 `WEBVFG_MSE_TRACE=1` 记录 Chrome 媒体追踪。汇总按 HEVC 时间戳及显示提交匹配源帧、回包、MSE 追加、`waiting` 与 PresentMon 实显。逐帧归因只使用可靠匹配的帧。
+Host/Worker 离线分段使用 `measure-frame-stages.mjs`，见[60 FPS 离线回放](#复现-60-fps-离线回放)。先用低开销计时测量，再单独做深度追踪和像素校验。设置 `WEBVFG_MSE_TRACE=1` 记录 Chrome 媒体追踪。逐帧归因只使用可靠匹配的帧。
 
 源码构建还可用 `WEBVFG_UPLINK_VERIFY_PIXELS=1` 单独核对 NV12 上行与无损 HEVC 编解码的像素字节。校验时会读回编码输入纹理，耗时不计入性能基准。
 
@@ -1502,27 +1283,25 @@ A/B 各组使用新报告目录，交替运行并保持源轨、媒体区间、�
 
 ## 4K30 原样回送基准
 
-脚本在独立 Chrome 配置预授予本机测试页回环权限。测试页的 CSP 拒绝网页 Worker、iframe 和 WebSocket，ISOLATED 内容脚本使用双 WebSocket 连接回送 Host。测试 Host 校验 Origin 和两张票据，收齐后发送 `accepted` 并原样回送源帧包。视频模式以 `MediaStreamTrackGenerator` 回显，统计 Chrome 帧回调。VFG、HEVC 和 MSE 另用正式链路验证。
+旧基准用独立 Host 原样回送 4K30 NV12 包，测量双向持续吞吐、突发容量及逐包时延。[实测结果](frame-pipeline-experiments.md#4k30-扩展回送基准) · [归档复现](#历史实验复现)
 
-用 Node.js 22+ 和原版 Chrome 运行。`webvfg-frame-echo` 是需显式构建的开发目标，发布构建只使用生产 Host。每轮使用一个新报告目录。`upload-capacity`、`download-capacity` 和 `duplex-capacity` 测有界饱和容量，`upload`、`download` 和 `duplex` 按 30 FPS 发包，`verify` 逐字节核对回包。`video` 测样片媒体时间 5–17 秒，可在样片参数后传入旧版 `frame-player.js` 进行 A/B。数据和逐帧时间写入每轮的 `report.json`。
+## 历史实验复现
 
-测试 Host 默认使用系统下行发送缓冲，上行接收缓冲为 4 MiB。`WEBVFG_ECHO_SEND_BUFFER=8388608` 可复现旧基线。原始回显默认预留 125 ms，`WEBVFG_ECHO_PRESENT_DELAY_MS=0` 可对照立即回显。`WEBVFG_ECHO_MESSAGE_BYTES=4194304` 将一个原包分成最多 4 MiB 的下行消息。`WEBVFG_ECHO_FRAGMENT_BYTES=131072` 仅改变 WebSocket 协议分片。整帧回送时可用 `WEBVFG_ECHO_TRACE=1` 记录 Chrome NetLog 和 Host 逐帧计时，再运行 `node tools/analyze-frame-echo.mjs <报告目录>` 对齐两端。
-
-以每帧 12,441,600 像素字节的 4K30 NV12 流量核对两方向各 373.248 MB/s，按相同源 PTS 窗口记录收帧、回显、连续漏帧和回调间隔。长尾对照另记 `send()`、Chrome socket 写入、Host 首字节和收齐、排队、写出及页面收包。使用无追踪轮评估吞吐，独立追踪轮定位等待。改测试链路时按范围检查原样字节、帧序、额度及慢消费者、seek、重配和断线的资源清理。启用下行切分时校验按序拼回整帧后才归还额度，停止时释放未完成的拼装和定时回显。
+压缩源硬解、页面调度、720p MSE 缺口回放、旧后端像素对照、生成轨隔离试验、HTTP POST 上行和原样回送的工具及原始命令均保存在 Git 提交 `d757d0e50c08a4d5ebb4ad8a8d61dd2f93c91be7`。用独立工作树复现，构建与报告都写在该工作树下。
 
 ```powershell
-cmake --preset windows-dev
-cmake --build --preset windows-release --target webvfg-frame-echo
-node tools/measure-frame-echo.mjs verify build/echo-verify
-node tools/measure-frame-echo.mjs download build/echo-download
-node tools/measure-frame-echo.mjs duplex build/echo-duplex
-$env:WEBVFG_ECHO_HEADED = '1'
-node tools/measure-frame-echo.mjs video build/echo-video D:\videos\sample-4k30-bt709.mp4
+git worktree add --detach ../web-vfg-experiments d757d0e50c08a4d5ebb4ad8a8d61dd2f93c91be7
 ```
 
-[回送基准历史结果](frame-pipeline-experiments.md#4k30-扩展回送基准)
+在该工作树查看 `docs/verification.md` 和 `docs/frame-pipeline-experiments.md` 的对应章节。部分隔离构建另需 Git 对象 `264b902`。样片、SDK 缓存和原始报告位于各次实验所列的本机 `build` 路径，按章节准备。
 
 ## 历史功能验证记录
+
+### 实验工具清理复核
+
+扩展和现存工具的 JavaScript 语法检查、两项 CI Node 回归、生成轨调度、30 分钟虚拟时钟、4K 读回、显示映射及原生分片检查通过。独立 Release Host 通过 1440p 和 4K 会话的前后 seek、排队重配、暂停下行和单路断开后重启。4K 短缺口两组各 9 张生成帧，编码前后及从每个 IDR 重启解码均逐字节一致。
+
+`windows-dev` 配置和 `windows-release` 构建通过。从空目录构建的 0.7.2 离线 ZIP 通过版本、运行时、内容和 SHA-256 校验。未运行远程标签流水线或重新采集 Chrome 实播。
 
 ### 720p 分段统计与孤立漏帧
 

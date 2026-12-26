@@ -3,8 +3,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { setImmediate as drain } from 'node:timers/promises';
 
-const source = readFileSync(new URL('output.js', import.meta.url), 'utf8');
-const frames = [], decoders = [], writes = [], credits = [], errors = [];
+const frames = [], decoders = [], writes = [];
 let now = 0;
 class Frame {
   constructor(_, { timestamp }) { this.timestamp = timestamp; frames.push(this); }
@@ -25,136 +24,20 @@ class Track {
   }) };
   stop() { this.stopped = true; }
 }
-const start = runInNewContext(source + '\nmidpointOutput', {
-  performance: { now: () => now }, frameGroupLimit: 8, VideoFrame: Frame, VideoDecoder: Decoder,
-  EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
-  MediaStreamTrackGenerator: Track, MediaStream: class {}, setTimeout, clearTimeout
-});
+
 const video = { requestVideoFrameCallback() {}, cancelVideoFrameCallback() {}, async play() {},
   getVideoPlaybackQuality: () => ({}), pause() {} };
-const session = start(video, { mime: 'video/mp4; codecs="hvc1.1.6.L156.90"' }, () => {},
-  e => { errors.push(e); session.dispose(); }, () => {}, g => credits.push(g));
-function append(tick, pts, pair = false) {
-  const original = { frame: new Frame(null, { timestamp: pts * 1000 }), close() { this.frame.close(); } };
-  const entries = pair ? [{ tick, pts: pts - 16, duration: 1500 }] : [];
-  entries.push({ tick: tick + entries.length * 1500, pts, duration: 1500 });
-  session.append(new Uint8Array([0, 0, 1, 64]), entries, original, { pts, now: now - 125 });
-}
-append(0, 100);
-append(1500, 133, true);
-assert.equal(session.pendingFragments, 2);
-assert.equal(writes.length, 1);
-assert.equal(decoders[0].chunk.timestamp, 117000);
-session.reset();
-assert.equal(session.pendingFragments, 0);
-assert.equal(decoders[0].state, 'closed');
-const stale = new Frame(null, decoders[0].chunk);
-decoders[0].output(stale);
-assert.ok(stale.closed);
-append(4500, 200);
-writes[0].resolve();
-await drain();
-assert.equal(credits.length, 0);
-assert.equal(writes[1].frame.timestamp, 200000);
-writes[1].resolve();
-await drain();
-assert.equal(credits.length, 1);
-// Late decode drops the midpoint only. The second entry still owns the credit.
-now += 50;
-append(6000, 233, true);
-assert.equal(session.quality().missed, 1);
-decoders[1].output(new Frame(null, decoders[1].chunk));
-assert.equal(writes[2].frame.timestamp, 233000);
-writes[2].reject(Error('simulated failure'));
-await drain();
-assert.equal(errors[0].message, 'simulated failure');
-assert.equal(credits.length, 1);
-assert.equal(session.quality().held, 0);
-assert.ok(frames.every(frame => frame.closed));
-assert.equal(video.srcObject, null);
-console.log('Midpoint reset, stale decoder/write, late frame, credit and write failure checks passed.');
 
-// Replay the cold-start race without a wall clock. The first HEVC reply
-// already arrived 42 ms after its due time. Its decoder callback needs 23 ms.
 const timers = new Map();
-const candidate = runInNewContext(source.replace('const adaptive = false;', 'const adaptive = true;') + '\nmidpointOutput', {
-  performance: { now: () => now }, frameGroupLimit: 8, VideoFrame: Frame, VideoDecoder: Decoder,
-  EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
-  MediaStreamTrackGenerator: Track, MediaStream: class {},
-  setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
-  clearTimeout(fn) { timers.delete(fn); }
-});
+
 function advance(ms) {
   now += ms;
   for (const [fn, time] of timers) if (time <= now) { timers.delete(fn); fn(); }
 }
-const presented = [];
-const track = candidate({ ...video, requestVideoFrameCallback(fn) { this.next = fn; video.next = fn; } },
-  { mime: 'video/mp4; codecs="hvc1.1.6.L156.90"' }, (_, __, entry) => presented.push(entry),
-  assert.fail, () => {}, () => {});
-const push = (tick, pts, pair, bridged = false) => {
-  const entries = pair ? [{ pts: pts - 16, tick, duration: 1500 }] : [];
-  entries.push({ pts, tick: tick + entries.length * 1500, duration: 1500 });
-  const frame = new Frame(null, { timestamp: pts * 1000 });
-  track.append(new Uint8Array([0,0,1,64]), entries, { frame, close: () => frame.close() }, { now, pts, bridged });
-};
-async function finishWrite() { writes.at(-1).resolve(); await drain(); }
-now = 0;
-push(0, 0, false);
-advance(125);
-await finishWrite();
-advance(58);
-push(1500, 32, true);
-advance(23);
-const decoder = decoders.at(-1);
-decoder.output(new Frame(null, decoder.chunk));
-assert.equal(writes.at(-1).frame.timestamp, 16000);
-assert.equal(track.quality().missed, 0);
-await finishWrite();
-advance(5);
-assert.equal(writes.at(-1).frame.timestamp, 16000);
-advance(5);
-await finishWrite();
-assert.equal(writes.at(-1).frame.timestamp, 32000);
-video.next(now, { mediaTime: .032 });
-video.next(now, { mediaTime: .032 });
-assert.equal(track.quality().repeats, 1);
-assert.equal(presented.length, 1);
-push(4500, 64, true);
-advance(13);
-assert.equal(track.quality().missed, 1);
-decoder.output(new Frame(null, decoder.chunk));
-await finishWrite();
-track.reset();
-video.next(now, { mediaTime: .064 });
-assert.equal(track.quality().staleCallbacks, 1);
-assert.equal(presented.length, 1);
-assert.equal(track.quality().targetLeadMs, 125);
-// All entries carry 1500 ticks. Neither a discontinuity nor a bridged pair
-// should switch a fast stream to the 10 ms low-rate catch-up floor.
-push(0, 0, false);
-advance(190);
-await finishWrite();
-push(1500, 32, false);
-advance(5);
-assert.equal(writes.at(-1).frame.timestamp, 32000);
-await finishWrite();
-push(3000, 64, true, true);
-const next = decoders.at(-1);
-next.output(new Frame(null, next.chunk));
-advance(5);
-assert.equal(writes.at(-1).frame.timestamp, 48000);
-await finishWrite();
-advance(5);
-assert.equal(writes.at(-1).frame.timestamp, 64000);
-await finishWrite();
-track.dispose();
-assert.equal(timers.size, 0);
-assert.ok(frames.every(frame => frame.closed));
-console.log('Adaptive first decode, timeout, duplicate, stale callback and cleanup passed.');
 
-// Exercise the actual generated capture function with the timing mismatch
-// observed in phase60. The live candidate did not encounter it on every run.
+async function finishWrite() { writes.at(-1).resolve(); await drain(); }
+
+// A decoded frame can report a newer timestamp than its frame callback.
 const player = readFileSync('chrome-extension/frame-player.js', 'utf8');
 const captureFunction = player.slice(player.indexOf('    function captureSource('), player.indexOf('    // A full window'));
 const submitted = [], failures = [];
@@ -184,9 +67,8 @@ console.log('Backing frame timestamp, stale image and large clock discontinuity 
 
 // Run the integrated scheduler with a deterministic clock. A decoder that
 // completes after the original was written must still affect the next budget.
-const integrated = readFileSync('chrome-extension/frame-player.js', 'utf8');
-const schedule = runInNewContext(integrated.slice(integrated.indexOf('  function midpointOutput('),
-  integrated.indexOf('  function start(video, connection)')) + '\nmidpointOutput', {
+const schedule = runInNewContext(player.slice(player.indexOf('  function midpointOutput('),
+  player.indexOf('  function start(video, connection)')) + '\nmidpointOutput', {
   performance: { now: () => now }, frameGroupLimit: 8, VideoFrame: Frame, VideoDecoder: Decoder,
   EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
   MediaStreamTrackGenerator: Track, MediaStream: class {},
@@ -247,8 +129,8 @@ for (const late of [false, true]) {
 }
 console.log('Integrated warmup, ready P95, late decoder sample, slew, credit and reset passed.');
 
-const pair = runInNewContext(integrated.slice(integrated.indexOf('  function framePairing('),
-  integrated.indexOf('  function midpointOutput(')) + '\nframePairing()', { i420InputFlag: 8 });
+const pair = runInNewContext(player.slice(player.indexOf('  function framePairing('),
+  player.indexOf('  function midpointOutput(')) + '\nframePairing()', { i420InputFlag: 8 });
 const period = 1000 / 60;
 function leadFor(distance, interval = period, width = 3840, previous = { pts: 0, presented: 1, run: 0 }) {
   const input = { pts: distance * interval, presented: distance + 1 };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fixture, flush, startPage } from '../frame-player-fixture.mjs';
+import { fixture, flush, startPage } from './frame-player-fixture.mjs';
 const player = readFileSync('chrome-extension/frame-player.js', 'utf8');
 assert.doesNotMatch(player, /new MediaSource|function mseOutput|useCompleteOutput/);
 const limits = { longSide: 3840, shortSide: 2160, frameRate: 60 };

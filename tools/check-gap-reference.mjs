@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import {fixture,flush,startPage} from '../frame-player-fixture.mjs';
+import {fixture,flush,startPage} from './frame-player-fixture.mjs';
 const width=3840,height=2160,period=1000/60;
 const read=file=>readFileSync(file,'utf8');
 const player=read('chrome-extension/frame-player.js');

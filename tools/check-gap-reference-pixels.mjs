@@ -3,10 +3,9 @@ import {spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
-import {nativeFixture} from '../native-host-fixture.mjs';
-const root='build/midpoint/reference/', dir=resolve(root,'pixels-'+Date.now());
-mkdirSync(dir);
-const ffmpeg='build/sdk-cache/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v7.1.exe';
+import {nativeFixture} from './native-host-fixture.mjs';
+const [hostPath='build/native-player/Release/webvfg-native-host.exe', sample='build/4K60FPS.mp4', ffmpeg='ffmpeg'] = process.argv.slice(2);
+const dir=resolve('build','gap-reference-pixels-'+Date.now());
 const width=3840,height=2160,bytes=width*height*1.5;
 function run(args,count) {
   const child=spawnSync(ffmpeg,['-hide_banner','-loglevel','error',...args,'-pix_fmt','nv12','-f','rawvideo','-'],
@@ -15,7 +14,8 @@ function run(args,count) {
   assert.equal(child.stdout.length,bytes*count);
   return child.stdout;
 }
-const source=run(['-ss','10','-i','build/4K60FPS.mp4','-frames:v','21'],21);
+const source=run(['-ss','10','-i',sample,'-frames:v','21'],21);
+mkdirSync(dir);
 const event=(s,k)=>once(s,k,{signal:AbortSignal.timeout(20000)});
 const types=data=>{
   const list=[];
@@ -25,7 +25,7 @@ const types=data=>{
 async function test(mode) {
   const out=resolve(dir,mode+'.nv12');
   const {host,closed,rpc,socket}=await nativeFixture({WEBVFG_HEVC_REFERENCE:out,WEBVFG_TEST_UPLOAD:'registered'},
-    resolve(process.argv[2]??(root+'build/native-player/Release/webvfg-native-host.exe')));
+    resolve(hostPath));
   let up,down;
   const frames=[],records=[];
   try {

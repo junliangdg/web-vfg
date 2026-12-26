@@ -30,14 +30,7 @@ Windows x64、Chrome 159.0.8154.113 独立无头配置、Node 24.19.0、Release�
 
 仅验证同机回环、跨端口、严格 CSP 下的合成上传。未测真实网站的 HTTPS 至回环权限、取帧重叠、掩码的独立开销、生产授权、重排、额度归还及实显。保留现行 WebSocket 上行。
 
-原始结果在 `build/post-uplink-direct/array-abba`、`build/post-uplink-direct/header-ack-smoke`。在仓库根目录运行下列命令，用新的结果目录复跑。
-
-```powershell
-cmake -S tools/post-uplink-study -B build/post-uplink-direct
-cmake --build build/post-uplink-direct --config Release
-node tools/post-uplink-study/measure.mjs build/post-uplink-direct/Release/webvfg-post-uplink.exe build/post-uplink-direct/replay 6 abba post
-node tools/post-uplink-study/measure.mjs build/post-uplink-direct/Release/webvfg-post-uplink.exe build/post-uplink-direct/replay-204 4 smoke post204
-```
+原始结果在 `build/post-uplink-direct/array-abba`、`build/post-uplink-direct/header-ack-smoke`。独立构建与采集命令见[归档复现](verification.md#历史实验复现)。
 
 ## 4K60 周期关键帧间隔
 
@@ -847,7 +840,7 @@ C 两轮下行各取最慢 5 组，9 组主要耗在 Host 开始发送到 Chrome
 
 ## 仅回传插帧与生成轨回显
 
-2026-12-23，基于 `264b902` 隔离构建。A 是双帧无损 HEVC 和 MSE，B 只编码插帧，Chrome 保留原始 VideoFrame，VideoDecoder 硬解插帧，MediaStreamTrackGenerator 交替写轨。两端继续使用 VideoFrame 双槽、双连接、共享槽直收与注册上传。仅保留[实验工具](../tools/midpoint-study)，生产未切换。[复测步骤](verification.md#仅回传插帧的隔离验收)
+2026-12-23，基于 `264b902` 隔离构建。A 是双帧无损 HEVC 和 MSE，B 只编码插帧，Chrome 保留原始 VideoFrame，VideoDecoder 硬解插帧，MediaStreamTrackGenerator 交替写轨。两端继续使用 VideoFrame 双槽、双连接、共享槽直收与注册上传。本轮未切换生产。[归档复现](verification.md#历史实验复现)
 
 ### Host 回放
 
@@ -2415,7 +2408,7 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 关闭两侧网络追踪后重跑默认直连：取帧→Host P95/P99 为 27.4/46.7 ms，接纳 240/240，源帧与扩展队列零丢帧，回显丢 1 帧，无 `waiting`。PresentMon 实显 59.955 FPS，每个完整秒桶 60 帧，最长间隔 30.0 ms；平均接近 60 FPS，但不是严格均匀的 16.67 ms 帧间隔。
 
-`WEBVFG_UPLINK_NETLOG=1` 同时开启两侧追踪；`node tools/analyze-uplink-netlog.mjs <报告目录>` 输出逐帧对齐。实验直连用 `WEBVFG_UPLINK_DEFER_SEND=1`，仅改基准目录内扩展副本。NetLog 仅作本地诊断，直接分享原始日志前应移除会话地址与普通网页请求。汇总见 `build/youtube-2k30-netlog-summary.json`。
+`WEBVFG_UPLINK_NETLOG=1` 同时开启两侧追踪；`node tools/analyze-uplink-netlog.mjs <报告目录>` 输出逐帧对齐。推迟发送的对照只改了实验扩展副本，复现使用[历史提交](verification.md#历史实验复现)。NetLog 仅作本地诊断，直接分享原始日志前应移除会话地址与普通网页请求。汇总见 `build/youtube-2k30-netlog-summary.json`。
 
 ### Mojo 续写排队与读回避让
 
@@ -2436,7 +2429,7 @@ Host 分块追踪覆盖 240 帧：除 1 帧外，Host 在页面调用 `send()` �
 
 六轮均接纳 240/240，源帧与队列无丢帧，MSE 无 `waiting`。避让版每个完整秒均 60 实显帧；实显间隔仍不均匀。取帧→Host 的三轮 P99 中位数从 40.8 降到 34.2 ms，但 P95 中位数从 23.2 增到 28.2 ms，且 P99 并非逐轮改善。此改动以小范围平均延迟成本换取尾部稳定，不提升已接近上限的平均 FPS。
 
-用 `WEBVFG_UPLINK_CHROME_TRACE=1` 记录 Chrome 线程、NetLog 和 Host 分块，另设 `WEBVFG_UPLINK_TRACE_TASK_FLOW=1` 采集任务流；先生成 `alignment.json`，再用 `node tools/analyze-uplink-chrome.mjs <报告目录>` 输出线程对齐。A/B 仅在基准副本通过 `WEBVFG_UPLINK_UNGUARDED_READBACK=1` 关闭避让。逐帧报告位于 `build/youtube-2k30-mojo-*/thread-alignment.json`，实播对照汇总为 `build/youtube-2k30-mojo-ab-summary.json`。
+用 `WEBVFG_UPLINK_CHROME_TRACE=1` 记录 Chrome 线程、NetLog 和 Host 分块，另设 `WEBVFG_UPLINK_TRACE_TASK_FLOW=1` 采集任务流；先生成 `alignment.json`，再用 `node tools/analyze-uplink-chrome.mjs <报告目录>` 输出线程对齐。A/B 仅在实验扩展副本关闭避让，复现使用[历史提交](verification.md#历史实验复现)。逐帧报告位于 `build/youtube-2k30-mojo-*/thread-alignment.json`，实播对照汇总为 `build/youtube-2k30-mojo-ab-summary.json`。
 
 ### 早期严格 CSP 实播对照
 
