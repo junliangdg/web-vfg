@@ -44,16 +44,16 @@
     "message": "The media loading mode changed."
   },
   "corsNeedsCdnPermission": {
-    "message": "Access to this video’s CDN is required. The original video keeps playing."
+    "message": "Access to this video’s CDN is required."
   },
   "corsPatchFailed": {
-    "message": "Could not add CORS headers for this video. The original video keeps playing."
+    "message": "Could not add CORS headers for this video."
   },
   "corsPatchTesting": {
     "message": "CORS headers were added. Testing frame access…"
   },
   "corsPermissionsMissing": {
-    "message": "Chrome has not granted access to the player and video CDN. The original video keeps playing."
+    "message": "Chrome has not granted access to the player and video CDN."
   },
   "corsPlayManually": {
     "message": "Press play on the original player."
@@ -65,7 +65,7 @@
     "message": "The original playback mode was restored."
   },
   "corsProbesFailed": {
-    "message": "Neither anonymous nor credentialed CORS testing returned readable frames. The original player keeps playing."
+    "message": "The CORS test did not return readable frames. The original player keeps playing."
   },
   "corsReloadFailed": {
     "message": "Could not reload the original player with CORS or restore its playback position."
@@ -80,7 +80,7 @@
     "message": "Could not restore the playback position."
   },
   "corsRuleFailed": {
-    "message": "Chrome could not create an exact media rule. The original video keeps playing."
+    "message": "Chrome could not create an exact media rule."
   },
   "corsSourceCannotReload": {
     "message": "Chrome blocked access to this player’s stream, and it cannot be reloaded from its original URL. The original video keeps playing."
@@ -89,7 +89,7 @@
     "message": "Chrome blocked frame access, and the current video URL could not be verified. The original video keeps playing."
   },
   "corsUrlNotScoped": {
-    "message": "This URL cannot be scoped to a single cross-origin video."
+    "message": "This URL cannot be scoped to a single HTTPS video."
   },
   "extensionDescription": {
     "message": "Real-time video frame interpolation in Chrome on Windows with NVIDIA RTX. Keeps the original player’s audio and controls."
@@ -217,14 +217,39 @@
       }
     }
   },
-  "hlsKeyOtherOrigin": {
-    "message": "The key is on a separate origin. The key server needs to allow the player’s origin."
+  "hlsKeyDuplicateHeader": {
+    "message": "The key response has duplicate type, length, or range headers."
+  },
+  "hlsKeyLocation": {
+    "message": "The key response has a Location header. Its headers were left unchanged."
+  },
+  "hlsKeyCredentials": {
+    "message": "The key response has an Access-Control-Allow-Credentials header. Its headers were left unchanged."
+  },
+  "hlsKeyLength": {
+    "message": "The key response does not specify 16 bytes in Content-Length."
+  },
+  "hlsKeyRange": {
+    "message": "The key response is missing Content-Range or does not cover all 16 bytes."
+  },
+  "hlsKeyType": {
+    "message": "The key response has an unsupported Content-Type."
+  },
+  "hlsKeyNoEvidence": {
+    "message": "The key response specifies neither a binary type nor a full 16-byte length or range."
+  },
+  "hlsKeyPermission": {
+    "message": "Allow access to $host$ to check the response headers for the HLS key request.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsKeyRetryFailed": {
+    "message": "The key is still unreadable after applying the temporary rules. No more retries will be attempted."
   },
   "hlsKeyRuleInstallFailed": {
     "message": "Chrome could not install exact key rules for this video."
   },
   "hlsLiveUnsupported": {
-    "message": "The HLS playlist is still updating, so temporary rules for on-demand segments cannot be created."
+    "message": "The HLS playlist is still updating and its live segment refresh conditions could not be verified."
   },
   "hlsMasterPlaylist": {
     "message": "HLS entry playlist"
@@ -238,8 +263,24 @@
   "hlsNoSegments": {
     "message": "No media segments could be verified in the HLS playlist."
   },
-  "hlsOtherOrigin": {
-    "message": "An HLS child playlist, initialization segment, or media segment is from another origin."
+  "credentialedRedirectPermission": {
+    "message": "The video redirected to $host$. If you allow access, the browser may use that site's login credentials when retrying in the player's original mode.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "mediaRedirectPermission": {
+    "message": "The video redirected to $host$. Allow access to retry with CORS headers for the destination.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsPlaylistPermission": {
+    "message": "Allow access to $host$ to read this video’s HLS child playlist.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsSegmentPermission": {
+    "message": "The HLS test failed. Allow access to $host$ to retry with CORS headers for the listed media segments.",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsOriginalFailed": {
+    "message": "The video failed to load (MediaError 4). A successful test will start playback if allowed, then check eligibility for enhancement. Playback may fail again when enhancement is off."
   },
   "hlsOversizeBody": {
     "message": "The response body exceeded 512 KiB."
@@ -271,7 +312,7 @@
     "message": "The request was redirected and the final playlist URL could not be verified."
   },
   "hlsRetryDenied": {
-    "message": "The $arg1$ still returned HTTP 403 when retried from the player page.",
+    "message": "The $arg1$ returned HTTP 403 when retried from the player page.",
     "placeholders": {
       "arg1": {
         "content": "$1"
@@ -279,7 +320,7 @@
     }
   },
   "hlsRetryNetworkFailed": {
-    "message": "The background request for the $arg1$ returned HTTP 403, and the player page could not read it either.",
+    "message": "Neither the background request nor the player page could read the $arg1$.",
     "placeholders": {
       "arg1": {
         "content": "$1"
@@ -287,7 +328,15 @@
     }
   },
   "hlsRetryNotSent": {
-    "message": "The background request for the $arg1$ returned HTTP 403, and the retry could not run on the player page.",
+    "message": "The background request for the $arg1$ failed and the retry could not run on the player page.",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRetryTimeout": {
+    "message": "The background request for the $arg1$ failed and the retry on the player page timed out.",
     "placeholders": {
       "arg1": {
         "content": "$1"
@@ -298,12 +347,15 @@
     "message": "Chrome could not install exact rules for the HLS segments."
   },
   "hlsRulesExceeded": {
-    "message": "HLS segments and child playlists exceed the limit of $arg1$ additional Chrome session rules.",
+    "message": "The HLS playlists exceed the limit of $arg1$ resources or 8 MiB of total URL length.",
     "placeholders": {
       "arg1": {
         "content": "$1"
       }
     }
+  },
+  "hlsStillUnavailable": {
+    "message": "The original video still cannot load (MediaError 4)."
   },
   "hlsTimeout": {
     "message": "The read timed out."
@@ -320,7 +372,7 @@
     "message": "The HLS playlist contains a URL that cannot be matched exactly."
   },
   "hlsVariableUrl": {
-    "message": "The HLS playlist uses URL variables."
+    "message": "The HLS URL variables could not be resolved or their expanded values are too long."
   },
   "hostBusy": {
     "message": "The native host is processing another session. The original video keeps playing."
@@ -432,7 +484,7 @@
     "message": "Could not reach the native host. Chrome’s loopback permission is still set to Ask. Check the prompt by the address bar or open site settings."
   },
   "loopbackUnavailable": {
-    "message": "This player cannot access the loopback network. The original video keeps playing."
+    "message": "This player cannot access the loopback network."
   },
   "loopbackUnsupported": {
     "message": "This version of Chrome cannot check loopback network permissions."
@@ -488,6 +540,9 @@
   "popupAuthorizeEmbedded": {
     "message": "Allow embedded video detection"
   },
+  "popupAuthorizeHls": {
+    "message": "Allow access and retry"
+  },
   "popupAuthorizeLoopback": { "message": "Allow local connection" },
   "popupAutoEnhance": {
     "message": "Automatic enhancement"
@@ -495,6 +550,9 @@
   "popupAutoEnhanceHint": { "message": "Turn off to restore the original video." },
   "popupCdnPermissionDenied": {
     "message": "Access to the video CDN was denied. The original video keeps playing."
+  },
+  "popupHlsPermissionDenied": {
+    "message": "Access to the media host was denied. The original video keeps playing."
   },
   "popupEmbeddedDetected": {
     "message": "A visible cross-origin frame was found. Allow access to check it for a video player."
@@ -508,6 +566,9 @@
   },
   "popupFrameRateLimit": {
     "message": "Max source frame rate"
+  },
+  "popupHlsRecoveryDenied": {
+    "message": "Access was denied. The original video was not reloaded."
   },
   "popupNoReadableVideo": {
     "message": "No readable video was found on this page."
@@ -527,6 +588,9 @@
   },
   "popupResolutionLimit": {
     "message": "Max source resolution"
+  },
+  "popupRecoverHls": {
+    "message": "Test and play"
   },
   "popupRetryVideo": {
     "message": "Retry enhancement"
@@ -628,6 +692,9 @@
       }
     }
   },
+  "probeCredentialsMissing": {
+    "message": "The player requires credentials, but the server did not explicitly allow them. The original loading mode was kept."
+  },
   "probeOtherCredentials": {
     "message": "The media already provided a CORS credentials header. The extension kept the original response."
   },
@@ -635,12 +702,16 @@
     "message": "The media returned a different CORS origin. The extension kept the original header."
   },
   "probeRedirect": {
-    "message": "The media returned an HTTP $arg1$ redirect. The rule only matches the original URL.",
+    "message": "The media returned an HTTP $arg1$ redirect without a verifiable destination for the CORS rule.",
     "placeholders": {
       "arg1": {
         "content": "$1"
       }
     }
+  },
+  "probeSegmentHttpError": {
+    "message": "The HLS segment server returned HTTP $code$.",
+    "placeholders": { "code": { "content": "$1" } }
   },
   "probeSeekUnreadable": {
     "message": "The video loaded, but frames could not be read at the current playback position."

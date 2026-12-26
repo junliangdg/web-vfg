@@ -9,6 +9,12 @@
     return messages.filter(Boolean).reduce((combined, message) => combined ? t('sentencePair', combined, message) : message, '');
   }
 
+  function hlsPermissionMessage({ kind, site }) {
+    const key = { key: 'hlsKeyPermission', playlist: 'hlsPlaylistPermission', segment: 'hlsSegmentPermission',
+      redirect: 'mediaRedirectPermission', credentialedRedirect: 'credentialedRedirectPermission' }[kind];
+    return t(key, new URL(site).hostname);
+  }
+
   class LocalizedError extends Error {}
 
   function userMessage(error, fallbackKey) {
@@ -33,5 +39,5 @@
     return new LocalizedError(t(hostErrors.get(errorCode) ?? 'hostUnknownError'));
   }
 
-  globalThis.webVfgI18n = { t, sentences, LocalizedError, userMessage, hostError };
+  globalThis.webVfgI18n = { t, sentences, hlsPermissionMessage, LocalizedError, userMessage, hostError };
 })();

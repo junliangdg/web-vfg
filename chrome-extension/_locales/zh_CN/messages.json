@@ -44,16 +44,16 @@
     "message": "媒体加载方式已改变。"
   },
   "corsNeedsCdnPermission": {
-    "message": "需要授权访问当前视频的 CDN，当前继续播放原视频。"
+    "message": "需要授权访问当前视频的 CDN。"
   },
   "corsPatchFailed": {
-    "message": "未能为当前视频启用 CORS 补头。当前继续播放原视频。"
+    "message": "未能为当前视频启用 CORS 补头。"
   },
   "corsPatchTesting": {
     "message": "已为当前视频补充 CORS 响应头，正在试读。"
   },
   "corsPermissionsMissing": {
-    "message": "Chrome 未授予播放器和视频 CDN 的访问权限。当前继续播放原视频。"
+    "message": "Chrome 未授予播放器和视频 CDN 的访问权限。"
   },
   "corsPlayManually": {
     "message": "请在原播放器点播放。"
@@ -65,7 +65,7 @@
     "message": "已恢复原播放方式。"
   },
   "corsProbesFailed": {
-    "message": "匿名和带凭据的 CORS 测试均未取得可读画面。原播放器继续播放。"
+    "message": "CORS 试读未取得可读画面。原播放器继续播放。"
   },
   "corsReloadFailed": {
     "message": "原播放器用 CORS 重载或恢复进度失败。"
@@ -80,7 +80,7 @@
     "message": "无法恢复媒体进度。"
   },
   "corsRuleFailed": {
-    "message": "Chrome 未能建立媒体精确规则。当前继续播放原视频。"
+    "message": "Chrome 未能建立媒体精确规则。"
   },
   "corsSourceCannotReload": {
     "message": "Chrome 拒绝读取此播放器的流，无法用原地址重载。当前播放原视频。"
@@ -89,7 +89,7 @@
     "message": "Chrome 拒绝读取画面，未找到可确认的当前视频地址。已保留原视频。"
   },
   "corsUrlNotScoped": {
-    "message": "当前地址无法限定为单个跨域视频。"
+    "message": "当前地址无法限定为单个 HTTPS 视频。"
   },
   "extensionDescription": {
     "message": "Windows 上基于 NVIDIA RTX 的 Chrome 网页视频实时插帧扩展，保留原播放器音频和控件。"
@@ -217,14 +217,39 @@
       }
     }
   },
-  "hlsKeyOtherOrigin": {
-    "message": "密钥位于独立来源，请由密钥服务器允许播放器来源。"
+  "hlsKeyDuplicateHeader": {
+    "message": "密钥响应重复声明了类型、长度或范围。"
+  },
+  "hlsKeyLocation": {
+    "message": "密钥响应含 Location，未修改响应头。"
+  },
+  "hlsKeyCredentials": {
+    "message": "密钥响应含 Access-Control-Allow-Credentials，未修改响应头。"
+  },
+  "hlsKeyLength": {
+    "message": "密钥响应的 Content-Length 不是 16 字节。"
+  },
+  "hlsKeyRange": {
+    "message": "密钥响应的 Content-Range 缺失或不是完整的 16 字节。"
+  },
+  "hlsKeyType": {
+    "message": "密钥响应的 Content-Type 不符合补头条件。"
+  },
+  "hlsKeyNoEvidence": {
+    "message": "密钥响应未声明二进制类型，也未明确标出完整的 16 字节。"
+  },
+  "hlsKeyPermission": {
+    "message": "需要授权访问密钥服务器 $host$，才能检查 HLS 密钥请求的响应头。",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsKeyRetryFailed": {
+    "message": "密钥补头后仍无法读取，已停止重试。"
   },
   "hlsKeyRuleInstallFailed": {
     "message": "Chrome 未能安装当前视频的精确密钥规则。"
   },
   "hlsLiveUnsupported": {
-    "message": "HLS 清单仍在更新，无法为点播分片生成临时规则。"
+    "message": "HLS 清单仍在更新，无法确认直播分片的刷新条件。"
   },
   "hlsMasterPlaylist": {
     "message": "HLS 入口清单"
@@ -238,8 +263,24 @@
   "hlsNoSegments": {
     "message": "HLS 清单中没有可确认的媒体分片。"
   },
-  "hlsOtherOrigin": {
-    "message": "HLS 子清单、初始化分片或媒体分片来自另一个来源。"
+  "credentialedRedirectPermission": {
+    "message": "视频重定向到了 $host$。授权后将按播放器原模式试读，浏览器可能携带该域名的登录凭据。",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "mediaRedirectPermission": {
+    "message": "视频重定向到了 $host$。授权后可为目标地址补头并重试。",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsPlaylistPermission": {
+    "message": "需要授权访问 $host$，才能读取当前视频的 HLS 子清单。",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsSegmentPermission": {
+    "message": "HLS 试读失败。授权访问 $host$ 后可为清单中的视频分片补头并重试。",
+    "placeholders": { "host": { "content": "$1" } }
+  },
+  "hlsOriginalFailed": {
+    "message": "视频加载失败（MediaError 4）。试读成功后会尝试播放并增强。关闭增强后，原地址可能仍无法播放。"
   },
   "hlsOversizeBody": {
     "message": "正文超过 512 KiB。"
@@ -271,7 +312,7 @@
     "message": "请求发生重定向，无法确认重定向后的清单地址。"
   },
   "hlsRetryDenied": {
-    "message": "$arg1$在播放器页面重试后仍返回 HTTP 403。",
+    "message": "$arg1$在播放器页面重试后返回 HTTP 403。",
     "placeholders": {
       "arg1": {
         "content": "$1"
@@ -279,7 +320,7 @@
     }
   },
   "hlsRetryNetworkFailed": {
-    "message": "$arg1$的后台请求返回 HTTP 403，播放器页面也无法读取。",
+    "message": "$arg1$在后台和播放器页面均无法读取。",
     "placeholders": {
       "arg1": {
         "content": "$1"
@@ -287,7 +328,15 @@
     }
   },
   "hlsRetryNotSent": {
-    "message": "$arg1$的后台请求返回 HTTP 403，未能在播放器页面完成重试。",
+    "message": "$arg1$后台读取失败，未能在播放器页面完成重试。",
+    "placeholders": {
+      "arg1": {
+        "content": "$1"
+      }
+    }
+  },
+  "hlsRetryTimeout": {
+    "message": "$arg1$后台读取失败，在播放器页面重试时超时。",
     "placeholders": {
       "arg1": {
         "content": "$1"
@@ -298,12 +347,15 @@
     "message": "Chrome 未能安装 HLS 精确分片规则。"
   },
   "hlsRulesExceeded": {
-    "message": "HLS 分片和子清单超过 Chrome 会话的 $arg1$ 条附加规则上限。",
+    "message": "HLS 清单超过 $arg1$ 个资源或 8 MiB 地址总长度的解析上限。",
     "placeholders": {
       "arg1": {
         "content": "$1"
       }
     }
+  },
+  "hlsStillUnavailable": {
+    "message": "原视频仍无法加载（MediaError 4）。"
   },
   "hlsTimeout": {
     "message": "读取超时。"
@@ -320,7 +372,7 @@
     "message": "HLS 清单中有无法精确匹配的地址。"
   },
   "hlsVariableUrl": {
-    "message": "HLS 清单使用了变量地址。"
+    "message": "HLS 清单中的地址变量无法确定或展开后过长。"
   },
   "hostBusy": {
     "message": "本机后台正在处理另一个会话，当前继续播放原视频。"
@@ -432,7 +484,7 @@
     "message": "未能连通本机后台，Chrome 回环权限仍为「询问」。请查看地址栏的权限提示，或打开站点设置。"
   },
   "loopbackUnavailable": {
-    "message": "当前播放器无法访问回环网络。当前继续播放原视频。"
+    "message": "当前播放器无法访问回环网络。"
   },
   "loopbackUnsupported": {
     "message": "当前 Chrome 无法查询回环网络权限。"
@@ -488,6 +540,9 @@
   "popupAuthorizeEmbedded": {
     "message": "授权检测嵌入视频"
   },
+  "popupAuthorizeHls": {
+    "message": "授权并重试增强"
+  },
   "popupAuthorizeLoopback": { "message": "允许本机连接" },
   "popupAutoEnhance": {
     "message": "自动增强"
@@ -495,6 +550,9 @@
   "popupAutoEnhanceHint": { "message": "关闭后恢复原视频" },
   "popupCdnPermissionDenied": {
     "message": "未授权访问当前视频的 CDN，原视频继续播放。"
+  },
+  "popupHlsPermissionDenied": {
+    "message": "未授权访问该媒体域名，原视频继续播放。"
   },
   "popupEmbeddedDetected": {
     "message": "检测到可见的跨域嵌入框架。请先授权检测播放器。"
@@ -508,6 +566,9 @@
   },
   "popupFrameRateLimit": {
     "message": "源帧率上限"
+  },
+  "popupHlsRecoveryDenied": {
+    "message": "未授权访问该站点，未重载原视频。"
   },
   "popupNoReadableVideo": {
     "message": "未找到可读取的网页视频。"
@@ -527,6 +588,9 @@
   },
   "popupResolutionLimit": {
     "message": "源分辨率上限"
+  },
+  "popupRecoverHls": {
+    "message": "试读并播放"
   },
   "popupRetryVideo": {
     "message": "重试增强"
@@ -628,6 +692,9 @@
       }
     }
   },
+  "probeCredentialsMissing": {
+    "message": "播放器要求带凭据加载，服务器未明确允许凭据。已保留原加载方式。"
+  },
   "probeOtherCredentials": {
     "message": "媒体已有凭据 CORS 响应头，扩展未改写该响应。"
   },
@@ -635,12 +702,16 @@
     "message": "媒体已返回不同的 CORS 来源，扩展保留了原响应头。"
   },
   "probeRedirect": {
-    "message": "媒体返回 HTTP $arg1$ 重定向，规则只匹配原地址。",
+    "message": "媒体返回 HTTP $arg1$ 重定向，无法确认可补头的目标地址。",
     "placeholders": {
       "arg1": {
         "content": "$1"
       }
     }
+  },
+  "probeSegmentHttpError": {
+    "message": "HLS 分片服务器返回 HTTP $code$。",
+    "placeholders": { "code": { "content": "$1" } }
   },
   "probeSeekUnreadable": {
     "message": "视频已加载，但未能读取当前播放位置。"

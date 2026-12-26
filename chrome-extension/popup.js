@@ -1,4 +1,4 @@
-const { t, LocalizedError, userMessage } = globalThis.webVfgI18n;
+const { t, hlsPermissionMessage, LocalizedError, userMessage } = globalThis.webVfgI18n;
 document.documentElement.lang = t('languageTag');
 for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
 
@@ -28,6 +28,8 @@ let refreshError;
 const popupId = crypto.randomUUID();
 const playbackLabels = {
   embedded: 'popupAuthorizeEmbedded',
+  hls: 'popupAuthorizeHls',
+  recover: 'popupRecoverHls',
   loopback: 'popupAuthorizeLoopback',
   retry: 'popupRetryVideo',
   switch: 'popupSwitchVideo',
@@ -63,6 +65,8 @@ function canFollowTab() {
 function playbackAction(switching) {
   if (selection?.embeddedSite) return 'embedded';
   if (selection?.loopback) return selection.loopback.state === 'prompt' ? 'loopback' : undefined;
+  if (active.following && selection?.mediaPatchSite && selection.hlsPermission) return 'hls';
+  if (selection?.failedHls) return active.following ? 'recover' : 'site';
   if (selection?.corsFailed || selection?.startFailed) return 'retry';
   if (selection?.canStart || selection?.corsRetry) {
     if (switching) return 'switch';
@@ -100,6 +104,8 @@ function render() {
   const followStatus = enabled && ((active?.loopbackPending ?
     t('popupWaitingLoopback') : selection?.loopback?.status) ||
     (selection?.embeddedSite && t('popupEmbeddedDetected')) ||
+    (action === 'hls' && hlsPermissionMessage(selection.hlsPermission)) ||
+    (selection?.failedHls && selection.status) ||
     (action === 'switch' && t(currentTab ? 'popupPlayerChanged' : 'popupAnotherTab')) ||
     (active?.following && !currentDocument && active.followStatus));
   const status = actionError || refreshError || followStatus || selection?.status || t('popupNoReadableVideo');
@@ -163,14 +169,16 @@ autoEnhance.addEventListener('change', () => run(async () => {
 
 playbackButton.addEventListener('click', () => run(async () => {
   const { action } = playbackButton.dataset;
-  if (action === 'retry' && active?.following && selection?.mediaPatchSite) {
+  if (action === 'recover' || action === 'hls' || (action === 'retry' && active?.following && selection?.mediaPatchSite)) {
     const { origin, documentId, mediaPatchSite, patchVideo } = selection;
     const { protocol, hostname } = new URL(origin);
-    const origins = [...new Set([`${protocol}//${hostname}/*`, mediaPatchSite])];
+    const hlsSite = selection.hlsPermission?.site;
+    const origins = hlsSite ? [hlsSite] : [...new Set([`${protocol}//${hostname}/*`, mediaPatchSite])];
     if (!await chrome.permissions.request({ origins }).catch(() => false)) {
-      throw new LocalizedError(t('popupCdnPermissionDenied'));
+      if (selection.failedHls) throw new LocalizedError(t('popupHlsRecoveryDenied'));
+      throw new LocalizedError(t(hlsSite ? 'popupHlsPermissionDenied' : 'popupCdnPermissionDenied'));
     }
-    await request({ type: 'patch-cors', tabId: tab.id, documentId, video: patchVideo, mediaSite: mediaPatchSite });
+    await request({ type: 'patch-cors', tabId: tab.id, documentId, video: patchVideo, mediaSite: mediaPatchSite, hlsSite });
     return;
   }
   const { protocol, hostname } = new URL(tab.url);

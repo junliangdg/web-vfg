@@ -43,13 +43,14 @@
 
   function rememberAttempt(video, address, reason) {
     if (!attempted.has(video)) attempted.set(video, new Map());
-    attempted.get(video).set(address.href, reason);
+    attempted.get(video).set(address.href, { reason, mode: video.crossOrigin });
   }
 
   function previousFailure(video) {
-    if (video.crossOrigin !== null) return;
+    if (owned.has(video)) return;
     const selected = video.currentSrc || sourceUrl(video)?.href;
-    if (selected && mediaAddress(video, selected).address) return attempted.get(video)?.get(selected);
+    const failure = attempted.get(video)?.get(selected);
+    if (failure && failure.mode === video.crossOrigin && mediaAddress(video, selected).address) return failure.reason;
   }
 
   function mediaError(event, video, address) {
@@ -96,7 +97,7 @@
     await wait(() => video.readyState >= HTMLMediaElement.HAVE_METADATA);
     if (video.currentSrc !== address.href) throw Error(t('corsMediaChanged'));
     video.playbackRate = rate;
-    if (Math.abs(video.currentTime - time) > 0.1) {
+    if (video.duration !== Infinity && Math.abs(video.currentTime - time) > 0.1) {
       video.currentTime = time;
       await wait(() => !video.seeking && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
       if (Math.abs(video.currentTime - time) > 0.5) throw Error(t('corsResumeFailed'));
@@ -111,7 +112,7 @@
     if (!entry.corsOwned) return false;
     entry.corsOwned = false;
     if (video.crossOrigin !== entry.mode) return false;
-    video.removeAttribute('crossorigin');
+    if (entry.originalCors === null) video.removeAttribute('crossorigin');
     return true;
   }
 
@@ -122,6 +123,7 @@
     entry.sources.disconnect();
     entry.rollback?.abort();
     clearCors(video, entry);
+    clearRoute(video, entry);
     unpinSource(video, entry);
     if (patched?.entry === entry) patched = undefined;
     if (entry.ruleToken) releaseRule(entry.ruleToken);
@@ -144,15 +146,37 @@
     if (video.getAttribute('src') === entry.address.href) video.removeAttribute('src');
   }
 
+  function clearRoute(video, entry) {
+    if (!entry.routed) return true;
+    entry.routed = false;
+    if (video.getAttribute('src') !== entry.address.href) return false;
+    if (entry.originalSrc === null) video.removeAttribute('src');
+    else video.setAttribute('src', entry.originalSrc);
+    entry.address = entry.sourceAddress;
+    return true;
+  }
+
   async function restore(state, entry) {
-    const { video, address } = state;
+    const { video } = state;
+    const address = entry.sourceAddress;
     if (owned.get(video) !== entry || entry.rollback) return '';
     try {
-      if (!clearCors(video, entry) || !video.isConnected || !mediaAddress(video, address.href).address) return '';
-      entry.rollback = new AbortController();
+      if (!clearCors(video, entry) || !video.isConnected) return '';
       entry.listeners.abort();
+      if (entry.routed) entry.sources.disconnect();
+      if (!clearRoute(video, entry) || !mediaAddress(video, address.href).address) return '';
+      entry.rollback = new AbortController();
       pinSource(video, entry);
-      await reload(state, AbortSignal.any([entry.rollback.signal, AbortSignal.timeout(8000)]));
+      // A page may have set crossorigin after starting a no-CORS load.
+      const resetMode = entry.originalCors !== null && !entry.failedHls;
+      if (resetMode) video.removeAttribute('crossorigin');
+      try {
+        await reload({ ...state, address }, AbortSignal.any([entry.rollback.signal, AbortSignal.timeout(8000)]));
+      } finally {
+        if (resetMode && video.crossOrigin === null && mediaAddress(video, address.href).address) {
+          video.setAttribute('crossorigin', entry.originalCors);
+        }
+      }
       return t('corsPlaybackRestored');
     } catch (error) {
       if (owned.get(video) !== entry) return '';
@@ -162,7 +186,7 @@
     }
   }
 
-  function apply(video, address, multiple, mode, ruleToken) {
+  function apply(video, sourceAddress, address, multiple, mode, ruleToken, failedHls) {
     const usesSources = !video.hasAttribute('src');
     const sources = new MutationObserver(records => {
       const changedSources = usesSources && records.some(record =>
@@ -172,11 +196,15 @@
       release(video, entry);
       if (repair?.video === video) repair.controller.abort();
     });
-    const entry = { address, multiple, mode, ruleToken, pinned: false, corsOwned: true, listeners: new AbortController(), sources };
+    const originalCors = video.crossOrigin === null ? null : video.getAttribute('crossorigin');
+    const entry = { address, sourceAddress, multiple, mode, ruleToken, failedHls, originalCors, pinned: false,
+      originalSrc: video.getAttribute('src'), routed: address.href !== sourceAddress.href,
+      corsOwned: true, listeners: new AbortController(), sources };
     owned.set(video, entry);
     if (ruleToken) patched = { video, entry };
-    video.crossOrigin = mode;
-    pinSource(video, entry);
+    if (originalCors === null) video.crossOrigin = mode;
+    if (entry.routed) video.setAttribute('src', address.href);
+    else pinSource(video, entry);
     sources.observe(video, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'type', 'media'] });
     return entry;
   }
@@ -187,29 +215,60 @@
     }
     const { address, multiple } = mediaAddress(video, video.currentSrc);
     if (!address || !video.currentSrc) return { reason: t('corsSourceMissing') };
-    if (video.crossOrigin !== null) return { reason: t('corsModeAlreadySet') };
+    if (owned.has(video) || (video.crossOrigin === 'use-credentials' && address.protocol !== 'https:')) {
+      return { reason: t('corsModeAlreadySet') };
+    }
+    const scoped = address.protocol === 'https:' && !address.hostname.includes('*') &&
+      globalThis.origin === location.origin;
+    const knownMedia = /\.m3u8?$/i.test(address.pathname) || (video.crossOrigin && /\.(?:mp4|m4v|webm|mov|ogv)$/i.test(address.pathname));
+    const failedHls = video.error?.code === 4 && scoped && !!knownMedia &&
+      video.readyState === 0 && video.isConnected;
+    if (video.error && !failedHls) return {};
     const previous = previousFailure(video);
-    if (previous && !allowRetry) {
-      const canPatch = (previous === corsProbesFailed || previous.startsWith(patchedProbeFailed)) && address.protocol === 'https:' && !address.hash &&
-        globalThis.origin === location.origin && address.origin !== location.origin;
+    if ((previous || failedHls) && !allowRetry) {
+      const canPatch = scoped && (failedHls || previous === corsProbesFailed || previous.startsWith(patchedProbeFailed));
       let patch;
       if (canPatch) {
         patch = patchVideos.get(video);
-        if (patch?.address !== address.href) {
-          patch = { address: address.href, id: crypto.randomUUID() };
+        if (patch?.address !== address.href || patch.failedHls !== failedHls || patch.mode !== video.crossOrigin) {
+          patch = { address: address.href, id: crypto.randomUUID(), failedHls, mode: video.crossOrigin };
           patchVideos.set(video, patch);
         }
       }
-      return { reason: previous, corsFailed: true, patchAddress: patch?.address, patchVideo: patch?.id,
-        autoPatch: !!patch && previous === corsProbesFailed };
+      return { reason: previous || t('hlsOriginalFailed'), corsFailed: true, patchAddress: patch?.address, patchVideo: patch?.id,
+        patchMode: patch?.mode, failedHls, hlsPermission: patch?.hlsPermission, autoPatch: !failedHls && !!patch && previous === corsProbesFailed };
     }
-    if (!repair && !owned.get(video)?.rollback && video.isConnected && Number.isFinite(video.currentTime)) return { address, multiple };
+    if (!repair && video.isConnected && Number.isFinite(video.currentTime)) return { address, multiple };
     return {};
+  }
+
+  async function checkDecodedFrame(video, address, signal, current) {
+    // Native HLS can signal loadeddata before the first decoded frame is available.
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      if (!current() || video.error || video.mediaKeys) throw Error(t('corsMediaChanged'));
+      try {
+        new VideoFrame(video, { timestamp: 0 }).close();
+        return;
+      } catch (error) {
+        if (error.name !== 'InvalidStateError' || attempt >= 10) throw error;
+        const time = video.currentTime;
+        if (!attempt && video.paused && !video.seeking && time <= 0.1) {
+          // At the start of a paused stream, waiting alone may never produce a frame.
+          video.currentTime = time;
+          await waitForMedia(video, address, () => !video.seeking &&
+            video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA, signal, current);
+          continue;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }
   }
 
   async function probe(address, time, mode, signal, current) {
     const probeVideo = document.createElement('video');
     probeVideo.preload = 'auto';
+    probeVideo.muted = true;
     probeVideo.crossOrigin = mode;
     probeVideo.src = address.href;
     let stage = 'load';
@@ -217,11 +276,14 @@
       const wait = condition => waitForMedia(probeVideo, address, condition, signal, current);
       await wait(() => probeVideo.readyState >= HTMLMediaElement.HAVE_METADATA);
       stage = 'seek';
-      if (time > 0.1) probeVideo.currentTime = time;
+      const live = probeVideo.duration === Infinity;
+      // A paused live element may have buffered data but no decoded frame or seekable start.
+      if (live) void probeVideo.play().catch(() => {});
+      if (!live && time > 0.1) probeVideo.currentTime = time;
       await wait(() => !probeVideo.seeking && probeVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
-      if (Math.abs(probeVideo.currentTime - time) > 0.5) return { stage };
+      if (!live && Math.abs(probeVideo.currentTime - time) > 0.5) return { stage };
       stage = 'frame';
-      new VideoFrame(probeVideo, { timestamp: 0 }).close();
+      await checkDecodedFrame(probeVideo, address, signal, current);
       return { stage: 'ok' };
     } catch (error) {
       if (error.name === 'TimeoutError') stage = 'timeout';
@@ -233,51 +295,76 @@
     }
   }
 
-  async function runRetry(video, address, multiple, ruleToken) {
+  async function runRetry(video, address, multiple, ruleToken, failedHls = false) {
     const controller = new AbortController();
     repair = { video, controller, ruleToken };
-    const current = () => video.isConnected && video.currentSrc === address.href && video.crossOrigin === null &&
+    const originalMode = video.crossOrigin;
+    const current = () => video.isConnected && video.currentSrc === address.href && video.crossOrigin === originalMode &&
+      (!failedHls || (video.error?.code === 4 && video.readyState === 0 && !document.hidden)) &&
       !!mediaAddress(video, address.href).address;
-    let state, entry, detail;
+    let state, entry, detail, hlsPermission;
+    const patch = patchVideos.get(video);
+    if (patch) delete patch.hlsPermission;
     try {
-      for (const mode of ['anonymous', 'use-credentials']) {
+      for (const mode of originalMode ? [originalMode] : ['anonymous', 'use-credentials']) {
         let result, diagnosis;
+        let playbackAddress = address;
         do {
           if (controller.signal.aborted || !current()) return;
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]);
-          result = await probe(address, video.currentTime, mode, signal, current);
+          result = await probe(playbackAddress, video.currentTime, mode, signal, current);
           if (controller.signal.aborted || !current()) return;
           if (ruleToken) {
             diagnosis = await chrome.runtime.sendMessage({ type: 'webvfg-media-probe-result', ruleToken, mode, ...result }).catch(() => null);
+            if (diagnosis?.route) {
+              if (mode !== (originalMode || 'anonymous') ||
+                  !/^\/\.well-known\/web-vfg\/[a-f0-9-]{36}$/.test(diagnosis.route)) return;
+              playbackAddress = new URL(diagnosis.route, globalThis.origin);
+            }
           }
         } while (diagnosis?.retryWithPlaylist);
         if (ruleToken) {
           detail = diagnosis?.detail;
+          hlsPermission = diagnosis?.hlsPermission;
           if (result.stage !== 'ok' && !diagnosis?.retryWithCredentials) break;
         }
         if (result.stage !== 'ok') continue;
+        if (ruleToken && !diagnosis?.confirmed) break;
         if (controller.signal.aborted || !current()) return;
         state = stateOf(video, address);
-        entry = apply(video, address, multiple, mode, ruleToken);
-        await reload(state, AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]));
-        if (controller.signal.aborted || video.crossOrigin !== mode) throw Error(t('corsModeChanged'));
-        new VideoFrame(video, { timestamp: 0 }).close();
+        entry = apply(video, address, playbackAddress, multiple, mode, ruleToken, failedHls);
+        const reloadSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(6500)]);
+        try {
+          await reload({ ...state, address: playbackAddress, playing: failedHls || state.playing }, reloadSignal);
+        } catch (error) {
+          if (!failedHls || error.name !== 'NotAllowedError' || reloadSignal.aborted ||
+              owned.get(video) !== entry || video.currentSrc !== playbackAddress.href || video.crossOrigin !== mode || video.error) throw error;
+          // The probe was readable. Keep the repaired source for a real page gesture.
+          entry.manualPlay = true;
+        }
+        if (video.crossOrigin !== mode) throw Error(t('corsModeChanged'));
+        if (!entry.manualPlay) {
+          await checkDecodedFrame(video, playbackAddress, reloadSignal, () => video.isConnected && video.currentSrc === playbackAddress.href &&
+            video.crossOrigin === mode && owned.get(video) === entry);
+        }
         attempted.get(video)?.delete(address.href);
         unpinSource(video, entry);
         watchFallback(video, entry);
         return;
       }
       if (!controller.signal.aborted && current()) {
-        rememberAttempt(video, address, ruleToken ? sentences(patchedProbeFailed, detail, t('videoContinues')) : corsProbesFailed);
+        if (hlsPermission && patch?.address === address.href) patch.hlsPermission = hlsPermission;
+        rememberAttempt(video, address, ruleToken ?
+          sentences(patchedProbeFailed, detail, t(failedHls ? 'hlsStillUnavailable' : 'videoContinues')) : corsProbesFailed);
       }
     } catch (error) {
       if (!entry) {
-        if (!controller.signal.aborted && current()) rememberAttempt(video, address, t('corsCheckFailed'));
+        if (!controller.signal.aborted && current()) rememberAttempt(video, address, t(failedHls ? 'hlsStillUnavailable' : 'corsCheckFailed'));
       } else if (!controller.signal.aborted && owned.get(video) === entry) {
         const reason = error.name === 'SecurityError' ? t('corsReloadUnreadable') :
           error.name === 'NotAllowedError' ? t('corsAutoplayBlocked') : t('corsReloadFailed');
         const outcome = await restore(state, entry);
-        if (outcome) rememberAttempt(video, address, sentences(reason, outcome));
+        if (outcome) rememberAttempt(video, entry.sourceAddress, sentences(reason, outcome));
         return;
       }
       if (entry) await restore(state, entry);
@@ -292,7 +379,7 @@
     const { signal } = entry.listeners;
     const options = { signal, capture: true };
     let timer;
-    let playing = !video.paused || video.autoplay;
+    let playing = !video.paused || (video.autoplay && !entry.manualPlay);
     let opening = video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA;
     function disarm() { clearTimeout(timer); timer = undefined; }
     function fallback(reason = t('corsPlaybackFailed')) {
@@ -301,7 +388,7 @@
         return;
       }
       void restore({ ...stateOf(video, address), playing }, entry).then(outcome => {
-        if (outcome) rememberAttempt(video, address, sentences(reason, outcome));
+        if (outcome) rememberAttempt(video, entry.sourceAddress, sentences(reason, outcome));
       });
     }
     function arm() {
@@ -313,7 +400,7 @@
       }
     }
     signal.addEventListener('abort', disarm, { once: true });
-    video.addEventListener('play', () => { playing = true; arm(); }, options);
+    video.addEventListener('play', () => { entry.manualPlay = false; playing = true; arm(); }, options);
     video.addEventListener('pause', () => { if (!video.error) playing = false; disarm(); }, options);
     video.addEventListener('loadstart', () => {
       if (video.currentSrc && video.currentSrc !== address.href) release(video, entry);
@@ -343,23 +430,25 @@
 
   globalThis.webVfgMediaCors = {
     inspect(video, allowRetry) {
-      const { address, reason, corsFailed, patchAddress, patchVideo, autoPatch } = retryInfo(video, allowRetry);
-      return { corsRetry: !!address, corsFailed, reason, patchAddress, patchVideo, autoPatch };
+      const { address, reason, corsFailed, patchAddress, patchVideo, patchMode, failedHls, hlsPermission, autoPatch } = retryInfo(video, allowRetry);
+      return { corsRetry: !!address, corsFailed, reason, patchAddress, patchVideo, patchMode, failedHls, hlsPermission, autoPatch };
     },
     retry(video, allowRetry) {
+      if (video.error) return false;
       const { address, multiple } = retryInfo(video, allowRetry);
       if (!address) return false;
       void runRetry(video, address, multiple);
       return true;
     },
     retryPatched(video, expected, ruleToken) {
-      if (retryInfo(video, false).patchAddress !== expected) return false;
+      const patch = retryInfo(video, false);
+      if (patch.patchAddress !== expected || !ruleToken) return false;
       const { address, multiple } = retryInfo(video, true);
       if (!address) return false;
-      void runRetry(video, address, multiple, ruleToken);
+      void runRetry(video, address, multiple, ruleToken, patch.failedHls);
       return true;
     },
-    stopPatched(ruleToken) {
+    stopPatched(ruleToken, failure) {
       if (repair?.ruleToken && (!ruleToken || repair.ruleToken === ruleToken)) {
         repair.controller.abort();
         return;
@@ -367,10 +456,13 @@
       if (patched && (!ruleToken || patched.entry.ruleToken === ruleToken)) {
         const { video: current, entry } = patched;
         if (!current.isConnected) release(current, entry);
-        else void restore(stateOf(current, entry.address), entry);
+        else void restore(stateOf(current, entry.address), entry).then(outcome => {
+          if (failure && outcome) rememberAttempt(current, entry.sourceAddress, sentences(failure, outcome));
+        });
       }
     },
     previousFailure,
+    needsPlay: video => !!owned.get(video)?.manualPlay,
     pending: () => !!repair,
     unreadable(video) { owned.get(video)?.unreadable?.(); },
   };

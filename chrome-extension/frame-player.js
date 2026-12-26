@@ -7,6 +7,7 @@
   const readbackTimeoutMs = 3000;
   const sourceCadences = new WeakMap();
   const sourceCaptures = new WeakMap();
+  const awaitingDecodedFrame = new WeakSet();
   const enhancementFailures = new WeakMap();
   let lastHandshakeFailure;
   const cors = globalThis.webVfgMediaCors;
@@ -75,6 +76,7 @@
     sourceCadences.set(video, samples);
     let repeatedNumber;
     const reset = () => {
+      awaitingDecodedFrame.delete(video);
       samples.length = 0;
       repeatedNumber = undefined;
     };
@@ -178,7 +180,7 @@
   }
 
   function fullscreenElement(video) {
-    return video.getRootNode().fullscreenElement || document.fullscreenElement;
+    return video.getRootNode().fullscreenElement || video.ownerDocument.fullscreenElement;
   }
 
   function inside(element, ancestor) {
@@ -201,8 +203,32 @@
       const area = viewportArea(frame);
       if (bounds.width < 240 || bounds.height < 135 || area < 240 * 135) return [];
       const fullscreen = frame.allowFullscreen || /\bfullscreen\b/.test(frame.allow);
-      return [{ origin: url && /^https?:$/.test(url.protocol) ? url.origin : null, score: area * (fullscreen ? 2 : 1) }];
+      return [{ origin: url && /^https?:/.test(url.origin) ? url.origin : null, score: area * (fullscreen ? 2 : 1) }];
     });
+  }
+
+  function visibleVideos(doc, frameArea) {
+    const entries = [];
+    const Video = doc.defaultView.HTMLVideoElement ?? HTMLVideoElement;
+    for (const element of candidates(doc, node => node instanceof Video || node.localName === 'iframe')) {
+      const fullscreen = fullscreenElement(element);
+      if (fullscreen && !inside(element, fullscreen)) continue;
+      if (element.localName === 'iframe') {
+        // webNavigation may omit inherited-origin frames. Require a live, same-origin DOM.
+        const child = element.contentDocument;
+        if (!child?.defaultView || !/^https?:/.test(globalThis.origin) || child.defaultView.origin !== globalThis.origin) continue;
+        // document.write() into the initial blank document can give it the parent's URL.
+        const inherited = child.URL === doc.URL && (!element.src || element.src === 'about:blank');
+        if (!inherited && child.URL !== 'about:blank' && child.URL !== 'about:srcdoc' &&
+            !(child.URL.startsWith('blob:') && URL.parse(child.URL)?.origin === globalThis.origin)) continue;
+        const area = Math.min(frameArea, viewportArea(element));
+        if (area > 0) entries.push(...visibleVideos(child, area));
+      } else if (!('webVfg' in element.dataset)) {
+        const area = Math.min(frameArea, viewportArea(element));
+        if (area > 0) entries.push({ video: element, score: area * (element.paused || element.ended ? 1 : 4) });
+      }
+    }
+    return entries;
   }
 
   function inspectVideos(limits, playingOnly = false, retryFailed = false) {
@@ -210,17 +236,22 @@
     for (let view = window; view.frameElement; view = view.parent) {
       frameArea = Math.min(frameArea, viewportArea(view.frameElement));
     }
-    const entries = candidates(document, element => element instanceof HTMLVideoElement && !('webVfg' in element.dataset)).map(video => {
-      const fullscreen = fullscreenElement(video);
-      const area = fullscreen && !inside(video, fullscreen) ? 0 : Math.min(frameArea, viewportArea(video));
-      const score = area * (video.paused || video.ended ? 1 : 4);
-      return { video, score };
-    }).filter(entry => entry.score > 0).sort((first, second) => second.score - first.score);
-    let unavailable, cadenceVideo;
+    const entries = visibleVideos(document, frameArea).sort((first, second) => second.score - first.score);
+    let unavailable, failedPlaylist, cadenceVideo;
     for (const entry of entries) {
       const { video } = entry;
       let blocked, waiting;
-      if ((playingOnly && (video.paused || video.ended || video.playbackRate !== 1)) || video.error) {
+      if (!failedPlaylist && !document.hidden && video.error?.code === 4 && !video.mediaKeys) {
+        const issue = cors?.inspect(video, false);
+        if (issue?.failedHls) {
+          failedPlaylist = { ...issue, score: entry.score, retryVideo: video };
+          continue;
+        }
+      }
+      if (video.paused && cors?.needsPlay?.(video)) {
+        blocked = t('corsPlayManually');
+        waiting = true;
+      } else if ((playingOnly && (video.paused || video.ended || video.playbackRate !== 1)) || video.error) {
         blocked = cors?.previousFailure?.(video) || (video.error ? t('sourceLoadFailed') : t('sourceWaitingPlayback'));
         waiting = true;
       } else if (video.mediaKeys) blocked = t('sourceProtected');
@@ -232,8 +263,12 @@
       if (!blocked) {
         const issue = readabilityIssue(video, retryFailed);
         if (issue) {
-          if (!unavailable || (issue.corsRetry && !unavailable.corsRetry)) {
-            unavailable = { score: entry.score, ...issue, retryVideo: issue.corsRetry || issue.patchAddress ? video : undefined };
+          cadenceVideo ??= issue.cadenceVideo;
+          if (!unavailable || (issue.corsRetry && !unavailable.corsRetry) ||
+              (issue.autoPatch && !unavailable.corsRetry && !unavailable.autoPatch) ||
+              (issue.patchAddress && !unavailable.retryVideo)) {
+            unavailable = { score: entry.score, ...issue, waitingVideo: issue.waiting ? video : undefined,
+              retryVideo: issue.corsRetry || issue.patchAddress ? video : undefined };
           }
           continue;
         }
@@ -244,9 +279,10 @@
         }
       }
       if (!blocked) return entry;
-      unavailable ??= { score: entry.score, reason: blocked, waiting };
+      unavailable ??= { score: entry.score, reason: blocked, waiting, waitingVideo: waiting ? video : undefined };
     }
-    return { ...(unavailable ?? { reason: t('sourceNoVisibleVideo') }), cadenceVideo };
+    const candidate = unavailable?.retryVideo || unavailable?.startFailed ? unavailable : failedPlaylist ?? unavailable;
+    return { ...(candidate ?? { reason: t('sourceNoVisibleVideo') }), cadenceVideo };
   }
 
   const nativeHdr = frame => ['pq', 'hlg'].includes(frame.colorSpace.transfer);
@@ -261,10 +297,16 @@
     if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return { waiting: true, reason: t('sourceFramesPending') };
     try {
       const frame = new VideoFrame(video, { timestamp: 0 });
+      awaitingDecodedFrame.delete(video);
       const alreadyHdr = nativeHdr(frame);
       frame.close();
       if (alreadyHdr) return { reason: t('sourceAlreadyHdr') };
     } catch (error) {
+      if (error.name === 'InvalidStateError' && (video.srcObject || video.currentSrc?.startsWith('blob:'))) {
+        const cadenceVideo = awaitingDecodedFrame.has(video) ? undefined : video;
+        awaitingDecodedFrame.add(video);
+        return { waiting: true, cadenceVideo, reason: t('sourceFramesPending') };
+      }
       const compatibility = error.name === 'SecurityError' ? cors?.inspect(video, retryFailed) : undefined;
       return { ...compatibility, reason: compatibility?.reason || frameReadError(error) };
     }
@@ -787,7 +829,7 @@
   function start(video, connection) {
     let limits = connection.limits;
     const stream = frameStream(connection);
-    const outputVideo = document.createElement('video');
+    const outputVideo = video.ownerDocument.createElement('video');
     outputVideo.dataset.webVfg = '';
     outputVideo.setAttribute('aria-hidden', 'true');
     const overlayStyles = { position: 'fixed', display: 'block', visibility: 'hidden', 'pointer-events': 'none',
@@ -1418,7 +1460,7 @@
 
     function syncPresentation() {
       const fullscreen = fullscreenElement(video);
-      const pip = document.pictureInPictureElement === video;
+      const pip = video.ownerDocument.pictureInPictureElement === video;
       const moved = outputVideo.parentNode !== video.parentNode || outputVideo.nextElementSibling !== video;
       if (fullscreenTarget === fullscreen && pictureInPicture === pip && !moved) {
         if (presentation === 'native-fullscreen' && !outputVideo.matches(':popover-open')) {
@@ -1950,7 +1992,7 @@
       if (statsPanel) {
         const left = (Math.max(x, rect.left, 0) - originX) / scaleX + 8;
         const top = (Math.max(y, rect.top, 0) - originY) / scaleY + 8;
-        const right = Math.min(x + videoWidth, rect.right, document.defaultView.innerWidth);
+        const right = Math.min(x + videoWidth, rect.right, video.ownerDocument.defaultView.innerWidth);
         const maxWidth = Math.max(0, (right - originX) / scaleX - left - 8);
         const key = `${left}/${top}/${maxWidth}`;
         if (statsPosition !== key) {
@@ -2215,6 +2257,16 @@
       resetSharedReadback();
       videoListeners = new AbortController();
       const scoped = { signal: videoListeners.signal };
+      if (video.ownerDocument !== document) {
+        const view = video.ownerDocument.defaultView;
+        view.addEventListener('pagehide', () => stop(), scoped);
+        view.addEventListener('scroll', invalidateGeometry, { ...scoped, capture: true, passive: true });
+        view.addEventListener('resize', invalidateGeometry, scoped);
+        video.ownerDocument.addEventListener('fullscreenchange', syncPresentation, scoped);
+        for (const event of ['pointermove', 'pointerdown', 'keydown', 'focusin']) {
+          video.ownerDocument.addEventListener(event, keepNativeControlsVisible, { ...scoped, capture: true, passive: true });
+        }
+      }
       for (const event of ['playing', 'pause', 'ended', 'seeking', 'seeked', 'emptied', 'waiting', 'ratechange', 'enterpictureinpicture', 'leavepictureinpicture']) {
         video.addEventListener(event, () => reset(playbackResetReasons[event]), scoped);
       }
@@ -2282,13 +2334,13 @@
     if (message.type === 'webvfg-frame-inspect') {
       if (session) return reply({ canStart: false, canStop: true, status: session.renderStatus() });
       if (cors?.pending()) return reply({ canStart: false, canStop: false, status: t('sourceCorsChecking') });
-      const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting, cadenceVideo } =
+      const { video, score, reason, corsRetry, corsFailed, patchAddress, patchVideo, patchMode, failedHls, hlsPermission, autoPatch, startFailed, waiting, cadenceVideo } =
         inspectVideos(message.limits, message.playingOnly, message.retryFailed);
       if (message.watchCadence) cadenceWatch = cadenceVideo;
       const playing = !!video && !video.paused && !video.ended && video.playbackRate === 1 && !document.hidden;
       if (message.watchPreparation) watchPreparation(playing ? video : undefined);
       return reply({ canStart: !!video && !reason, canStop: false,
-        score, corsRetry, corsFailed, patchAddress, patchVideo, autoPatch, startFailed, waiting,
+        score, corsRetry, corsFailed, patchAddress, patchVideo, patchMode, failedHls, hlsPermission, autoPatch, startFailed, waiting,
         playing,
         width: video && even(video.videoWidth), height: video && even(video.videoHeight),
         status: reason || t('sourceVideoFound', video.videoWidth, video.videoHeight) });
@@ -2312,11 +2364,20 @@
     }
     if (message.type === 'webvfg-frame-patch-cors') {
       if (session || cors?.pending()) return reply(false);
-      const { retryVideo } = inspectVideos(message.limits, true);
-      return reply(!!retryVideo && cors.retryPatched(retryVideo, message.address, message.ruleToken));
+      const { retryVideo, patchVideo, waitingVideo, cadenceVideo, reason } = inspectVideos(message.limits, true);
+      if (waitingVideo && !waitingVideo.error && !waitingVideo.ended && !document.hidden) {
+        const target = cors?.inspect(waitingVideo, false);
+        if (target?.patchVideo && target.patchVideo === message.patchVideo && target.patchAddress === message.address) {
+          cadenceWatch = cadenceVideo;
+          const waitingForPlay = waitingVideo.paused || waitingVideo.playbackRate !== 1;
+          return reply({ waiting: true, status: waitingForPlay ? t('sourceWaitingPlayback') : reason });
+        }
+      }
+      return reply(!!retryVideo && !!patchVideo && patchVideo === message.patchVideo &&
+        cors.retryPatched(retryVideo, message.address, message.ruleToken));
     }
     if (message.type === 'webvfg-frame-unpatch-cors') {
-      cors?.stopPatched(message.ruleToken);
+      cors?.stopPatched(message.ruleToken, message.failure);
       return reply(true);
     }
     if (message.type === 'webvfg-frame-following') return reply(session?.playing() ?? false);

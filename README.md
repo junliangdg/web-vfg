@@ -8,7 +8,7 @@ Web VFG adds real-time frame interpolation to web videos in Chrome on Windows.
 
 - **Local RTX frame interpolation.** An NVIDIA RTX GPU generates intermediate frames on your PC, targeting twice the source frame rate, such as 30 → 60 FPS.
 - **Lossless HEVC encoding.** NVENC encodes only the generated frames. Chrome combines them with the original frames on a local video track. The HEVC encode and decode preserve the NV12 pixel values supplied to the encoder.
-- **NVIDIA RTX Video.** RTX Video HDR and Super Resolution (VSR) have not been verified on the generated track. [NVIDIA RTX Video features](https://www.nvidia.com/en-us/geforce/news/nvidia-app-beta-update-rtx-vsr-hdr-controls-and-more/)
+- **NVIDIA RTX Video compatibility.** Web VFG frame interpolation can be used alongside RTX Video HDR and RTX Video Super Resolution (VSR).
 - **Original player and controls.** Audio, controls, and the playback timeline stay with the original player. The original picture keeps playing whenever enhancement is unavailable.
 
 ## Requirements
@@ -29,17 +29,19 @@ Web VFG adds real-time frame interpolation to web videos in Chrome on Windows.
 2. Open the Web VFG popup and turn on **Automatic enhancement**. If playback status shows **Enable on this site**, **Allow local connection**, or **Allow embedded video detection**, follow that prompt.
 3. Turn off **Automatic enhancement** to restore the original picture.
 
-Use **Source limits** to set the maximum source resolution and frame rate. The defaults are **1440p** and **45 FPS**. Web VFG remembers enabled sites and your settings.
+Under **Source limits**, the defaults are **1440p** and **45 FPS**. To interpolate 4K video, set **Max source resolution** to **2160p**. Web VFG remembers enabled sites and your settings.
 
-Under **Video stats**, select **Compact FPS**. A reading of `60 → 120 FPS · Compositor` means the source runs at about 60 FPS and the enhanced video submits about 120 frames per second to Chrome’s compositor. When frame numbers are unreliable, the right side shows the valid callback rate and says `Callbacks`. Neither rate confirms what reached the screen. **Detailed diagnostics** shows both rates, browser drops and missed callbacks separately.
+Under **Video stats**, **Compact FPS** shows the source and enhanced rates, for example `30 → 60 FPS`. The enhanced rate uses Chrome compositor submissions when frame numbers are reliable and valid callbacks otherwise. **Detailed diagnostics** identifies the rate used and reports browser drops and missed callbacks. Actual display FPS requires a separate measurement.
+
+To enable RTX Video HDR or VSR, open **System → Video** in the NVIDIA app. RTX Video HDR enhances SDR video and requires an HDR10-compatible display with Windows HDR enabled. [NVIDIA RTX Video setup and requirements](https://nvidia.custhelp.com/app/answers/detail/a_id/5448)
 
 ## Screenshots
 
-Frame interpolation on a 1080p30 sample with detailed diagnostics and the original player controls visible.
+4K (3840 × 2160) playback with frame interpolation enabled. Detailed diagnostics show a 30 FPS source and 60 FPS submitted to Chrome’s compositor. The original player controls are visible at the bottom.
 
-![Web VFG showing detailed diagnostics over a 1080p video](docs/images/vfg-playback.png)
+![Web VFG detailed diagnostics showing a 4K30 source and 60 FPS compositor submissions](docs/images/vfg-playback.png)
 
-The extension popup in Simplified Chinese. The interface follows Chrome's display language, with English as the fallback.
+The extension popup in English. The interface follows Chrome's display language, with English as the fallback.
 
 ![Web VFG popup with source limits, the video stats selector, and enhancement controls](docs/images/extension-popup.png)
 

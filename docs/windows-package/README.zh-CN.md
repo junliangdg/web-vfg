@@ -6,7 +6,8 @@
 
 1. 将 ZIP 完整解压到固定目录，双击 `Install-Web-VFG.cmd`。按提示打开包内 `build/sdk-cache/nvvfx/licenses` 中的 NVIDIA 许可协议和 AI 产品专用条款，接受时输入 `ACCEPT`。插帧运行库随包提供，安装可离线完成。本机后台为当前 Windows 用户注册。
 2. 在 Chrome 的 `chrome://extensions` 页面开启「开发者模式」，点击「加载已解压的扩展程序」，选择包内的 `chrome-extension` 文件夹。
-3. 刷新视频页，以 1× 播放。在扩展弹窗点击「增强当前视频」或「自动检测并增强」，并允许站点访问。点「关闭并恢复原视频」时，扩展会关闭已启用网站的自动增强。
+3. 刷新视频页，以 1× 播放。打开 Web VFG 弹窗，开启「自动增强」。如果「播放状态」显示「在此站点启用」、「允许本机连接」或「授权检测嵌入视频」，按相应提示操作。
+4. 关闭「自动增强」即可恢复原画面。
 
 需要 Windows x64、支持 WebCodecs HEVC 解码与 MediaStreamTrackGenerator 的 Chrome 148 或更新版本，以及 Ada Lovelace 或 Blackwell 架构的 NVIDIA GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。请使用支持 CUDA 12.8 PTX 即时编译、NVIDIA Maxine VFX 插帧（VFG）和 NVENC 无损 HEVC 的 NVIDIA 驱动。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 

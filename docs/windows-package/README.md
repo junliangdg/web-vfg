@@ -6,7 +6,8 @@
 
 1. Extract the entire ZIP to a folder you plan to keep, then run `Install-Web-VFG.cmd`. Review the NVIDIA Software License Agreement and the Product-Specific Terms for NVIDIA AI Products in `build/sdk-cache/nvvfx/licenses`. If you agree, enter `ACCEPT`. The package includes the VFG runtime for offline installation and registers the native host for the current Windows user.
 2. Open `chrome://extensions`, turn on **Developer mode**, and select **Load unpacked**. Choose the `chrome-extension` folder from the extracted package.
-3. Refresh the video page and play at 1× speed. Open the Web VFG popup and choose **Enhance this video** or **Find and enhance video**. Grant site access if Chrome asks. Select **Turn off and restore video** to restore the original picture and turn off automatic enhancement.
+3. Refresh the video page and play at 1× speed. Open the Web VFG popup and turn on **Automatic enhancement**. If **Playback** shows **Enable on this site**, **Allow local connection**, or **Allow embedded video detection**, follow the prompt.
+4. Turn off **Automatic enhancement** to restore the original picture.
 
 Web VFG requires Windows x64, Chrome 148 or later with HEVC decoding via WebCodecs and MediaStreamTrackGenerator support, and an NVIDIA Ada Lovelace or Blackwell GPU, such as a GeForce RTX 40 or 50 series. Use an NVIDIA driver that supports CUDA 12.8 PTX JIT compilation, Maxine VFX frame generation and lossless HEVC encoding with NVENC. [NVIDIA hardware requirements](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
