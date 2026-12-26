@@ -64,6 +64,9 @@
   "corsPlaybackRestored": {
     "message": "The original playback mode was restored."
   },
+  "corsProbeUnconfirmed": {
+    "message": "The extension could not confirm the test result. Refresh the page and try again."
+  },
   "corsProbesFailed": {
     "message": "The CORS test did not return readable frames. The original player keeps playing."
   },
@@ -78,6 +81,9 @@
   },
   "corsResumeFailed": {
     "message": "Could not restore the playback position."
+  },
+  "corsRuleCleanupFailed": {
+    "message": "Chrome could not remove the previous media rules. Retry enhancement."
   },
   "corsRuleFailed": {
     "message": "Chrome could not create an exact media rule."
@@ -520,7 +526,7 @@
     "message": "Video detection is unavailable on this page."
   },
   "patchedProbeFailed": {
-    "message": "Frames are still unreadable after adding CORS headers."
+    "message": "The playback test failed after adding CORS headers."
   },
   "playerChangedDetecting": {
     "message": "The player changed. Checking again…"

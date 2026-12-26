@@ -64,6 +64,9 @@
   "corsPlaybackRestored": {
     "message": "已恢复原播放方式。"
   },
+  "corsProbeUnconfirmed": {
+    "message": "扩展后台未确认本次试读结果。请刷新页面后重试。"
+  },
   "corsProbesFailed": {
     "message": "CORS 试读未取得可读画面。原播放器继续播放。"
   },
@@ -78,6 +81,9 @@
   },
   "corsResumeFailed": {
     "message": "无法恢复媒体进度。"
+  },
+  "corsRuleCleanupFailed": {
+    "message": "Chrome 未能清除上次的媒体规则。请重试增强。"
   },
   "corsRuleFailed": {
     "message": "Chrome 未能建立媒体精确规则。"
@@ -520,7 +526,7 @@
     "message": "此页面无法检测网页视频。"
   },
   "patchedProbeFailed": {
-    "message": "补充 CORS 响应头后仍无法读取画面。"
+    "message": "补充 CORS 响应头后试读未通过。"
   },
   "playerChangedDetecting": {
     "message": "播放器已变化，正在重新检测。"

@@ -52,6 +52,7 @@ node tools/check-frame-pipeline.mjs
 | 局部变更 | 验收条件 |
 | --- | --- |
 | 跨域规则清理 | 模拟 HLS 直播刷新失败且 Chrome 拒绝第一次删除。确认用原规则 ID 重试后剩余 0 条，原文档和规则令牌收到一次恢复通知。模拟连续两次删除失败，确认取消试读与刷新、仍请求恢复并保留规则 ID，后续清理成功时不重复通知。 |
+| 跨域失败后重试 | 连续删除失败后手动重试和补授权续试须先清旧规则再安装，持续失败须报告错误。活动规则不可重复安装。已读帧但文档变化、权限不足或后台未确认时保留原播放器并说明原因。 |
 | 帧头与下行载荷 | 用 `node tools/check-frame-input.mjs` 检查实际 Host 的原有 12 字节上行和 56 字节下行布局、回包张数、保留位、tick、时长和 `accepted` 顺序。帧流水线脚本注入 56 字节纯头包和携带 6 字节 HEVC 的回包，载荷应分别为 0 和 6 字节，生成轨写入与资源结算继续按原顺序。 |
 
 ## 性能复测
@@ -101,6 +102,8 @@ Host/Worker 离线分段使用 `measure-frame-stages.mjs`，见[60 FPS 离线回
 
 ### 已有跨域试读验收项
 
+回放 Keynote 类型、完整 16 字节的 `206` 密钥，分别验证缓存重验证、独立子清单与密钥、原片报错 4。让同一密钥请求的失败通知晚于试读结果，验证 150 毫秒内可续试，超时、错配、取消及响应不合规时不添加密钥规则。
+
 使用原播放器能播放且无法直接取帧的点播，验证以下条件。
 
 - 入口、子清单、密钥或分片带 URL 片段时精确匹配实际网络地址，保留编码的井号、签名和播放时间。去掉片段后同一地址声明为媒体与密钥须拒绝。
@@ -122,6 +125,16 @@ git worktree add --detach ../web-vfg-experiments d757d0e50c08a4d5ebb4ad8a8d61dd2
 ## 专项验收与实测记录
 
 按专题查找环境、验收条件与逐轮数据。历史命令使用各节注明的版本。[实验总索引](frame-pipeline-experiments.md)
+
+### HLS 密钥试读与重试回归
+
+Windows、Chrome 159.0.8154.113，使用独立配置、本机 Host 和 1280×720、24 FPS 的合成 AES-128 HLS 点播。密钥响应为 `application/vnd.apple.keynote`、`206`、`Content-Length: 16`、`Content-Range: bytes 0-15/16` 和 `Vary: Origin`。以下延迟和规则删除错误均由测试注入，未在用户原站验证触发原因。
+
+- 同一 CDN 的无缓存、304 重验证、带 Vary 的 304 和新鲜缓存四种组合，早期成功快照、本次修复前和修复后均能增强。修复后分别显示 81、83、86、85 张插帧，退出后原视频均为 `readyState 4`，剩余规则为零。[早期快照](../build/hls-smoke-yodLgq/run) · [修复前](../build/hls-smoke-zY0kI2/run) · [修复后](../build/hls-smoke-lI4wIM/run)
+- 延后 60 毫秒处理密钥请求失败事件，修复前报加密 HLS 试读失败，修复后显示 81 张插帧，退出后剩余规则为零。[修复前](../build/hls-smoke-RNnbaa/run/samekeynote304vary.json) · [修复后](../build/hls-smoke-uvAbm9/run/samekeynote304vary.json)
+- 第一次密钥规则安装失败且接下来两次删除均失败。修复前重试没有启动新试读，修复后先清理 4 条旧规则，再启动新试读并显示 184 张插帧。另一次在片尾前停止，确认恢复原 CORS 属性、播放进度继续且剩余规则为零。[修复前](../build/hls-smoke-pkE0Ne/run/samekeynote.json) · [修复后](../build/hls-smoke-DHQUb5/run/samekeynote.json) · [恢复复测](../build/hls-smoke-yclEs5/run/samekeynote.json)
+- 跨来源子清单和独立密钥服务器已获授权时，原片报 `MediaError 4` 的手动试读和原片可播的自动试读分别显示 141 和 63 张插帧。退出后各自恢复原状态。缺少长度与范围的 Keynote 响应仍被拒绝，三组均未遗留规则。[实播报告](../build/hls-smoke-KLPCK3/run)
+- `node tools/check-mvp-policy.mjs`、`node tools/check-frame-pipeline.mjs` 和 `cmake --build --preset windows-release` 通过。策略回归覆盖同一请求的迟到通知、错配、超时、取消、无效长度、规则清理持续失败、补授权续试、文档变化和后台未确认。暂停和跳转期间的重试通过策略回归，未在原站实测。
 
 ### HEVC 解码能力检测
 

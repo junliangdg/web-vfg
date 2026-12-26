@@ -238,6 +238,7 @@ chrome.webRequest.onErrorOccurred.addListener(details => {
     if (details.error === 'net::ERR_FAILED' && missing?.url === details.url) {
       if (missing.failure) rule.response.keyHeaderFailure ??= missing.failure;
       (rule.response.keyMissingOrigin ??= new Map()).set(details.url, missing.match);
+      rule.response.finishKeyWait?.();
     }
   }
 }, scopedMediaRequests);
@@ -398,6 +399,12 @@ async function checkLoopback(tabId, topOrigin, { documentId, origin, failedHls }
     reason = t('loopbackDocumentChanged');
   }
   return { state, status: failedHls ? reason : sentences(reason, t('videoContinues')), settingsSite };
+}
+
+function activeMediaRule(tabId) {
+  const rule = mediaRules.get(tabId);
+  // A cancelled rule can remain in the map solely to retry deletion.
+  if (rule && !rule.controller.signal.aborted) return rule;
 }
 
 async function removeMediaRule(tabId, restore = false, failure) {
@@ -938,6 +945,21 @@ function scheduleLiveRefresh(tabId, rule, due) {
   }, Math.max(0, due - Date.now()));
 }
 
+// The video element can report a load error before webRequest delivers ERR_FAILED.
+function waitForKeyFailure(response, signal) {
+  return new Promise(resolve => {
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      delete response.finishKeyWait;
+      resolve();
+    }
+    const timer = setTimeout(finish, 150);
+    response.finishKeyWait = finish;
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
 async function mediaProbeResult(message, sender) {
   const tabId = sender.tab?.id;
   const rule = mediaRules.get(tabId);
@@ -972,8 +994,9 @@ async function finishMediaProbe(tabId, rule, message) {
         response.otherOrigin || response.otherCredentials || response.credentialsMissing || response.invalidRange))) {
       return { detail: mediaProbeFailure(rule, 'load', message.mediaError) };
     }
-    if (!await currentMediaDocument(tabId, rule)) return {};
-    return { confirmed: await chrome.permissions.contains({ origins: [...rule.sites] }), detail: '' };
+    if (!await currentMediaDocument(tabId, rule)) return { detail: t('playerDocumentUnavailable') };
+    const confirmed = await chrome.permissions.contains({ origins: [...rule.sites] });
+    return { confirmed, detail: confirmed ? '' : t('corsPermissionsMissing') };
   }
   const loadFailed = ['load', 'seek', 'timeout'].includes(message.stage);
   if (loadFailed && message.mode === initialMode && response.redirectUrl && !response.redirectChanged &&
@@ -1003,6 +1026,11 @@ async function finishMediaProbe(tabId, rule, message) {
     } catch {
       return { detail: t('corsRuleFailed') };
     }
+  }
+  if (loadFailed && message.mode === 'anonymous' && response.keyResponsesMissingOrigin?.size &&
+      !response.keyError && !response.keyHttpError && !response.httpError && !response.segmentHttpError) {
+    await waitForKeyFailure(response, rule.controller.signal);
+    if (rule.controller.signal.aborted) return {};
   }
   const canRetry = loadFailed && !response.redirectStatus && !response.otherOrigin && !response.otherCredentials &&
     !response.credentialsMissing;
@@ -1092,6 +1120,10 @@ async function patchMediaCors(tabId, selected, limits, expectedSite) {
   try {
     await mediaRulesReady;
     await removeMediaRule(tabId, true);
+  } catch {
+    throw new LocalizedError(t('corsRuleCleanupFailed'));
+  }
+  try {
     if (entry) await chrome.declarativeNetRequest.updateSessionRules({ addRules: [entry] });
   } catch {
     throw new LocalizedError(t('corsRuleFailed'));
@@ -1289,7 +1321,7 @@ async function followVideo(tracker, preferredTab, requestLoopback = false, embed
       candidate.patchVideo === attemptedPatch.video && hlsSite === attemptedPatch.hlsSite &&
       (!hlsSite || await chrome.permissions.contains({ origins: [hlsSite] }));
     const autoPatch = (retryReady || retryGranted || (candidate.autoPatch && attemptedPatch?.video !== candidate.patchVideo)) &&
-      mediaRules.get(tab.id)?.video !== candidate.patchVideo;
+      activeMediaRule(tab.id)?.video !== candidate.patchVideo;
     if (!candidate.canStart && !candidate.corsRetry && !autoPatch && !(candidate.failedHls && canAsk)) {
       if (candidate.autoPatch && attemptedPatch?.status && candidate.patchVideo === attemptedPatch.video) tracker.status = attemptedPatch.status;
       if (candidate.documentId && candidate.score > 0 && !candidate.waiting) tracker.loopbackIntent.delete(tab.id);
@@ -1451,7 +1483,7 @@ async function handle(message) {
   if (message.type === 'patch-cors') {
     const tab = await chrome.tabs.get(message.tabId);
     if (!await followedSite(following, tab)) throw new LocalizedError(t('followEnhanceFirst', t('popupAutoEnhance')));
-    const currentRule = mediaRules.get(tab.id);
+    const currentRule = activeMediaRule(tab.id);
     if (currentRule && currentRule.documentId === message.documentId && currentRule.video === message.video) return {};
     const limits = frameLimits(preferences.sourceLimits);
     const selected = await inspectTab(tab.id, limits, { playingOnly: true });

@@ -350,12 +350,17 @@ async function tryFailedPlaylist(scenario) {
     if (message.type === 'webvfg-release-media-rule') { order.push('release'); return; }
     order.push(message.mode);
     if (scenario === 'changed') video.currentSrc = secondMedia;
+    if (scenario === 'offline') throw Error('worker unavailable');
     return { confirmed: scenario !== 'revoked' && message.stage === 'ok' };
   } };
   assert.ok(cors.retryPatched(video, brokenUrl, 'rule'));
   await new Promise(setImmediate);
   assert.equal(cors.pending(), false);
   assert.equal(cors.needsPlay(video), scenario === 'manual');
+  if (scenario === 'offline') {
+    assert.match(cors.previousFailure(video), /后台未确认/);
+    assert.equal(cors.inspect(video, false).patchAddress, brokenUrl);
+  }
   if (video.crossOrigin) {
     cors.stopPatched('rule');
     await new Promise(setImmediate);
@@ -364,7 +369,7 @@ async function tryFailedPlaylist(scenario) {
   assert.equal(video.error.code, 4);
   return order;
 }
-for (const scenario of ['changed', 'revoked', 'unreadable']) {
+for (const scenario of ['changed', 'revoked', 'unreadable', 'offline']) {
   assert.deepEqual(await tryFailedPlaylist(scenario), ['probe', 'anonymous', 'release']);
 }
 assert.deepEqual(await tryFailedPlaylist('success'), ['probe', 'anonymous', 'reload', 'play', 'frame', 'restore', 'release']);
@@ -480,7 +485,7 @@ function worker(allowed, embeddedFrames = [], inspectedVideos = {}, visibleEmbed
     windows: { onFocusChanged: event() },
     webNavigation: { getAllFrames: async () => frames, getFrame: async ({ documentId }) => frames.find(frame => frame.documentId === documentId),
       onCommitted: event() },
-    declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async () => {} },
+    declarativeNetRequest: { getSessionRules: async () => [], updateSessionRules: async change => inspectedVideos.updateRules?.(change) },
     webRequest: { onBeforeRedirect: event(), onHeadersReceived: event(), onResponseStarted: event(), onErrorOccurred: { addListener: (listener, filter) => {
       if (filter.types.includes('websocket')) onSocketError = listener;
     } } },
@@ -911,6 +916,43 @@ await recoveryWorker.send('patch-cors')({ documentId: 'document', video: recover
 assert.equal(recoveryWorker.messages.filter(message => message.type === 'webvfg-frame-patch-cors').length, 1);
 assert.ok(!recoveryWorker.nativeActions.includes('start'));
 await recoveryWorker.send('stop')();
+for (const resume of ['manual', 'grant']) {
+  const allowed = new Set(permissionsForRetry);
+  const changes = [];
+  let failures = resume === 'manual' ? 4 : 2;
+  const views = { document: { ...recovery }, updateRules({ removeRuleIds, addRules }) {
+    if (addRules) changes.push(['install', addRules[0].id]);
+    if (removeRuleIds?.length) {
+      changes.push(['remove', ...removeRuleIds]);
+      if (failures-- > 0) throw Error('temporary deletion failure');
+    }
+  } };
+  const retry = worker(allowed, [], views);
+  const request = { documentId: 'document', video: recovery.patchVideo, mediaSite: hlsOrigin + '/*' };
+  await retry.send('follow')();
+  await retry.send('patch-cors')(request);
+  await retry.send('patch-cors')(request);
+  assert.equal(changes.length, 1);
+  const oldId = changes[0][1];
+  await retry.changePermission(false);
+  assert.equal(changes.length, 3);
+  if (resume === 'manual') {
+    await assert.rejects(retry.send('patch-cors')(request), /Chrome 未能清除上次的媒体规则/);
+    await retry.send('patch-cors')(request);
+  } else {
+    views.document.hlsPermission = { kind: 'key', site: keySite };
+    allowed.add(keySite);
+    await retry.changePermission(true);
+    await retry.detectAgain();
+  }
+  const patches = retry.messages.filter(message => message.type === 'webvfg-frame-patch-cors');
+  assert.equal(patches.length, 2, resume);
+  assert.notEqual(patches[0].ruleToken, patches[1].ruleToken);
+  assert.equal(retry.messages.filter(message => message.type === 'webvfg-frame-unpatch-cors').length, 1);
+  assert.deepEqual(changes.slice(1, -1), Array(resume === 'manual' ? 5 : 3).fill(['remove', oldId]));
+  assert.equal(changes.at(-1)[0], 'install');
+  await retry.send('stop')();
+}
 const pendingVideo = { corsFailed: true, patchVideo: 'selected', patchAddress: masterPlaylist,
   hlsPermission: { kind: 'playlist', site: childSite } };
 const largeBlocked = videoPage(3840, 2160, false, { inspect: () => pendingVideo, pending: () => false });
@@ -1022,8 +1064,16 @@ const successfulProbe = () => hlsContext.mediaProbeResult({
   mode: 'anonymous', stage: 'ok', ruleToken: mediaEvents.token,
 }, hlsSender);
 grantedHlsSites.delete(hlsOrigin + '/*');
-assert.equal((await successfulProbe()).confirmed, false);
+const revokedProbe = await successfulProbe();
+assert.equal(revokedProbe.confirmed, false);
+assert.match(revokedProbe.detail, /未授予/);
 grantedHlsSites.add(hlsOrigin + '/*');
+const navigation = hlsContext.chrome.webNavigation;
+const currentFrame = navigation.getFrame;
+navigation.getFrame = async () => ({ documentId: 'replacement' });
+await hlsContext.patchMediaCors(tab.id, { ...recovery, origin: domain, frameId: 0, documentId: 'player' });
+assert.match((await successfulProbe()).detail, /无法检查当前播放器/);
+navigation.getFrame = currentFrame;
 await hlsContext.patchMediaCors(tab.id, { ...recovery, origin: domain, frameId: 0, documentId: 'player' });
 assert.equal((await successfulProbe()).confirmed, true);
 assert.equal((await successfulProbe()).confirmed, undefined);
@@ -1396,6 +1446,27 @@ assert.ok(installedMediaRules.every(rule => rule.condition.resourceTypes[0] === 
 playlistResponses.delete(masterPlaylist);
 const keynoteType = 'application/vnd.apple.keynote';
 const keynoteHeaders = { 'Content-Type': keynoteType, 'Content-Length': '16', 'Content-Range': 'bytes 0-15/16' };
+for (const scenario of ['delayed', 'mismatch', 'cancel', 'late', 'invalid']) {
+  playlistResponses.set(masterPlaylist, new Response(aesPlaylistBody.replace(keyUrl, sameCdnKey)));
+  await startHlsProbe();
+  assert.ok((await reportProbe()).retryWithPlaylist);
+  const before = installedMediaRules.length;
+  const request = { ...hlsRequest, url: sameCdnKey, requestId: 'pending-key' };
+  const headers = scenario === 'invalid' ? { ...keynoteHeaders, 'Content-Length': '17' } : keynoteHeaders;
+  mediaEvents.headers({ ...request, statusCode: 206,
+    responseHeaders: Object.entries(headers).map(([name, value]) => ({ name, value })) });
+  const pending = reportProbe();
+  await new Promise(setImmediate);
+  if (scenario === 'cancel') await hlsContext.removeMediaRule(tab.id);
+  const failure = { ...request, error: 'net::ERR_FAILED' };
+  if (scenario === 'late') await pending;
+  mediaEvents.failed(scenario === 'mismatch' ? { ...failure, requestId: 'other' } : failure);
+  const result = await pending;
+  assert.equal(!!result.retryWithPlaylist, scenario === 'delayed', scenario);
+  if (scenario === 'invalid') assert.match(result.detail, /Content-Length/);
+  assert.equal(installedMediaRules.length, scenario === 'cancel' ? 0 : before + Number(scenario === 'delayed'));
+  playlistResponses.delete(masterPlaylist);
+}
 for (const spacing of ['   ', '\t \t']) {
   await startHlsProbe();
   // Use a manifest that does not depend on the pending child permission.

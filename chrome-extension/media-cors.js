@@ -324,7 +324,7 @@
           }
         } while (diagnosis?.retryWithPlaylist);
         if (ruleToken) {
-          detail = diagnosis?.detail;
+          detail = diagnosis?.detail || (!diagnosis?.confirmed && !diagnosis?.retryWithCredentials ? t('corsProbeUnconfirmed') : '');
           hlsPermission = diagnosis?.hlsPermission;
           if (result.stage !== 'ok' && !diagnosis?.retryWithCredentials) break;
         }
