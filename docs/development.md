@@ -41,3 +41,29 @@ NVRTC 使用构建机本地缓存。标签构建在打包前查找 Boost 源码�
 确认发行方对具体版本的 NVIDIA VFG 运行库具备再分发权限后，在推送标签前将 GitHub Actions 仓库变量 `WEBVFG_VFX_REDISTRIBUTION` 设为 `true`。该变量启用 NVIDIA wheel 的 Actions 缓存，并允许 Windows CI 上传 ZIP 和 SHA-256。缺少该设置时，标签构建仍可执行，发布任务会报错并提示所需设置。设置变量后重新运行该标签的所有任务，让构建任务上传产物。固定版本 wheel 内附的协议可参阅下列条款。[Windows CI](../.github/workflows/windows.yml) · [NVIDIA 软件许可协议](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/NVIDIA-Software-License-Agreement-2025.05.05.pdf) · [NVIDIA AI 产品专用条款](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf)
 
 用 x64 MSVC、CMake 和 PowerShell 可在本地执行 `pwsh -NoProfile -File tools/package-windows.ps1`，输出到 `build/releases`。
+
+## 历史构建与发布验证
+
+### 实验工具清理复核
+
+扩展和现存工具的 JavaScript 语法检查、两项 CI Node 回归、生成轨调度、30 分钟虚拟时钟、4K 读回、显示映射及原生分片检查通过。独立 Release Host 通过 1440p 和 4K 会话的前后 seek、排队重配、暂停下行和单路断开后重启。4K 短缺口两组各 9 张生成帧，编码前后及从每个 IDR 重启解码均逐字节一致。
+
+`windows-dev` 配置和 `windows-release` 构建通过。从空目录构建的 0.7.2 离线 ZIP 通过版本、运行时、内容和 SHA-256 校验。未运行远程标签流水线或重新采集 Chrome 实播。
+
+### CI 标签发布验证记录
+
+- 2026-12-08，本地解析工作流并核对仅匹配 `v*` 标签推送、Windows 打包与校验、产物交接、Release 发布权限及缺少再分发设置时的报错。对现有 0.6.13 验证包运行 CI 校验步骤，`v0.6.13` 通过，`v0.6.12` 因标签与包版本不符而失败。两项 Node.js 回归和 `git diff --check` 通过。GitHub Actions 触发和在线发布未实跑。
+
+### CI 依赖缓存验证记录
+
+- 2026-12-08，在本地 Windows 以 MSVC 19.52 和 CMake 4.3.1 模拟标签构建，只恢复 Boost 源码归档、NVENC 头文件和 NVIDIA VFX wheel，并使用不可用的 HTTPS 代理阻断上游下载。0.6.13 Windows ZIP 生成成功，原生可执行文件、VFX 运行库、Boost 许可、扩展清单和配套 SHA-256 均通过检查。三项缓存准备命令及 `windows-dev` 配置和 Release 构建通过。
+- 工作流 YAML、预热触发条件、恢复与保存路径、标签构建条件及 wheel 再分发开关通过静态检查。空 NVENC 缓存按预期尝试下载，并在网络失败后清理临时文件。两项 Node.js 回归均通过。GitHub Actions 实际缓存恢复和发布未运行。
+
+### 发行包许可证验证记录
+
+- 2026-12-08，本地使用 `tools/package-windows.ps1` 在独立目录构建并生成 0.6.12 验证包。ZIP 根目录的 `LICENSE` 与仓库文件逐字节一致，Boost 和 NVIDIA 许可文件及两份安装指南均在包内，ZIP 完整性和配套 SHA-256 校验通过。
+
+### 开发依赖验证记录
+
+- 在独立构建目录中实测 CMake 首次自动下载并校验 NVENC 头文件及 NVIDIA wheel，随后成功提取运行库。已有缓存时，验证无网络配置、缺失 DLL 的离线补齐和自定义 `NVENC_ROOT`。
+- 本地 `windows-dev` 配置、Release 构建、`windows-clangd`、纯编译模式及发行打包均通过。迁移到纯 CMake 后，在 `PATH` 无 Python 的环境重新验证了离线 Release 构建、单文件补齐和发行打包。发行 ZIP 含完整的 5 个 DLL、5 份许可相关文件及两套扩展语言资源。RTX 实播未测。

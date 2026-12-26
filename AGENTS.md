@@ -3,8 +3,8 @@
 ## 按任务查阅文档
 
 - 产品行为、当前架构、协议和恢复规则见 [规格与设计](docs/web-vfg-design.md)。
-- 取帧、双 WebSocket、Host 处理和 MSE 的并发与背压见 [帧流水线设计](docs/frame-pipeline.md)，A/B 结果和报告路径见 [帧流水线实验与实测](docs/frame-pipeline-experiments.md)。
-- 构建、注册、打包与发布见 [构建与发布](docs/development.md)，回归场景、测量命令及历史功能检查见 [验证指南](docs/verification.md)。
+- 取帧、双 WebSocket、Host 处理和 WebCodecs 生成轨回显的并发与背压见 [帧流水线设计](docs/frame-pipeline.md)，A/B 结果和报告路径见 [帧流水线实验与实测](docs/frame-pipeline-experiments.md)。
+- 构建、注册、打包与发布见 [构建与发布](docs/development.md)，回归场景、性能复测命令及专项验收记录见 [验证指南](docs/verification.md)。
 - 待推进事项及其验证条件见 [实施计划](docs/implementation-plan.md)。判断当前行为时，对照规格与源码。
 
 ## 行为变更
