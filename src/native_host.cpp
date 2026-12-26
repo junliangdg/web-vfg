@@ -33,12 +33,32 @@ using asio::ip::tcp;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+// Little-endian WebSocket headers, mirrored in frame-player.js.
+namespace inputHeader {
+constexpr std::size_t flags = 0;
+constexpr std::size_t pts = 4;
+constexpr std::size_t size = 12;
+}
+
+namespace outputHeader {
+constexpr std::size_t nativeMs = 0;
+constexpr std::size_t readyAt = 4;
+constexpr std::size_t sendAt = 12;
+constexpr std::size_t receivedAt = 20;
+constexpr std::size_t packetId = 28;
+constexpr std::size_t encodedCount = 32;
+constexpr std::size_t vfgMs = 36;
+constexpr std::size_t encodeMs = 40;
+constexpr std::size_t reserved = 44;
+constexpr std::size_t firstTick = 48;
+constexpr std::size_t duration = 52;
+constexpr std::size_t size = 56;
+}
+
 constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
 constexpr std::size_t socketReadChunk = 256 * 1024;
 constexpr std::size_t inputQueueLimit = 4;
-constexpr std::size_t inputHeaderSize = 12;
 constexpr std::size_t maxControlSize = 256;
-constexpr std::size_t outputHeaderSize = 56;
 constexpr std::size_t handshakeHeaderLimit = 64 * 1024;
 constexpr std::string_view uploadPrefix = "/frames?ticket=";
 constexpr std::string_view outputPrefix = "/output?ticket=";
@@ -220,11 +240,11 @@ public:
     InputFrame parseHeader(const Input& input, std::uint32_t slot) const {
         const auto buffer = input.buffer.data();
         const auto data = static_cast<const std::uint8_t*>(buffer.data());
-        if (!pixelCount_ || buffer.size() < inputHeaderSize)
+        if (!pixelCount_ || buffer.size() < inputHeader::size)
             throw HostError("invalid_frame", "Expected a configured video frame.");
         const std::span packet{data, buffer.size()};
-        const auto flags = load<std::uint32_t>(packet, 0);
-        const auto pts = load<double>(packet, 4);
+        const auto flags = load<std::uint32_t>(packet, inputHeader::flags);
+        const auto pts = load<double>(packet, inputHeader::pts);
         if ((!gapReference_ && (flags & gapReferenceInput)) || !validInputFlags(flags) ||
             !std::isfinite(pts) || std::abs(pts) > 1e9)
             throw HostError("invalid_frame", "Invalid video frame format or size.");
@@ -241,12 +261,12 @@ public:
     void admit(Input& input, std::uint32_t slot) {
         if (!input.frame) input.frame = parseHeader(input, slot);
         auto& frame = *input.frame;
-        if (input.bytesRead != inputHeaderSize + frame.pixelBytes)
+        if (input.bytesRead != inputHeader::size + frame.pixelBytes)
             throw HostError("invalid_frame", "Invalid video frame format or size.");
         frame.copyStart = Clock::now();
         if (input.directPixels.empty()) {
             const auto data = static_cast<const std::uint8_t*>(input.buffer.data().data());
-            std::memcpy(inputBuffer(frame).data(), data + inputHeaderSize, frame.pixelBytes);
+            std::memcpy(inputBuffer(frame).data(), data + inputHeader::size, frame.pixelBytes);
             frame.copiedAt = Clock::now();
         } else {
             frame.direct = true;
@@ -283,20 +303,20 @@ public:
         const auto tick = nextTick_;
         nextTick_ += duration * pictures;
         Output output;
-        output.bytes.reserve(outputHeaderSize + result.frame.size());
-        output.bytes.resize(outputHeaderSize);
+        output.bytes.reserve(outputHeader::size + result.frame.size());
+        output.bytes.resize(outputHeader::size);
         output.bytes.insert(output.bytes.end(), result.frame.begin(), result.frame.end());
         const auto packDone = Clock::now();
         const auto packMs = milliseconds(packDone - packStart);
-        store(output.bytes, 0, static_cast<float>(copyMs + milliseconds(encoded.ready - started) + packMs));
-        store(output.bytes, 4, epoch());
-        store(output.bytes, 20, input.arrived);
-        store(output.bytes, 32, count);
-        store(output.bytes, 36, result.vfgMs);
-        store(output.bytes, 40, result.encodeMs);
-        store(output.bytes, 44, 0.0f);
-        store(output.bytes, 48, tick);
-        store(output.bytes, 52, duration);
+        store(output.bytes, outputHeader::nativeMs, static_cast<float>(copyMs + milliseconds(encoded.ready - started) + packMs));
+        store(output.bytes, outputHeader::readyAt, epoch());
+        store(output.bytes, outputHeader::receivedAt, input.arrived);
+        store(output.bytes, outputHeader::encodedCount, count);
+        store(output.bytes, outputHeader::vfgMs, result.vfgMs);
+        store(output.bytes, outputHeader::encodeMs, result.encodeMs);
+        store(output.bytes, outputHeader::reserved, 0.0f);
+        store(output.bytes, outputHeader::firstTick, tick);
+        store(output.bytes, outputHeader::duration, duration);
         output.profile = profiling_;
         if (output.profile) {
             const auto measured = [](float ms) { return ms >= 0 ? json::value(ms) : json::value(nullptr); };
@@ -621,13 +641,13 @@ private:
 
     asio::mutable_buffer nextChunk(Input& input) {
         if (!input.directPixels.empty()) {
-            const auto remaining = input.directPixels.subspan(input.bytesRead - inputHeaderSize);
+            const auto remaining = input.directPixels.subspan(input.bytesRead - inputHeader::size);
             // A fragmented message can end with an empty FIN. Never read past the slot.
             if (remaining.empty()) return asio::buffer(&input.overflow, 1);
             return asio::buffer(remaining.data(), std::min(socketReadChunk, remaining.size()));
         }
         auto end = maxPacket;
-        if (input.bytesRead < inputHeaderSize) end = inputHeaderSize;
+        if (input.bytesRead < inputHeader::size) end = inputHeader::size;
         else if (socket_.got_text() && input.bytesRead < maxControlSize) end = maxControlSize;
 #ifdef WEBVFG_HOST_BUFFER_STUDY
         const auto capacity = input.buffer.capacity();
@@ -647,7 +667,7 @@ private:
             if (error) return self->close();
             input->bytesRead += size;
             if (input->directPixels.empty()) input->buffer.commit(size);
-            else if (input->bytesRead > inputHeaderSize + input->directPixels.size())
+            else if (input->bytesRead > inputHeader::size + input->directPixels.size())
                 return self->fail("invalid_frame", "Invalid video frame format or size.");
             if (self->traceSocketReads_ && size) {
                 const auto completed = Clock::now();
@@ -663,7 +683,7 @@ private:
                 input->lastChunk = completed;
             }
             if (!self->socket_.is_message_done()) {
-                if (size && input->bytesRead == inputHeaderSize && self->socket_.got_binary()) {
+                if (size && input->bytesRead == inputHeader::size && self->socket_.got_binary()) {
                     try {
                         self->reserveInput(*input);
                     } catch (const HostError& failure) {
@@ -833,7 +853,7 @@ private:
         ++outgoingCount_;
         if (output.profile) {
             if (++packetId_ == 0) ++packetId_;
-            store(output.bytes, 28, packetId_);
+            store(output.bytes, outputHeader::packetId, packetId_);
             output.stages[0] = packetId_;
             output.queued = Clock::now();
             output.queueDepth = outgoingVideo_;
@@ -875,7 +895,7 @@ private:
             platform::tcpState(beast::get_lowest_layer(*downlink_).socket().native_handle()) : std::nullopt;
 #endif
         const auto start = Clock::now();
-        if (output->profile) store(output->bytes, 12, epoch());
+        if (output->profile) store(output->bytes, outputHeader::sendAt, epoch());
         const auto data = binary ? asio::buffer(output->bytes) : asio::buffer(output->text);
         downlink_->async_write(data, [self = shared_from_this(), output, start
 #ifdef WEBVFG_HOST_BUFFER_STUDY

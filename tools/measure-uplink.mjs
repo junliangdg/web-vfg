@@ -253,11 +253,11 @@ try {
     const marker = '        stream.send(packet);';
     if (checkPixels) {
       assert.ok(player.includes(send) && player.includes(marker));
-      const append = '      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, original, input);';
+      const append = '      output.append(new Uint8Array(data, outputHeader.size), hevcEntries, original, input);';
       assert.ok(player.includes(append));
       player = player.replace(send, `    const inputHashes = [];
 ${send}`).replace(marker, `        if ((formatFlags & 2) && inputHashes.length < 24) {
-          inputHashes.push(crypto.subtle.digest('SHA-256', new Uint8Array(packet, inputPrefix)).then(digest =>
+          inputHashes.push(crypto.subtle.digest('SHA-256', new Uint8Array(packet, inputHeader.size)).then(digest =>
             [Math.round(input.pts * 1000), Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')]));
           if (inputHashes.length === 24) Promise.all(inputHashes).then(hashes => {
             outputVideo.dataset.inputHashes = JSON.stringify(hashes);
@@ -271,7 +271,7 @@ ${append}`);
       assert.ok(player.includes(send) && player.includes(marker));
       player = player.replace(send, `    const nv12Samples = [];
 ${send}`).replace(marker, `        if ((formatFlags & 2) && input.pts >= 16000 && input.pts < 24000 && nv12Samples.length < 32) {
-          nv12Samples.push({ pts: input.pts, bytes: new Blob([new Uint8Array(packet, inputPrefix)]) });
+          nv12Samples.push({ pts: input.pts, bytes: new Blob([new Uint8Array(packet, inputHeader.size)]) });
         } else if (input.pts >= 24000 && nv12Samples.length && !outputVideo.dataset.nv12Frames) {
           outputVideo.dataset.nv12Frames = JSON.stringify(nv12Samples.map(({ pts, bytes }) => [pts, URL.createObjectURL(bytes)]));
         }

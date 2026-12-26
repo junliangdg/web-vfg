@@ -51,6 +51,7 @@ for (const [width,height,frame,flags] of [
   for (const step of [92,17,17]) { page.advance(step); page.timeout(); await flush(); }
   assert.deepEqual(writes, [333333,350000,366667].map(t => [t,width,height]));
   assert.equal(page.openFrames, 0);
+  assert.deepEqual(page.report().profile.transport.map(row => row.payloadBytes), [0, 6]);
   assert.equal(page.report().media.queued, 0);
   await submit(page, up, 12);
   down.receive(reply(true, 4500));

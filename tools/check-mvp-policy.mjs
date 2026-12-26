@@ -1304,6 +1304,43 @@ late.resolve(new Response(liveBody(1)));
 await refreshing;
 assert.equal(installedMediaRules.length, 0);
 assert.equal(refresh, undefined);
+for (const failures of [1, 2]) {
+  await liveStart();
+  const ruleIds = installedMediaRules.map(rule => rule.id);
+  const ruleToken = mediaEvents.token;
+  const removals = [], restores = [];
+  const sendMessage = hlsContext.chrome.tabs.sendMessage;
+  dnr.updateSessionRules = async mutation => {
+    removals.push(Array.from(mutation.removeRuleIds ?? []));
+    if (removals.length <= failures) throw Error('Injected session rule deletion failure');
+    return updateRules(mutation);
+  };
+  hlsContext.chrome.tabs.sendMessage = async (tabId, message, target) => {
+    if (message.type === 'webvfg-frame-unpatch-cors') restores.push({ tabId, message, target });
+    return sendMessage(tabId, message, target);
+  };
+  try {
+    playlistResponses.set(masterPlaylist, new Response('not a playlist'));
+    await tick();
+    assert.deepEqual(removals, [ruleIds, ruleIds]);
+    assert.equal(refresh, undefined);
+    assert.equal(restores.length, 1);
+    assert.equal(restores[0].tabId, tab.id);
+    assert.equal(restores[0].target.documentId, 'player');
+    assert.equal(restores[0].message.ruleToken, ruleToken);
+    assert.ok(restores[0].message.failure);
+    if (failures === 2) {
+      assert.deepEqual(installedMediaRules.map(rule => rule.id), ruleIds);
+      await hlsContext.removeMediaRule(tab.id, true);
+      assert.deepEqual(removals, [ruleIds, ruleIds, ruleIds]);
+      assert.equal(restores.length, 1);
+    }
+    assert.equal(installedMediaRules.length, 0);
+  } finally {
+    dnr.updateSessionRules = updateRules;
+    hlsContext.chrome.tabs.sendMessage = sendMessage;
+  }
+}
 await liveStart();
 grantedHlsSites.delete(hlsOrigin + '/*');
 const beforeRevoke = manifestRequests.length;

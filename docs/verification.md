@@ -48,6 +48,11 @@ node tools/check-frame-pipeline.mjs
 
 帧链路改动按受影响阶段注入慢 GPU、慢封装、慢读、慢写轨 或进程退出，检查队列有界、在途工作可取消及超时后恢复原画面。覆盖暂停、seek、重配、结果迟到和断线。[帧流水线设计](frame-pipeline.md)
 
+| 局部变更 | 验收条件 |
+| --- | --- |
+| 跨域规则清理 | 模拟 HLS 直播刷新失败且 Chrome 拒绝第一次删除。确认用原规则 ID 重试后剩余 0 条，原文档和规则令牌收到一次恢复通知。模拟连续两次删除失败，确认取消试读与刷新、仍请求恢复并保留规则 ID，后续清理成功时不重复通知。 |
+| 帧头与下行载荷 | 用 `node tools/check-frame-input.mjs` 检查实际 Host 的原有 12 字节上行和 56 字节下行布局、回包张数、保留位、tick、时长和 `accepted` 顺序。帧流水线脚本注入 56 字节纯头包和携带 6 字节 HEVC 的回包，载荷应分别为 0 和 6 字节，生成轨写入与资源结算继续按原顺序。 |
+
 ## 性能复测
 
 用可读取的 1080p30 SDR 样片建立基线，再测受影响的 1440p30、1440p60 或 4K30 档位。涉及传输或编码容量时加测高纹理样片。先注册本机后台，再用 Node.js 22+ 和可见原版 Chrome 走真实扩展弹窗流程。脚本使用独立 Chrome 配置，输出目录须为新目录。[构建与注册](development.md#从源码构建)
@@ -116,6 +121,14 @@ git worktree add --detach ../web-vfg-experiments d757d0e50c08a4d5ebb4ad8a8d61dd2
 ## 专项验收与实测记录
 
 按专题查找环境、验收条件与逐轮数据。历史命令使用各节注明的版本。[实验总索引](frame-pipeline-experiments.md)
+
+### 跨域规则清理与帧头整理
+
+- `node tools/check-mvp-policy.mjs` 和 `node tools/check-frame-pipeline.mjs` 通过。新增断言在修复前分别观察到一次删除后即退出和载荷 `[24, 30]`，修复后验证两次删除尝试、原文档一次恢复通知、后续清理，以及载荷 `[0, 6]`。现有回归覆盖双 WebSocket 握手、回环授权门槛、帧序、接纳额度、慢写轨、seek、重配、换播放器和断线清理。
+- `cmake --preset windows-dev` 通过。默认 `windows-release` 链接时原 Host 正在使用目标文件，另以 `cmake --preset windows-dev -B build/local-cleanup-wire-verification` 和 `cmake --build build/local-cleanup-wire-verification --config Release` 完成构建。用该构建运行 `check-frame-input.mjs` 和 `check-worker-session.mjs`，实际 Host 与 GPU Worker 的分片、精确长度、FIN、ACK、帧头字段、像素格式切换、帧对重置、重配和重连均通过。
+- Windows、Chrome 159.0.8154.113、RTX 4070 Ti（驱动 621.47）。用独立 Chrome 配置与测试 Host，在严格 CSP 的本地 1080p30 带音轨样片中验证双连接直连和增强播放。24 张 NV12 上行样本逐字节一致，32 张 HEVC 解码帧按 PTS 匹配。关闭增强后恢复原视频，音频和控件可用。[实播报告](../build/local-cleanup-wire-verification/chrome-strict-audio-d8000079/run.json) · [像素校验](../build/local-cleanup-wire-verification/chrome-strict-audio-d8000079/pixels.json)
+- 同一样片关闭像素诊断后通过常规严格 CSP 实播，PresentMon 采集和 `summarize-uplink.mjs` 汇总成功，测得下行 HEVC 载荷 4.154 MB/s。[实播报告](../build/local-cleanup-wire-verification/chrome-strict-playback-a883003c/run.json) · [汇总](../build/local-cleanup-wire-verification/chrome-strict-playback-a883003c/summary.json)
+- 规则删除失败和持续失败通过离线故障注入验证。网页 HLS 的 Chrome 故障注入与跨设备实播仍待验证。
 
 ### 取帧与传输
 

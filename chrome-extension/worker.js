@@ -403,13 +403,22 @@ async function checkLoopback(tabId, topOrigin, { documentId, origin, failedHls }
 async function removeMediaRule(tabId, restore = false, failure) {
   const rule = mediaRules.get(tabId);
   if (!rule) return;
+  rule.observing = false;
   rule.controller.abort();
   clearTimeout(rule.liveTimer);
-  if (rule.ids.length) await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: rule.ids });
-  mediaRules.delete(tabId);
-  if (restore) {
-    await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-unpatch-cors', ruleToken: rule.token, failure },
-      { documentId: rule.documentId }).catch(() => {});
+  try {
+    if (rule.ids.length) {
+      const removal = { removeRuleIds: rule.ids };
+      await chrome.declarativeNetRequest.updateSessionRules(removal)
+        .catch(() => chrome.declarativeNetRequest.updateSessionRules(removal));
+    }
+    mediaRules.delete(tabId);
+  } finally {
+    if (restore && !rule.restoreRequested) {
+      rule.restoreRequested = true;
+      await chrome.tabs.sendMessage(tabId, { type: 'webvfg-frame-unpatch-cors', ruleToken: rule.token, failure },
+        { documentId: rule.documentId }).catch(() => {});
+    }
   }
 }
 

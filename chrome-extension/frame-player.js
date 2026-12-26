@@ -23,6 +23,13 @@
   const i420InputFlag = 8;
   const gapReferenceFlag = 1024;
 
+  // Little-endian WebSocket headers, mirrored in native_host.cpp.
+  const inputHeader = { size: 12, flags: 0, pts: 4 };
+  const outputHeader = {
+    size: 56, nativeMs: 0, readyAt: 4, sendAt: 12, receivedAt: 20, packetId: 28,
+    encodedCount: 32, vfgMs: 36, encodeMs: 40, firstTick: 48, duration: 52,
+  };
+
   // copyTo has settled and this slot is exclusive until send returns. V8's
   // shared-to-ordinary byte set is slower than copying eight words per loop.
   function packSharedPixels(packet, offset, pixels) {
@@ -880,7 +887,6 @@
     let originalStyle, copiedStyle, outputVisible = false;
     let padding, videoListeners;
     let width, height, sourceWidth = video.videoWidth, sourceHeight = video.videoHeight;
-    const inputPrefix = 12;
     const inputBuffers = new Map();
     function inputPacket(bytes) {
       const packet = inputBuffers.get(bytes)?.pop();
@@ -889,7 +895,7 @@
       return new ArrayBuffer(bytes);
     }
     const recycleInput = data => {
-      const bytes = data.byteLength - inputPrefix;
+      const bytes = data.byteLength - inputHeader.size;
       if (active && (bytes === width * height * 1.5 || bytes === width * height * 4)) {
         const pool = inputBuffers.get(data.byteLength) ?? [];
         if (pool.length < 4) pool.push(data);
@@ -1771,23 +1777,23 @@
       const { input, formatFlags, copiedAt, measure, timings, pixels } = ready;
       try {
         if (measure && ready.packWaitStarted !== undefined) timings.uplinkPackWaitMs = performance.now() - ready.packWaitStarted;
-        const packet = ready.packet ??= inputPacket(inputPrefix + pixels.byteLength);
+        const packet = ready.packet ??= inputPacket(inputHeader.size + pixels.byteLength);
         if (pixels) {
           const started = measure ? performance.now() : 0;
-          packSharedPixels(packet, inputPrefix, pixels);
+          packSharedPixels(packet, inputHeader.size, pixels);
           if (measure) {
             timings.packMs = performance.now() - started;
             input.copyMs += timings.packMs;
           }
         }
         const prior = previous?.segment === input.segment ? previous : undefined;
-        const next = pairFrame(prior, input, frameInterval(), packet, inputPrefix, formatFlags, width, height,
+        const next = pairFrame(prior, input, frameInterval(), packet, inputHeader.size, formatFlags, width, height,
           settings.gapReferenceV1 === true);
         if (previous && (!input.previous || input.bridged)) counters.captureGaps++;
         if (input.bridged) counters.bridgedGaps++;
         const header = new DataView(packet);
-        header.setUint32(0, formatFlags | (input.previous ? 0 : 1) | (input.keepReference ? gapReferenceFlag : 0), true);
-        header.setFloat64(4, input.pts / 1000, true);
+        header.setUint32(inputHeader.flags, formatFlags | (input.previous ? 0 : 1) | (input.keepReference ? gapReferenceFlag : 0), true);
+        header.setFloat64(inputHeader.pts, input.pts / 1000, true);
         input.original = ready.original;
         ready.original = undefined;
         pending.push(input);
@@ -1795,7 +1801,7 @@
         previous = next;
         if (profile) {
           input.id = nextDiagnosticId++;
-          input.inputPayloadBytes = packet.byteLength - inputPrefix;
+          input.inputPayloadBytes = packet.byteLength - inputHeader.size;
           input.postedAt = absoluteTime();
         }
         stream.send(packet);
@@ -1924,8 +1930,8 @@
           }
         }
         if (!copiedAsync) {
-          ready.packet = inputPacket(inputPrefix + pixelBytes);
-          await copyFrame(frame, new Uint8Array(ready.packet, inputPrefix), copyOptions, ready);
+          ready.packet = inputPacket(inputHeader.size + pixelBytes);
+          await copyFrame(frame, new Uint8Array(ready.packet, inputHeader.size), copyOptions, ready);
         }
         const copiedAt = performance.now();
         if (fallback) fallback.copyCallMs = ready.copyCallMs;
@@ -2182,47 +2188,47 @@
       const input = pending[0];
       if (!input) return;
       const expected = input.previous ? 2 : 1;
-      const prefixSize = 32;
-      if (data.byteLength < prefixSize + 24) return stop(t('hevcPacketInvalid'));
+      if (data.byteLength < outputHeader.size) return stop(t('hevcPacketInvalid'));
+      const payloadBytes = data.byteLength - outputHeader.size;
       const header = new DataView(data);
-      const encoded = header.getUint32(prefixSize, true);
-      if ((encoded === 0) !== (data.byteLength === prefixSize + 24)) return stop(t('hevcPacketInvalid'));
+      const encoded = header.getUint32(outputHeader.encodedCount, true);
+      if ((encoded === 0) !== (payloadBytes === 0)) return stop(t('hevcPacketInvalid'));
       const count = encoded + 1;
       if (count !== expected) return stop(t('frameCountUnexpected'));
       pending.shift();
       if (input.epoch !== epoch || configuring || !output) return drainCapture();
       const measure = profile;
       const receivedAt = measure && performance.now();
-      const worker = measure && header.getFloat32(0, true);
+      const worker = measure && header.getFloat32(outputHeader.nativeMs, true);
       if (measure && input.socketAt !== undefined && socketAt !== undefined) {
-        const backendReady = header.getFloat64(4, true);
+        const backendReady = header.getFloat64(outputHeader.readyAt, true);
         const stages = { at: receivedAt, generation, epoch: input.epoch, sourceId: input.id, pts: input.pts,
           count, first: true, uploadPortMs: input.socketAt - input.postedAt,
           capturedAt: input.now, uploadSocketAt: input.socketAt - performance.timeOrigin, receiveSocketAt: socketAt - performance.timeOrigin,
           socketSendMs: input.sendMs, nativeMs: worker, socketOutsideNativeMs: socketAt - input.socketAt - worker,
           returnPortMs: 0, materializeMs: 0,
-          deliveryWaitMs: performance.timeOrigin + receivedAt - socketAt, payloadBytes: data.byteLength - prefixSize,
+          deliveryWaitMs: performance.timeOrigin + receivedAt - socketAt, payloadBytes,
           backendToPageMs: Math.max(0, performance.timeOrigin + receivedAt - backendReady), rttMs: receivedAt - input.now };
-        const backendReceived = header.getFloat64(20, true);
+        const backendReceived = header.getFloat64(outputHeader.receivedAt, true);
         stages.hostReceivedAt = backendReceived - performance.timeOrigin;
         stages.uploadToBackendMs = Math.max(0, backendReceived - input.postedAt);
         stages.socketToBackendMs = Math.max(0, backendReceived - input.socketAt);
         stages.captureToBackendMs = Math.max(0, backendReceived - (performance.timeOrigin + input.now));
         stages.inputPayloadBytes = input.inputPayloadBytes;
-        const sendAt = header.getFloat64(12, true);
+        const sendAt = header.getFloat64(outputHeader.sendAt, true);
         if (sendAt) {
           stages.hostSendAt = sendAt - performance.timeOrigin;
-          stages.packetId = header.getUint32(28, true);
+          stages.packetId = header.getUint32(outputHeader.packetId, true);
           stages.backendQueueMs = sendAt - backendReady;
           stages.wsToChromeMs = socketAt - sendAt;
         }
-        stages.vfgMs = header.getFloat32(prefixSize + 4, true);
-        stages.encodeMs = Array.from({ length: encoded }, (_, i) => header.getFloat32(prefixSize + 8 + i * 4, true));
+        stages.vfgMs = header.getFloat32(outputHeader.vfgMs, true);
+        stages.encodeMs = encoded ? [header.getFloat32(outputHeader.encodeMs, true)] : [];
         record(measure.transport, { ...stages, backendToUsableMs: stages.backendToPageMs });
       }
       const hevcEntries = [];
-      const hevcDuration = header.getUint32(prefixSize + 20, true);
-      const firstTick = header.getUint32(prefixSize + 16, true);
+      const hevcDuration = header.getUint32(outputHeader.duration, true);
+      const firstTick = header.getUint32(outputHeader.firstTick, true);
       for (let index = 0; index < count; index++) {
         const synthetic = count === 2 && index === 0;
         const tick = firstTick + index * hevcDuration;
@@ -2240,7 +2246,7 @@
       counters.received += encoded;
       const original = input.original;
       input.original = undefined;
-      output.append(new Uint8Array(data, prefixSize + 24), hevcEntries, original, input);
+      output.append(new Uint8Array(data, outputHeader.size), hevcEntries, original, input);
       drainCapture();
     };
     stream.onerror = error => {

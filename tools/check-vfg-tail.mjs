@@ -36,9 +36,9 @@ if (packMode === 'replay') {
   fragments = [];
 }
 // Optionally time only the synchronous copy in an isolated player fixture.
-const packMarker = 'packSharedPixels(packet, inputPrefix, pixels);';
+const packMarker = 'packSharedPixels(packet, inputHeader.size, pixels);';
 const packTimes = [];
-const packCall = packMode === 'set' ? 'new Uint8Array(packet, inputPrefix).set(pixels);' : packMarker;
+const packCall = packMode === 'set' ? 'new Uint8Array(packet, inputHeader.size).set(pixels);' : packMarker;
 const measurePack = packMode && !frames;
 let player = measurePack ? script.replace(packMarker, 'timePack(() => { ' + packCall + ' });') : script;
 if (frames && pairing === 'baseline') {

@@ -134,6 +134,8 @@ async function checkOutputGenerations() {
       assert.equal(settings.generation, generation);
       assert.equal(settings.pixelFormat, 'hevc-midpoint-v1');
       assert.ok(settings.annexB && !settings.init);
+      const profile = generation === 2;
+      up.send(JSON.stringify({ type: 'profile', enabled: profile }));
       let tick = 0;
       for (let index = 0; index < 5; index++) {
         const reset = index === 0 || index === 3;
@@ -147,6 +149,12 @@ async function checkOutputGenerations() {
         assert.deepEqual(JSON.parse(ackMessage.data), { accepted: pts });
         const header = new DataView(data);
         const pictures = reset ? 1 : 2;
+        assert.ok(header.getFloat32(0, true) >= 0);
+        assert.ok(header.getFloat64(4, true) >= header.getFloat64(20, true));
+        assert.ok(header.getFloat64(20, true) > 0);
+        assert.equal(header.getUint32(28, true), profile ? index + 1 : 0);
+        if (profile) assert.ok(header.getFloat64(12, true) >= header.getFloat64(4, true));
+        else assert.equal(header.getFloat64(12, true), 0);
         assert.equal(header.getUint32(32, true), pictures - 1);
         assert.equal(header.getFloat32(44, true), 0);
         if (reset) assert.equal(header.getFloat32(40, true), 0);
