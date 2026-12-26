@@ -444,7 +444,7 @@
           t(rejectConnection ? 'socketHandshakeClosed' : 'socketClosed', code));
         socket.onmessage = ({ data }) => {
           const socketAt = profileId === undefined || typeof data === 'string' ? undefined : absoluteTime();
-          stream.onmessage?.({ data, socketAt });
+          return stream.onmessage?.({ data, socketAt });
         };
         return socket;
       } catch {
@@ -552,10 +552,7 @@
 
   // One ordered writer owns the local anchor until its group is consumed.
   function midpointOutput(element, settings, onFrame, onError, diagnostics, onCreditReleased) {
-    const codec = /codecs="(hvc1\.[^"]+)"/.exec(settings.mime)?.[1];
-    if (!codec) throw new LocalizedError(t('frameProtocolMismatch'));
-    const config = { codec, codedWidth: settings.width, codedHeight: settings.height,
-      hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
+    const config = hevcDecoderConfig(settings);
     let generator, writer;
     const groups = [], decoding = new Map(), sent = new Map();
     const completions = [], recent = new Set();
@@ -833,6 +830,13 @@
     };
   }
 
+  function hevcDecoderConfig(settings) {
+    const codec = /codecs="(hvc1\.[^"]+)"/.exec(settings.mime)?.[1];
+    if (!codec) throw new LocalizedError(t('frameProtocolMismatch'));
+    return { codec, codedWidth: settings.width, codedHeight: settings.height,
+      hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
+  }
+
   function start(video, connection) {
     let limits = connection.limits;
     const stream = frameStream(connection);
@@ -902,7 +906,7 @@
         inputBuffers.set(data.byteLength, pool);
       }
     };
-    let generation = 0, configuring = false, missingSince, setupTimer;
+    let generation = 0, configurationPhase, missingSince, setupTimer;
     let trackRetried = false;
     let lastSourcePts, lastSourceNumber, lastOutputNumber, nextOutputTick, pairSegment = 0;
     let outputOrdinalBreaks = 0;
@@ -1381,7 +1385,7 @@
       show(false, 'statsOutputReconfiguring');
       // A seek may still be collecting cadence samples. Drop all references
       // now and retry negotiation when capture is allowed again.
-      configuring = false;
+      configurationPhase = undefined;
       if (!sourceAllowed()) {
         if (active) {
           reset('statsOutputSourceWaiting');
@@ -1404,7 +1408,7 @@
       for (const slot of nv12Slots) slot.pixels = undefined;
       generation++;
       resetSharedReadback();
-      configuring = true;
+      configurationPhase = 'host';
       reset(generation > 1 ? 'statsOutputReconfiguring' : undefined);
       clearIntervals();
       checkGeometry = true;
@@ -1546,7 +1550,7 @@
       }
       if (!output) {
         counters.sourceFiltered++;
-        if (!configuring) configure();
+        if (!configurationPhase) configure();
         return;
       }
       if (w !== sourceWidth || h !== sourceHeight) return configure();
@@ -2067,7 +2071,7 @@
         return;
       }
       syncPresentation();
-      if (!configuring) {
+      if (!configurationPhase) {
         const w = video.videoWidth, h = video.videoHeight;
         if (w && h && (sourceWidth !== w || sourceHeight !== h)) configure();
       }
@@ -2079,7 +2083,7 @@
     }
 
     stream.onopen = configure;
-    stream.onmessage = ({ data, socketAt }) => {
+    stream.onmessage = async ({ data, socketAt }) => {
       if (!active) return;
       if (typeof data === 'string') {
         try {
@@ -2110,8 +2114,20 @@
               configuration.nv12 !== true || configuration.width !== width || configuration.height !== height) {
             throw new LocalizedError(t('frameProtocolMismatch'));
           }
-          if (configuration.asyncUplink !== true || !configuring) {
+          if (configuration.asyncUplink !== true || configurationPhase !== 'host') {
             throw new LocalizedError(t('frameProtocolMismatch'));
+          }
+          const decoderConfig = hevcDecoderConfig(configuration);
+          configurationPhase = 'decoder';
+          let support;
+          try {
+            support = await VideoDecoder.isConfigSupported(decoderConfig);
+          } catch {
+            // A rejected probe gives no compatibility result.
+          }
+          if (!active || configuration.generation !== generation || configurationPhase !== 'decoder') return;
+          if (!support?.supported) {
+            return failEnhancement(t(support ? 'hevcDecoderUnsupported' : 'hevcDecoderCheckFailed'));
           }
           settings = configuration;
           outputVideo.width = sourceWidth;
@@ -2174,12 +2190,12 @@
           updateProfiling();
           restartStatsWindow();
           status = t('framePlaybackReady');
-          configuring = false;
+          configurationPhase = undefined;
           clearTimeout(setupTimer);
           outputVideo.dataset.ready = 'true';
           report();
         } catch (error) {
-          if (configuring && !(error instanceof LocalizedError) && error.name !== 'SyntaxError')
+          if (configurationPhase && !(error instanceof LocalizedError) && error.name !== 'SyntaxError')
             return recoverTrack();
           failEnhancement(sentences(userMessage(error, 'frameReplyFailed'), t('videoRetained')));
         }
@@ -2196,7 +2212,7 @@
       const count = encoded + 1;
       if (count !== expected) return stop(t('frameCountUnexpected'));
       pending.shift();
-      if (input.epoch !== epoch || configuring || !output) return drainCapture();
+      if (input.epoch !== epoch || configurationPhase || !output) return drainCapture();
       const measure = profile;
       const receivedAt = measure && performance.now();
       const worker = measure && header.getFloat32(outputHeader.nativeMs, true);
@@ -2308,7 +2324,7 @@
       resetPipelineWindow();
       restartStatsWindow();
       syncPresentation();
-      if (stream.readyState === WebSocket.OPEN && output && !configuring &&
+      if (stream.readyState === WebSocket.OPEN && output && !configurationPhase &&
           sourceWidth === video.videoWidth && sourceHeight === video.videoHeight) return;
       configure();
     }

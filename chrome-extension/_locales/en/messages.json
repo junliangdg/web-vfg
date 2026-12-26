@@ -501,6 +501,12 @@
   "trackPlaybackFailed": {
     "message": "The generated video track is unavailable. The original video keeps playing."
   },
+  "hevcDecoderUnsupported": {
+    "message": "This browser does not support the HEVC decoding configuration needed for frame interpolation. The original video keeps playing."
+  },
+  "hevcDecoderCheckFailed": {
+    "message": "Could not check HEVC decoding support. The original video keeps playing."
+  },
   "operationUnsupported": {
     "message": "This operation is unsupported."
   },

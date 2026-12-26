@@ -501,6 +501,12 @@
   "trackPlaybackFailed": {
     "message": "生成视频轨不可用，当前继续播放原视频。"
   },
+  "hevcDecoderUnsupported": {
+    "message": "当前浏览器不支持插帧所需的 HEVC 解码配置，原视频继续播放。"
+  },
+  "hevcDecoderCheckFailed": {
+    "message": "无法检测 HEVC 解码支持，原视频继续播放。"
+  },
   "operationUnsupported": {
     "message": "不支持的操作。"
   },

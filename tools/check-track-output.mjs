@@ -9,7 +9,7 @@ const configs = socket => socket.sent.filter(p => typeof p === 'string').map(p =
 function configure(up, down, overrides) {
   const { generation, width, height, output } = configs(up).at(-1);
   assert.equal(output, 'midpoint-v1');
-  down.receive({ generation, inputWidth: width, inputHeight: height, width, height, nv12: true, i420Input: true,
+  return down.receive({ generation, inputWidth: width, inputHeight: height, width, height, nv12: true, i420Input: true,
     asyncUplink: true, yuvColorV1: true, pixelFormat: 'hevc-midpoint-v1', annexB: true, mime,
     ...(configs(up).at(-1).gapReferenceV1 && {gapReferenceV1:true}), ...overrides });
 }
@@ -37,16 +37,23 @@ for (const [width,height,frame,flags] of [
   [961,541,{ format: 'I420' },0], [800,450,{ rotation: 180 },0], [800,450,{ flip: true },0], [450,800,{ rotation: 90 },0],
   [800,450,{ crop: { x: 1 } },0], [800,450,{ format: 'RGBA' },0],
 ]) {
-  const writes = [], track = { async write(f) { writes.push([f.timestamp, f.displayWidth, f.displayHeight]); } };
+  const writes = [], probes = [];
+  const track = {
+    async isConfigSupported(config) { probes.push(config); return { supported: true }; },
+    async write(f) { writes.push([f.timestamp, f.displayWidth, f.displayHeight]); },
+  };
   const page = fixture('granted', { player, track, width, height, fps: 30, frame });
   const { session, connected } = startPage(page, limits, 'detailed');
   const [up] = page.sockets;
   up.open();
-  const down = page.sockets[1]; down.open(); configure(up, down); await connected;
+  const down = page.sockets[1]; down.open(); await configure(up, down); await connected;
   assert.equal(await submit(page, up, 10), flags | 1);
   down.receive(reply(false));
   assert.equal(await submit(page, up, 11), flags);
   down.receive(reply(true, 1500));
+  assert.deepEqual({ ...probes[0] }, { codec: 'hvc1.1.6.L156.90', codedWidth: width + width % 2,
+    codedHeight: height + height % 2, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
+  assert.deepEqual(track.decoder.config, probes[0]);
   track.decoder.complete();
   for (const step of [92,17,17]) { page.advance(step); page.timeout(); await flush(); }
   assert.deepEqual(writes, [333333,350000,366667].map(t => [t,width,height]));
@@ -60,7 +67,7 @@ for (const [width,height,frame,flags] of [
   stale.error(Error('reset'));
   assert.equal(configs(up).length, 2);
   down.receive(reply(true, 7500));
-  configure(up, down);
+  await configure(up, down);
   stale.complete();
   assert.equal(page.openFrames, 0);
   await submit(page, up, 14);
@@ -82,7 +89,7 @@ for (const overrides of [{ pixelFormat: 'hevc-lossless' }, { annexB: false }, { 
   const [up] = page.sockets;
   up.open();
   const down = page.sockets[1]; down.open(); await connected;
-  configure(up, down, overrides);
+  await configure(up, down, overrides);
   assert.ok(page.sockets.every(socket => socket.readyState === 3));
   assert.ok(!('webVfgHidden' in page.video.dataset));
 }
@@ -106,7 +113,7 @@ for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect']) {
   const { connected } = startPage(page, limits, 'detailed');
   const [up] = page.sockets;
   up.open();
-  const down = page.sockets[1]; down.open(); configure(up, down); await connected;
+  const down = page.sockets[1]; down.open(); await configure(up, down); await connected;
   const old = track.generator;
   if (mode === 'ended') old.onended();
   else {
@@ -138,7 +145,7 @@ for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect']) {
   }
   assert.equal(configs(up).length, 2, mode);
   assert.equal(page.openFrames, 0);
-  configure(up, down);
+  await configure(up, down);
   old.onended();
   assert.equal(up.readyState, 1);
   track.generator.onended();
@@ -147,3 +154,67 @@ for (const mode of ['ended', 'noMatch', 'rejected', 'timeout', 'disconnect']) {
   assert.ok(!('webVfgHidden' in page.video.dataset));
 }
 console.log('Track API absence, configuration rejection, ended, unmatched, timeout and write failure passed.');
+
+for (const [locale, stop, expected] of [
+  ['zh-CN', undefined, /不支持插帧所需的 HEVC 解码配置，原视频继续播放/],
+  ['en-US', undefined, /does not support the HEVC decoding configuration.*original video keeps playing/],
+  ['zh-CN', 'rejection', /无法检测 HEVC 解码支持，原视频继续播放/],
+  ['zh-CN', 'user', /已恢复原始画面/],
+  ['zh-CN', 'disconnect', /连接已关闭/],
+  ['zh-CN', 'timeout', /初始化超时/],
+]) {
+  const probe = Promise.withResolvers();
+  const track = { isConfigSupported: () => probe.promise };
+  const page = fixture('granted', { player, track, locale });
+  const { session, connected } = startPage(page, limits);
+  const [up] = page.sockets;
+  up.open();
+  const [, down] = page.sockets;
+  down.open();
+  await connected;
+  const checking = configure(up, down);
+  page.frame(10);
+  assert.equal(page.copies.length, 0);
+  assert.equal(configs(up).length, 1);
+  assert.equal(track.generator, undefined);
+  if (stop === 'user') session.stop();
+  if (stop === 'disconnect') down.onclose({ code: 1006 });
+  if (stop === 'timeout') page.timeout();
+  if (stop === 'rejection') probe.reject(Error('probe failed'));
+  else probe.resolve({ supported: !!stop });
+  await checking;
+  assert.match(page.document.documentElement.dataset.webVfgLastStatus, expected);
+  assert.ok(page.sockets.every(socket => socket.readyState === 3));
+  assert.equal(configs(up).length, 1);
+  assert.equal(track.generator, undefined);
+  assert.equal(page.openFrames, 0);
+  assert.ok(!('webVfgHidden' in page.video.dataset));
+}
+
+{
+  const probe = Promise.withResolvers();
+  const track = { isConfigSupported: config => config.codedWidth === 1920 ? probe.promise : { supported: true } };
+  const page = fixture('granted', { player, track, width: 1920, height: 1080, fps: 30 });
+  const { session, connected } = startPage(page, limits);
+  const [up] = page.sockets;
+  up.open();
+  const [, down] = page.sockets;
+  down.open();
+  await connected;
+  const oldCheck = configure(up, down);
+  page.video.isConnected = false;
+  const replacement = page.addVideo(1280, 720);
+  page.render(600);
+  for (let index = 0; index < 10; index++) page.frame(index, replacement, 601 + index * 1000 / 30);
+  page.render(1200);
+  assert.equal(configs(up).length, 2);
+  await configure(up, down);
+  const generator = track.generator;
+  assert.ok(generator);
+  probe.resolve({ supported: false });
+  await oldCheck;
+  assert.equal(track.generator, generator);
+  assert.ok(page.sockets.every(socket => socket.readyState === 1));
+  session.stop();
+}
+console.log('HEVC capability detection, original playback fallback and stale probes passed.');

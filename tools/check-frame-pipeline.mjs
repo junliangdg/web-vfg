@@ -86,12 +86,12 @@ assert.equal(stream.transport, 'direct');
 stream.close();
 assert.ok(fast.sockets.every(socket => socket.readyState === 3));
 
-function configurePage(page, capabilities) {
+async function configurePage(page, capabilities) {
   const [upload] = page.sockets;
   upload.open();
   const [, output] = page.sockets;
   output.open();
-  replyConfiguration(upload, output, capabilities);
+  await replyConfiguration(upload, output, capabilities);
   return { upload, output };
 }
 function replyConfiguration(upload, output, capabilities) {
@@ -102,7 +102,7 @@ function replyConfiguration(upload, output, capabilities) {
     return;
   }
   assert.equal(format, 'midpoint-v1');
-  output.receive({ inputWidth: width, inputHeight: height, width, height, generation, pixelFormat: 'hevc-midpoint-v1',
+  return output.receive({ inputWidth: width, inputHeight: height, width, height, generation, pixelFormat: 'hevc-midpoint-v1',
     asyncUplink: true, nv12: true, i420Input: true, yuvColorV1: true, annexB: true,
     mime: 'video/mp4; codecs="hvc1.1.6.L156.90"', returnDiagnostics: true, ...capabilities });
 }
@@ -145,7 +145,7 @@ for (const [locale, errorCode, expected] of [
 ]) {
   const page = fixture('granted', { locale });
   const { connected } = startPage(page);
-  const { output } = configurePage(page);
+  const { output } = await configurePage(page);
   await connected;
   output.receive({ errorCode, error: 'Private Host diagnostic for the log' });
   const status = page.document.documentElement.dataset.webVfgLastStatus;
@@ -177,7 +177,7 @@ for (const [frame, capabilities, flags, reason] of [
 ]) {
   const page = fixture('granted', { frame });
   const { connected, session } = startPage(page, undefined, 'detailed');
-  const { upload } = configurePage(page, capabilities);
+  const { upload } = await configurePage(page, capabilities);
   await connected;
   assert.equal(page.video.callbacks.size, 1);
   page.frame(10);
@@ -228,7 +228,7 @@ function trackReply(tick, pair = false) {
   const writes = [], track = { async write(frame) { writes.push(frame.timestamp); } };
   const page = fixture('granted', { width: 2560, height: 1440, fps: 30, track });
   const { session, connected } = startPage(page, trackLimits, 'detailed');
-  const { upload, output } = configurePage(page, trackConfig);
+  const { upload, output } = await configurePage(page, trackConfig);
   await connected;
   async function send(i) {
     const before = page.copies.length;
@@ -281,7 +281,7 @@ function trackReply(tick, pair = false) {
   const request = JSON.parse(upload.sent.at(-1));
   assert.equal(request.generation, 2);
   assert.equal(request.output, 'midpoint-v1');
-  replyConfiguration(upload, output);
+  await replyConfiguration(upload, output);
   await flush();
   assert.equal(page.report().settings.pixelFormat, 'hevc-midpoint-v1');
   session.stop();
@@ -295,7 +295,7 @@ function trackReply(tick, pair = false) {
   const { session, connected } = startPage(page, trackLimits);
   let rejectPlay;
   page.outputVideo.play = () => new Promise((_, reject) => { rejectPlay = reject; });
-  const { upload, output } = configurePage(page, trackConfig);
+  const { upload, output } = await configurePage(page, trackConfig);
   await connected;
   page.video.dispatchEvent(new Event('seeking'));
   rejectPlay(Error('Track unavailable after seek'));
@@ -307,7 +307,7 @@ function trackReply(tick, pair = false) {
   page.frame(29);
   assert.equal(upload.sent.length, 2);
   assert.deepEqual(JSON.parse(upload.sent[1]), { type: 'configure', output: 'midpoint-v1', gapReferenceV1: true, width: 2560, height: 1440, generation: 2 });
-  replyConfiguration(upload, output);
+  await replyConfiguration(upload, output);
   await flush();
   assert.equal(page.report().settings.pixelFormat, 'hevc-midpoint-v1');
   session.stop();
@@ -319,7 +319,7 @@ function trackReply(tick, pair = false) {
   const player = script.replace('const readbackConcurrency = 2;', 'const readbackConcurrency = 1;');
   const single = fixture('granted', { player });
   const { session, connected } = startPage(single);
-  const { upload } = configurePage(single);
+  const { upload } = await configurePage(single);
   await connected;
   single.frame(10);
   single.frame(11);
@@ -343,7 +343,7 @@ function trackReply(tick, pair = false) {
 
 const page = fixture();
 const { connected } = startPage(page);
-const { upload, output } = configurePage(page);
+const { upload, output } = await configurePage(page);
 await connected;
 page.frame(10);
 page.frame(11);
@@ -383,7 +383,7 @@ assert.equal(counters.asyncNv12Fallbacks, 1);
 const qhd = fixture('granted', { width: 2560, height: 1440, fps: 30 });
 qhd.sourceCadence(qhd.video);
 const { session: qhdSession, connected: qhdConnected } = startPage(qhd, { longSide: 2560, shortSide: 1440, frameRate: 60 });
-const { upload: qhdSocket } = configurePage(qhd);
+const { upload: qhdSocket } = await configurePage(qhd);
 await qhdConnected;
 qhd.frame(10);
 assert.equal(qhd.copies.length, 1);
@@ -422,7 +422,7 @@ assert.equal(qhdCounters.queueDrops, 0);
 {
   const fourK = fixture('granted', { width: 3840, height: 2160, fps: 30 });
   const { connected } = startPage(fourK, { longSide: 3840, shortSide: 2160, frameRate: 60 });
-  const { upload, output } = configurePage(fourK);
+  const { upload, output } = await configurePage(fourK);
   await connected;
   const backlog = 1024 * 1024;
   const hardBacklog = 2 * backlog;
@@ -468,7 +468,7 @@ assert.equal(qhdCounters.queueDrops, 0);
   fourK.video.videoWidth = 1920;
   fourK.video.videoHeight = 1080;
   fourK.timeout();
-  replyConfiguration(upload, output);
+  await replyConfiguration(upload, output);
   fourK.frame(24);
   fourK.copies[5]();
   await flush();
@@ -478,7 +478,7 @@ assert.equal(qhdCounters.queueDrops, 0);
   fourK.video.videoWidth = 3840;
   fourK.video.videoHeight = 2160;
   fourK.frame(25);
-  replyConfiguration(upload, output);
+  await replyConfiguration(upload, output);
   upload.bufferedAmount = hardBacklog;
   fourK.frame(26);
   fourK.advance(80);
@@ -512,7 +512,7 @@ assert.equal(qhdCounters.queueDrops, 0);
 {
   const page = fixture('granted', { width: 3840, height: 2160, fps: 30 });
   const { session, connected } = startPage(page, { longSide: 3840, shortSide: 2160, frameRate: 60 }, 'detailed');
-  const { upload } = configurePage(page);
+  const { upload } = await configurePage(page);
   await connected;
   for (const index of [10, 11]) {
     page.frame(index);
@@ -533,7 +533,7 @@ assert.equal(qhdCounters.queueDrops, 0);
 {
   const page = fixture('granted', { fps: 30 });
   const { session, connected } = startPage(page);
-  const { upload } = configurePage(page);
+  const { upload } = await configurePage(page);
   await connected;
   for (let index = 10; index < 14; index++) {
     page.frame(index);
@@ -560,7 +560,7 @@ assert.equal(qhdCounters.queueDrops, 0);
 {
   const page = fixture('granted', { fps: 30 });
   const { session, connected } = startPage(page);
-  const { upload } = configurePage(page);
+  const { upload } = await configurePage(page);
   await connected;
   upload.bufferedAmount = 100;
   page.frame(10);
@@ -591,7 +591,7 @@ let releaseWrite;
 const stalledTrack = { write() { return new Promise(resolve => { releaseWrite = resolve; }); } };
 const slow = fixture('granted', { fps: 30, track: stalledTrack });
 const slowSession = startPage(slow, undefined, 'detailed');
-const slowSockets = configurePage(slow);
+const slowSockets = await configurePage(slow);
 await slowSession.connected;
 await flush();
 
@@ -644,7 +644,7 @@ assert.equal(slow.openFrames, 1);
 const obsoleteCopy = slow.copies.at(-1);
 slow.video.videoWidth = 6;
 slow.frame(30);
-replyConfiguration(slowSockets.upload, slowSockets.output);
+await replyConfiguration(slowSockets.upload, slowSockets.output);
 await flush();
 
 obsoleteCopy();
@@ -665,7 +665,7 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
 {
   const page = fixture('granted', { fps: 30 });
   const { connected } = startPage(page);
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   await flush();
   const stream = page.outputVideo.srcObject;
@@ -769,7 +769,7 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
   page.render(2250);
   assert.equal(player.nextElementSibling, resized);
   assert.deepEqual(JSON.parse(upload.sent.at(-1)), { type: 'configure', output: 'midpoint-v1', gapReferenceV1: true, width: 4, height: 4, generation: 2 });
-  replyConfiguration(upload, output);
+  await replyConfiguration(upload, output);
   await flush();
   assert.notEqual(page.outputVideo.srcObject, stream);
   output.onclose({ code: 1006 });
@@ -780,7 +780,7 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
 {
   const page = fixture();
   const { connected } = startPage(page);
-  configurePage(page);
+  await configurePage(page);
   await connected;
   page.video.isConnected = false;
   page.render(520);
@@ -792,7 +792,7 @@ assert.ok(slow.sockets.every(socket => socket.readyState === 3));
 
 const stalled = fixture();
 const stalledSession = startPage(stalled);
-const stalledSockets = configurePage(stalled);
+const stalledSockets = await configurePage(stalled);
 await stalledSession.connected;
 stalled.frame(10);
 stalled.frame(11);
@@ -810,7 +810,7 @@ for (const locale of ['zh-CN', 'en-US']) {
   const { session, connected } = startPage(page, undefined, 'compact');
   page.render();
   assert.equal(page.panel.textContent, '30 → — FPS');
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   const diagnostics = () => upload.sent.filter(data => typeof data === 'string')
     .map(data => JSON.parse(data)).filter(packet => packet.type === 'profile');
@@ -886,7 +886,7 @@ for (const locale of ['zh-CN', 'en-US']) {
   const zh = locale === 'zh-CN';
   const page = fixture('granted', { locale });
   const { session, connected } = startPage(page, undefined, 'detailed');
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   const vfg = zh ? 'VFG 流耗时' : 'VFG stream time';
   const encode = zh ? '转色至编码完成' : 'Conversion to encode completion';
@@ -938,7 +938,7 @@ for (const locale of ['zh-CN', 'en-US']) for (const mode of ['compact', 'detaile
   const zh = locale === 'zh-CN';
   const page = fixture('granted', { locale });
   const { session, connected } = startPage(page, undefined, 'off');
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   page.render();
   let at = 200, index = 10, tick = 0, ordinal = 15;
@@ -1036,7 +1036,7 @@ for (const fps of [30, 60]) {
   for (const cut of [false, true]) {
     const page = fixture('granted', { fps });
     const { session, connected } = startPage(page, undefined, 'detailed');
-    const { upload, output } = configurePage(page);
+    const { upload, output } = await configurePage(page);
     await connected;
     page.render();
     let tick = 0;
@@ -1125,7 +1125,7 @@ for (const fps of [30, 60]) {
 for (const pause of [false, true]) {
   const page = fixture('granted', { fps: 30 });
   const { connected } = startPage(page);
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   page.render();
   for (let index = 10; index <= 15; index++) {
@@ -1187,7 +1187,7 @@ for (const pause of [false, true]) {
 for (const mode of ['compact', 'detailed']) {
   const page = fixture('granted', { fps: 60, locale: 'zh-CN' });
   const { session, connected } = startPage(page, undefined, mode);
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   page.render();
   let tick = 0, ordinal = 0;
@@ -1241,7 +1241,7 @@ for (const mode of ['compact', 'detailed']) {
 {
   const page = fixture('granted', { fps: 30 });
   const { session, connected } = startPage(page, undefined, 'detailed');
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   page.render();
   page.frame(10);
@@ -1278,7 +1278,7 @@ for (const mode of ['compact', 'detailed']) {
 for (const change of ['limit', 'resize', 'cadence', 'rate']) {
   const page = fixture();
   const { session, connected } = startPage(page);
-  const { upload } = configurePage(page);
+  const { upload } = await configurePage(page);
   await connected;
   page.frame(10);
   if (change === 'limit') session.setLimits({ ...connection.limits, frameRate: 30 });
@@ -1298,7 +1298,7 @@ for (const change of ['limit', 'resize', 'cadence', 'rate']) {
 {
   const page = fixture();
   const { session, connected } = startPage(page, undefined, 'compact');
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   page.render();
   let reads = 0;
@@ -1341,7 +1341,7 @@ for (const change of ['limit', 'resize', 'cadence', 'rate']) {
 for (const locale of ['zh-CN', 'en-US']) {
   const page = fixture('granted', { locale, fps: 30, onWrap: () => page.advance(2) });
   const { session, connected } = startPage(page, undefined, 'detailed');
-  const { upload } = configurePage(page);
+  const { upload } = await configurePage(page);
   await connected;
   page.frame(10, page.video, 340, 11, 3);
   page.video.readyState = 1;
@@ -1386,7 +1386,7 @@ for (const locale of ['zh-CN', 'en-US']) {
 for (const [width, height] of [[1280, 720], [854, 478], [4, 4]]) {
   const page = fixture('granted', { width, height });
   const { session, connected } = startPage(page);
-  const { upload } = configurePage(page);
+  const { upload } = await configurePage(page);
   await connected;
   const size = width * height * 3 / 2;
   const samples = [1, 2].map(seed => Uint8Array.from({ length: size }, (_, i) => (i * 37 + seed) & 255));
@@ -1420,7 +1420,7 @@ for (const [width, height] of [[1280, 720], [854, 478], [4, 4]]) {
   }
   const page = fixture('granted', { PerformanceObserver });
   const { session, connected } = startPage(page, undefined, 'compact');
-  configurePage(page);
+  await configurePage(page);
   await connected;
   assert.equal(observers.length, 0);
   session.setStatsMode('detailed');
@@ -1467,7 +1467,7 @@ for (const [width, height] of [[1280, 720], [854, 478], [4, 4]]) {
   }
   const page = fixture('granted', { PerformanceObserver });
   const { session, connected } = startPage(page, undefined, 'detailed');
-  configurePage(page);
+  await configurePage(page);
   await connected;
   assert.equal(page.report().profile.longTasks, undefined);
   session.stop();
@@ -1477,7 +1477,7 @@ for (const [width, height] of [[1280, 720], [854, 478], [4, 4]]) {
 for (const result of ['success', 'failure', 'seek']) {
   const page = fixture('granted', { fps: 30 });
   const { session, connected } = startPage(page);
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   const shared = i => isSharedArrayBuffer(page.copyTargets[i].buffer);
   page.frame(10, page.video, 400);
@@ -1517,7 +1517,7 @@ for (const result of ['success', 'failure', 'seek']) {
   if (result === 'failure') {
     page.video.videoWidth = 6;
     page.frame(25, page.video, 5600);
-    replyConfiguration(upload, output);
+    await replyConfiguration(upload, output);
     page.frame(26, page.video, 5700);
     assert.ok(shared(page.copies.length - 1));
     page.copies.at(-1)();
@@ -1531,7 +1531,7 @@ for (const result of ['success', 'failure', 'seek']) {
 for (const fps of [30, 60]) {
   const page = fixture('granted', { fps });
   const { session, connected } = startPage(page, { ...connection.limits, frameRate: fps }, 'detailed');
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   let tick = 0;
   for (let i = 10; i <= 15; i++) {
@@ -1578,7 +1578,7 @@ for (const fps of [30, 60]) {
 {
   const page = fixture('granted', { fps: 30 });
   const { session, connected } = startPage(page);
-  const { upload, output } = configurePage(page);
+  const { upload, output } = await configurePage(page);
   await connected;
   const deltas = [];
   let index = 10;
@@ -1596,7 +1596,7 @@ for (const fps of [30, 60]) {
   assert.equal(page.openFrames, 3);
   page.video.videoWidth = 6;
   page.frame(index + 1, page.video, (index + 1) * 1000 / 30, 59);
-  replyConfiguration(upload, output);
+  await replyConfiguration(upload, output);
   assert.equal(page.report().nominalSourceFps, null);
   session.stop();
   for (const finish of page.copies) finish();
@@ -1620,7 +1620,7 @@ async function sourceRecovery(player, scenario) {
   const page = fixture('granted', { width: 1280, height: 720, fps, player, presentWrites: true });
   const { session, connected } = startPage(page, undefined, 'detailed');
   const historical = !player.includes('function midpointOutput(');
-  const { upload, output } = configurePage(page, { historical });
+  const { upload, output } = await configurePage(page, { historical });
   await connected;
   await flush();
   let tick = 0, last = -1, packet;
@@ -1692,7 +1692,7 @@ if (process.argv[2] === '--capture-ab') {
         onWrap: () => { wrapAt = performance.now(); } });
       const { session, connected } = startPage(page);
       const historical = variant === 'A' && !baseline.includes('function midpointOutput(');
-      const { upload, output } = configurePage(page, { historical });
+      const { upload, output } = await configurePage(page, { historical });
       await connected;
       page.render();
       upload.send = data => { if (typeof data !== 'string') packet = data; };

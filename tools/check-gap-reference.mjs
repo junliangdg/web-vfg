@@ -35,7 +35,7 @@ for (const negotiated of [true,false]) {
   const [up]=target.sockets; up.open(); const down=target.sockets[1]; down.open();
   const c=JSON.parse(up.sent.findLast(x=>typeof x==='string' && JSON.parse(x).type==='configure'));
   assert.equal(c.gapReferenceV1,true);
-  down.receive({width,height,inputWidth:width,inputHeight:height,generation:c.generation,pixelFormat:'hevc-midpoint-v1',
+  await down.receive({width,height,inputWidth:width,inputHeight:height,generation:c.generation,pixelFormat:'hevc-midpoint-v1',
     asyncUplink:true,nv12:true,i420Input:true,yuvColorV1:true,annexB:true,mime:'video/mp4; codecs="hvc1.1.6.L156.90"',
     ...(negotiated&&{gapReferenceV1:true})});
   await connected;

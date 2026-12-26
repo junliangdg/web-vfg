@@ -86,7 +86,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
     close() { this.readyState = Socket.CLOSED; }
     open() { this.readyState = Socket.OPEN; this.onopen?.(); }
     send(data) { this.sent.push(typeof data === 'string' ? data : data.slice(0)); }
-    receive(data) { this.onmessage?.({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) }); }
+    receive(data) { return this.onmessage?.({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) }); }
   }
   const videos = [];
   function addVideo(videoWidth = width, videoHeight = height) {
@@ -184,8 +184,11 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   };
   if (track) Object.assign(context, {
     VideoDecoder: class {
+      static async isConfigSupported(config) {
+        return track.isConfigSupported ? track.isConfigSupported(config) : { supported: true };
+      }
       constructor(callbacks) { Object.assign(this, callbacks); track.decoder = this; }
-      configure() {}
+      configure(config) { this.config = config; }
       decode(chunk) { this.chunk = chunk; if (autoTrack) this.complete(); }
       complete() { this.output(new context.VideoFrame(video, this.chunk)); }
       close() { this.state = 'closed'; }

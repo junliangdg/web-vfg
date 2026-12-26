@@ -7,7 +7,7 @@
 - 在 Windows x64 上使用原版 Chrome 148 或更新版本实时对网页视频插帧，目标是源帧率的 2 倍。扩展读取原视频元素的已解码帧，保留原播放器的音频、控件、进度条和源地址。
 - 支持以 1× 播放、Chrome 可读取的非 DRM SDR 视频。弹窗可设置源分辨率上限（720P、1080P、1440P、2160P）和源帧率上限（24、30、45、60 FPS）。默认 1440P、45 FPS。长边、短边及帧率均包含边界，横屏和竖屏使用同一规则。
 - 在当前活动标签页自动选择主视频。阈值或清晰度改变、播放器重建或切换到其他已授权站点后重新检测。超限、失败或关闭增强时恢复原画面。增强开关、已启用站点、开启阈值和统计设置跨扩展重启保存。
-- 使用有界异步上行维持取帧吞吐量。仅生成帧通过 NVENC 无损 HEVC 返回 Chrome。Chrome 需支持 WebCodecs HEVC 解码与 MediaStreamTrackGenerator。安装与播放使用随包提供的 C++ 后台和 NVIDIA 运行库，无需 Python。[安装指南](windows-package/README.zh-CN.md)
+- 使用有界异步上行维持取帧吞吐量。仅生成帧通过 NVENC 无损 HEVC 返回 Chrome。Chrome 需支持 WebCodecs HEVC 解码与 MediaStreamTrackGenerator。浏览器无法使用 Host 协商的 HEVC 解码配置时，弹窗提示原因，原视频继续播放。安装与播放使用随包提供的 C++ 后台和 NVIDIA 运行库，无需 Python。[安装指南](windows-package/README.zh-CN.md)
 - Windows x64 上的 NVIDIA Maxine VFX 插帧（VFG）要求 Ada Lovelace 或 Blackwell 架构的 GPU，对应 GeForce RTX 40 系列和 RTX 50 系列。驱动需支持 CUDA 12.8 PTX 即时编译、VFG 和 NVENC 无损 HEVC。[NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
 ## 扩展弹窗
