@@ -12,6 +12,8 @@
 
 ### 取帧与传输
 
+- [播放器扫描与 Worker 完成通知](experiments/capture-transport.md#播放器扫描与-worker-完成通知)
+- [4K60 下行缓冲与原帧移交](experiments/capture-transport.md#4k60-下行缓冲与原帧移交)
 - [真实网页回退统计与原生读回扩展](experiments/capture-transport.md#真实网页回退统计与原生读回扩展)
 - [原生上行与本地显示分离](experiments/capture-transport.md#原生上行与本地显示分离)
 - <a name="http-post-上传与-websocket-续写"></a>[HTTP POST 上传与 WebSocket 续写](experiments/capture-transport.md#http-post-上传与-websocket-续写)

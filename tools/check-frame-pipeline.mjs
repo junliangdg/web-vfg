@@ -388,6 +388,8 @@ for (const [frame, capabilities, flags, reason] of [
   page.copyTargets[0].fill(42);
   page.copies[0]();
   await flush();
+  assert.equal(page.clonedFrames, 0);
+  assert.equal(page.openFrames, 1, 'Only the local original should remain after readback');
   const [packet] = uploaded(upload);
   assert.equal(new DataView(packet).getUint32(0, true), flags | 1);
   assert.deepEqual([...new Uint8Array(packet, 12)], Array(flags ? 24 : 64).fill(42));

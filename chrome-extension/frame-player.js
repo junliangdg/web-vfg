@@ -246,12 +246,13 @@
     return false;
   }
 
-  function candidates(root, matches) {
-    return Array.from(root.querySelectorAll('*')).flatMap(element => {
-      const found = matches(element) ? [element] : [];
-      if (element.shadowRoot) found.push(...candidates(element.shadowRoot, matches));
-      return found;
-    });
+  function candidates(root, matches, found = []) {
+    for (const element of Array.from(root.querySelectorAll('*'))) {
+      if (matches(element)) found.push(element);
+      const shadow = element.shadowRoot;
+      if (shadow) candidates(shadow, matches, found);
+    }
+    return found;
   }
 
   function visibleEmbeds() {
@@ -1487,7 +1488,7 @@
       status = t('resolutionSetup', sourceWidth, sourceHeight);
       try {
         if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk || !globalThis.MediaStreamTrackGenerator ||
-            !globalThis.MediaStream || !globalThis.VideoFrame?.prototype.clone) return failEnhancement(t('trackPlaybackFailed'));
+            !globalThis.MediaStream || !globalThis.VideoFrame?.prototype.copyTo) return failEnhancement(t('trackPlaybackFailed'));
         stream.send(JSON.stringify({ type: 'configure', width, height, generation, output: 'midpoint-v1', gapReferenceV1: true }));
       } catch {
         failEnhancement(t('configureSendFailed'));
@@ -2040,7 +2041,11 @@
         input.copyMs = copiedAt - now;
         if (!active || input.epoch !== epoch) return;
         if (probe && flags) retry.retryAt = 0;
-        ready.original = anchor.clone();
+        // Hand the live frame to the output queue. finishCopy closes only the
+        // source left over when the anchor is a canvas snapshot.
+        ready.original = anchor;
+        if (anchor === decoded) ready.decoded = undefined;
+        else ready.anchor = undefined;
         ready.copiedAt = copiedAt;
         ready.formatFlags = flags;
         if (measure) ready.timings = { wrapMs, captureWaitMs: retained ? begin - now : 0,

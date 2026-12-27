@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -181,9 +182,11 @@ void run(std::FILE* out, const NvidiaOptions& options, const std::string& mappin
         }
 #endif
         std::atomic_thread_fence(std::memory_order_release);
-        FrameNotice ready{FrameNoticeKind::pictureReady, request.group, outputSlot};
-        if (!send(out, &ready, sizeof(ready)) ||
-            !send(out, &descriptor, sizeof(descriptor))) return;
+        const FrameNotice ready{FrameNoticeKind::pictureReady, request.group, outputSlot};
+        FrameReplyBytes reply;
+        std::memcpy(reply.data(), &ready, sizeof(ready));
+        std::memcpy(reply.data() + sizeof(ready), &descriptor, sizeof(descriptor));
+        if (!send(out, reply.data(), reply.size())) return;
     }
 }
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(web_vfg VERSION 0.7.2 LANGUAGES CXX)
+project(web_vfg VERSION 0.7.3 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Web VFG requires Windows and MSVC.")

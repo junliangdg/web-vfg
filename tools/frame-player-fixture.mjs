@@ -13,7 +13,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   wallClock = Date } = {}) {
   const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [], copyFormats = [], notifications = [];
   let messageHandler;
-  let openFrames = 0;
+  let openFrames = 0, clonedFrames = 0;
   const autoTrack = track === undefined;
   const timestamps = new Map();
   let ordinal = 0;
@@ -142,6 +142,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
       format = 'NV12';
       colorSpace = { transfer: 'bt709', primaries: 'bt709', matrix: 'bt709', fullRange: false };
       constructor(element, options) {
+        if (element instanceof context.VideoFrame) assert.ok(!element.closed, 'Using a closed frame');
         if (element instanceof Video && (legacy || !options)) onWrap?.();
         this.timestamp = options?.timestamp ?? element.timestamp;
         this.displayWidth = options?.displayWidth ?? element.displayWidth ?? element.videoWidth ?? element.width;
@@ -160,8 +161,12 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
         copyTargets.push(destination);
         return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
       }
-      clone() { return new this.constructor(this); }
-      close() { openFrames--; }
+      clone() { clonedFrames++; return new this.constructor(this); }
+      close() {
+        assert.ok(!this.closed, 'Frame closed twice');
+        this.closed = true;
+        openFrames--;
+      }
     },
     location: { hostname: 'video.example' }, performance: { timeOrigin: 1000, now: () => now },
     navigator: { permissions: { query: async ({ name }) => {
@@ -217,6 +222,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
     notifications,
     message(message) { return new Promise(resolve => messageHandler(message, {}, resolve)); },
     copyOptions, copyFormats, get openFrames() { return openFrames; },
+    get clonedFrames() { return clonedFrames; },
     get panel() { return panel; },
     get outputVideo() { return outputVideo; },
     get sourceBuffer() { return sourceBuffer; },

@@ -152,7 +152,8 @@ try {
           arrivedAtHost: ingress[i][1], admittedAtHost: ingress[i][2], writeFinishedAtHost: details.writeDoneEpoch,
           hostSendQueueMs: details.hostSendQueueMs, hostOutputQueueDepth: details.outputQueueDepth,
           read: row[9] ?? undefined, socketTiming: details.socketTiming, inputSlot: details.inputSlot,
-          directInput: details.directInput,
+          directInput: details.directInput, muxMs: details.muxMs, outputBufferReused: details.outputBufferReused,
+          bitstreamDeliveryMs: details.bitstreamDeliveryMs,
           buffers: details.buffers });
       }
       return;
@@ -254,8 +255,9 @@ try {
   for (const name of ['ackMs', 'replyMs', 'notifyMs', 'sendMs', 'scheduleMs', 'bytes']) {
     stages[name] = stats(groups.slice(warmup).map(group => group[name]));
   }
-  for (const name of ['hostQueueMs', 'hostInputCopyMs', 'hostWorkerQueueMs']) {
-    stages[name] = stats(hostTrace.slice(warmup).map(group => group[name]));
+  for (const name of ['hostQueueMs', 'hostInputCopyMs', 'hostWorkerQueueMs', 'muxMs', 'bitstreamDeliveryMs']) {
+    stages[name] = stats(hostTrace.slice(warmup).flatMap((trace, index) =>
+      name === 'bitstreamDeliveryMs' && !groups[warmup + index].bytes ? [] : [trace[name]]));
   }
   // performance.now() is shared by both boundaries here. Never subtract Host wall time from it.
   const intervals = groups.slice(warmup + 1).map((group, i) => group.sent - groups[warmup + i].sent);

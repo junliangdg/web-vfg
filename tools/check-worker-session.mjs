@@ -115,6 +115,7 @@ async function receivePicture(pts, count) {
   assert.equal(data.getUint32(52, true), 1500);
   if (qhdFile) assert.equal(data.getUint32(28, true), ++group);
   tick += count * data.getUint32(52, true);
+  return data;
 }
 
 async function picture(width, height, flags, pts, count) {
@@ -144,6 +145,16 @@ async function checkSyntheticSession() {
   await receivePicture(0, 1);
   await picture(800, 450, 0, 1 / 30, 2);
   await picture(800, 450, 2, 2 / 30, 2);
+  // Reuse a profiled packet for a header-only reply with profiling disabled.
+  up.send(JSON.stringify({ type: 'profile', enabled: true }));
+  sendPicture(800, 450, 2, 3 / 30);
+  const profiled = await receivePicture(3 / 30, 2);
+  assert.ok(profiled.getUint32(28, true) && profiled.getFloat64(12, true));
+  up.send(JSON.stringify({ type: 'profile', enabled: false }));
+  sendPicture(800, 450, 3, 4 / 30);
+  const reset = await receivePicture(4 / 30, 1);
+  assert.equal(reset.getUint32(28, true), 0);
+  assert.equal(reset.getFloat64(12, true), 0);
   await disconnect(up);
   await connect(800, 450);
   await configure(800, 450, 1);

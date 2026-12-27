@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -22,11 +23,13 @@ FrameWorker::Result FrameWorker::enhance(const FrameRequest& request, const std:
 
     Result result{};
     const auto* begin = bitstream_ + request.outputSlot * sharedOutputSlotBytes;
-    read(bytes(notice));
+    FrameReplyBytes reply;
+    read(reply);
+    std::memcpy(&notice, reply.data(), sizeof(notice));
     if (notice.kind != FrameNoticeKind::pictureReady || notice.group != request.group || notice.slot != request.outputSlot)
         throw std::runtime_error("Unexpected NVIDIA worker output group or slot.");
     BitstreamDescriptor descriptor;
-    read(bytes(descriptor));
+    std::memcpy(&descriptor, reply.data() + sizeof(notice), sizeof(descriptor));
     if (descriptor.index || descriptor.count > 1 || descriptor.size > sharedOutputSlotBytes ||
         (descriptor.size == 0) != (descriptor.count == 0))
         throw std::runtime_error("Invalid NVIDIA bitstream descriptor.");

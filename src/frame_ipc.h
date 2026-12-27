@@ -3,6 +3,7 @@
 #include "frame_input.h"
 #include "frame_limits.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,3 +38,6 @@ struct BitstreamDescriptor {
 };
 
 static_assert(sizeof(FrameRequest) == 16 && sizeof(FrameNotice) == 12 && sizeof(BitstreamDescriptor) == 64);
+
+// The pipe sends the two fields back to back, without C++ struct padding.
+using FrameReplyBytes = std::array<std::uint8_t, sizeof(FrameNotice) + sizeof(BitstreamDescriptor)>;

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -58,6 +59,7 @@ constexpr std::size_t size = 56;
 constexpr std::size_t maxPacket = maxRgbaFrameBytes + 16;
 constexpr std::size_t socketReadChunk = 256 * 1024;
 constexpr std::size_t inputQueueLimit = 4;
+constexpr std::size_t maxSpareOutputBytes = 8 * 1024 * 1024;
 constexpr std::size_t maxControlSize = 256;
 constexpr std::size_t handshakeHeaderLimit = 64 * 1024;
 constexpr std::string_view uploadPrefix = "/frames?ticket=";
@@ -287,7 +289,7 @@ public:
         return {worker_.enhance(request, inputConsumed), Clock::now(), outputSlot};
     }
 
-    Output pack(const Input& input, const EncodedFrame& encoded) {
+    Output pack(const Input& input, const EncodedFrame& encoded, FrameBytes bytes) {
         const auto packStart = Clock::now();
         const auto& frame = *input.frame;
         const auto copyMs = milliseconds(frame.copiedAt - frame.copyStart);
@@ -303,7 +305,11 @@ public:
         const auto tick = nextTick_;
         nextTick_ += duration * pictures;
         Output output;
-        output.bytes.reserve(outputHeader::size + result.frame.size());
+        const auto size = outputHeader::size + result.frame.size();
+        const bool reused = bytes.capacity() >= size;
+        // Successive keyframes can set slightly larger high-water marks.
+        bytes.reserve(size <= maxSpareOutputBytes ? std::bit_ceil(size) : size);
+        output.bytes = std::move(bytes);
         output.bytes.resize(outputHeader::size);
         output.bytes.insert(output.bytes.end(), result.frame.begin(), result.frame.end());
         const auto packDone = Clock::now();
@@ -339,6 +345,7 @@ public:
                 {"encodeWaitMs", result.encodeWaitMs}});
             auto& details = output.stages.back().as_object();
             details["directInput"] = frame.direct;
+            details["outputBufferReused"] = reused;
 #ifdef WEBVFG_HOST_BUFFER_STUDY
             details["inputSlot"] = frame.slot;
             if (input.readChunks) {
@@ -600,6 +607,7 @@ private:
         ready_ = {};
         encoded_ = {};
         spare_.clear();
+        spareOutput_ = FrameBytes{};
     }
 
     void read() {
@@ -803,11 +811,11 @@ private:
             if (!error && self->packing_ && Clock::now() >= self->packDeadline_.expiry())
                 self->fail("frame_processing_failed", "HEVC packet assembly timed out.");
         });
-        asio::post(packers_, [self, job = std::move(job)]() mutable {
+        asio::post(packers_, [self, job = std::move(job), bytes = std::move(spareOutput_)]() mutable {
             std::optional<Output> output;
             std::string error;
             try {
-                output = self->processor_.pack(*job.first, job.second);
+                output = self->processor_.pack(*job.first, job.second, std::move(bytes));
             } catch (const std::exception& failure) {
                 error = failure.what();
             }
@@ -949,7 +957,16 @@ private:
         outputBufferBytes_ -= output->bytes.capacity();
 #endif
         --outgoingCount_;
-        if (!output->bytes.empty()) --outgoingVideo_;
+        if (!output->bytes.empty()) {
+            --outgoingVideo_;
+            // Only the input executor recycles completed writes. Clear even the
+            // header so a non-profiled packet cannot inherit timing fields.
+            const auto capacity = output->bytes.capacity();
+            if (!failing_ && capacity <= maxSpareOutputBytes && capacity > spareOutput_.capacity()) {
+                output->bytes.clear();
+                spareOutput_ = std::move(output->bytes);
+            }
+        }
         if (traceSocketReads_) updateReadStall(Clock::now());
         if (output->profile) {
             sendTrace_.push_back(std::move(output->stages));
@@ -1003,6 +1020,7 @@ private:
     std::array<bool, sharedInputSlots> inputSlots_{};
     std::array<bool, sharedOutputSlots> outputSlots_{};
     std::vector<beast::flat_buffer> spare_;
+    FrameBytes spareOutput_;
     unsigned idleFrames_{}, releasedViews_{};
 #ifdef WEBVFG_HOST_BUFFER_STUDY
     int receiveSize_{};

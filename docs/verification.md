@@ -58,6 +58,16 @@ node tools/check-frame-pipeline.mjs
 | 跨域失败后重试 | 连续删除失败后手动重试和补授权续试须先清旧规则再安装，持续失败须报告错误。活动规则不可重复安装。已读帧但文档变化、权限不足或后台未确认时保留原播放器并说明原因。 |
 | 帧头与下行载荷 | 用 `node tools/check-frame-input.mjs` 检查实际 Host 的原有 12 字节上行和 56 字节下行布局、回包张数、保留位、tick、时长和 `accepted` 顺序。帧流水线脚本注入 56 字节纯头包和携带 6 字节 HEVC 的回包，载荷应分别为 0 和 6 字节，生成轨写入与资源结算继续按原顺序。 |
 
+### 下行缓冲与原帧移交
+
+逐包扩容和分档扩容分别记录未命中数、超过 1 ms 的封装次数和 P99。检查分档容量不写入帧长，纯头回包仍为 56 字节。
+
+用同一 4K60 源区间和设备交错 A/B/B/A。Host 分别统计缓冲命中、封装、ACK、完整回包 P95/P99 与交付数，核对帧序、长度和像素。验证下行慢读、重配、断线、关闭诊断后头字段清零，失败恢复原画面。扩展用相同 Host 对照源帧克隆次数、接纳、写轨、匹配呈现与延迟，覆盖 NV12、I420、RGBA、旧读回、暂停、seek、重配和断线，确认不提前关闭或遗留帧。局部成本和实显收益分开报告。
+
+### 播放器扫描与 Worker 完成通知
+
+在 Chrome 对有嵌套开放 Shadow DOM 和内嵌文档的页面验证候选身份、顺序、过滤和替换。固定节点数和候选分布交错测量扫描时间，覆盖小页面和大页面。用同一 4K60 样片交错对照，记录码流复制完成到 Host 读齐、封装和完整回包的 P95/P99。核对帧序、字节数、像素往返、`accepted`、慢下行、重配和断线恢复。可见 Chrome 按同一源 PTS 比较写轨和实显。
+
 ### 原生 YUV 上行隔离验收
 
 真实网页按报告中指定的源 PTS 半开区间统计已发送帧。分别列出完整回显和只上行的历史实验，排除本地样片、探针、重复报告和未覆盖区间的轮次。按实际上传格式统计 NV12、I420、RGBA 的帧数，按 RGBA 原因和原始格式拆分，按补齐后的输入尺寸计算相对 4:2:0 的额外像素字节。缺失原因记为未知。读回尝试单列，不替代发送统计。
@@ -174,6 +184,23 @@ git worktree add --detach ../web-vfg-experiments d757d0e50c08a4d5ebb4ad8a8d61dd2
 在该工作树查看 `docs/verification.md` 和 `docs/frame-pipeline-experiments.md` 的对应章节。部分隔离构建另需 Git 对象 `264b902`。样片、SDK 缓存和原始报告位于各次实验所列的本机 `build` 路径，按章节准备。
 
 ## 专项验收与实测记录
+
+### 播放器扫描与 Worker 完成通知回归
+
+2026-12-27，Windows x64 Release、RTX 4070 Ti、驱动 621.47、Chrome 159.0.8154.113。两项优化前的基线已包含下行缓冲复用和原帧移交。[A/B 数据与范围](experiments/capture-transport.md#播放器扫描与-worker-完成通知)
+
+- `windows-dev` 配置、`windows-release` 构建、MVP、帧流水线、生成轨输出和调度、30 分钟虚拟时钟、4K 读回、显示映射及缺口参考回归通过。
+- 独立 Chrome 的嵌套 Shadow DOM、同源内嵌文档、候选顺序、移除与重挂载检查通过。可见严格 CSP 页实播确认能发现播放器、完成增强并恢复源画面。
+- 原生分片输入和关闭回归通过。合并版通过 1440p 和 4K 前后 seek、排队重配、暂停下行、上下行单路断开和重启。新 Host 配旧 Worker、旧 Host 配新 Worker 的两种会话均通过 NV12、RGBA、重配和重连。
+- 4K HEVC 两组各 9 张生成帧，编码前、完整解码后和从 IDR 重启解码均逐字节一致。`build/gap-reference-pixels-1798348458485` 保存输出。
+
+### 下行视频缓冲复用和原帧移交回归
+
+2026-12-27，Windows x64 Release、RTX 4070 Ti、驱动 621.47。[4K60 A/B 方法、结果与报告路径](experiments/capture-transport.md#4k60-下行缓冲与原帧移交)
+
+- `cmake --preset windows-dev` 与 `cmake --build --preset windows-release` 通过。离线回放临时启用 `WEBVFG_FRAME_STAGE_CHECK`，最终关闭并重建。未修改本机注册。
+- Node 的 `check-mvp-policy`、`check-frame-pipeline`、`check-track-output`、`check-track-scheduling`、`check-track-clock`、`check-gap-reference`、`check-4k-readback` 和 `check-display-frames` 通过。夹具核对 NV12、I420、RGBA 完成后只保留一个本地帧且未克隆，检测重复关闭与用已关闭帧构造新帧。30 分钟虚拟时钟释放 108000 组，最终持有 0 张。
+- 最终 Host 的 `check-frame-input`、`check-host-shutdown` 和 `check-worker-session` 两种模式通过。覆盖分片、纯头、关闭诊断后的发送时间与包号清零，1440p 与 4K 前后跳转、排队重配、暂停下行、单侧断开和重启。`check-gap-reference-pixels` 的 4K 两组各 9 张生成帧，编码前、解码后以及从 IDR 重启解码均逐字节一致。报告位于 `build/gap-reference-pixels-1798347500383`。
 
 ### 原生 YUV 隔离复核
 
