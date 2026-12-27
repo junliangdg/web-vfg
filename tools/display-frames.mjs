@@ -29,6 +29,32 @@ function parsePresents(csv, gpuPid) {
   }).sort((a, b) => a.ts - b.ts);
 }
 
+// A video overlay presents inside DComp. For a composited browser surface,
+// Chrome can present the swap chain immediately before the DComp commit.
+export function createPresentMatcher(events, gpuPid, resources, calls) {
+  const gpu = events.filter(e => e.pid === gpuPid && e.ph === 'X');
+  const commits = gpu.filter(e => e.name === 'DCompPresenter::Present').sort((a, b) => a.ts - b.ts);
+  const surfaces = gpu.filter(e => e.name === 'DXGISwapChainImageBacking::Present');
+  const overlays = gpu.filter(e => e.name === 'SwapChainPresenter::VideoProcessorBlt');
+  return resource => {
+    const index = commits.findIndex(c => c.ts >= resource.ts);
+    if (index < 1) return;
+    const c = commits[index], prev = commits[index - 1];
+    if (resource.ts < prev.ts + prev.dur || c.ts - resource.ts > 5000 ||
+        one(resources.filter(e => e.ts > prev.ts && e.ts <= c.ts)) !== resource) return;
+    const end = c.ts + c.dur;
+    const call = one(calls.filter(p => p.ts >= resource.ts && p.ts <= end));
+    if (!call || commits[index + 1]?.ts <= call.ts) return;
+    if (call.ts >= c.ts) return call;
+    const surface = one(surfaces.filter(e => e.ts >= resource.ts && e.ts < c.ts));
+    if (!surface || !(surface.dur > 0) || surface.tid === undefined || surface.tid !== c.tid ||
+        surface.ts > call.ts || surface.ts + surface.dur < call.ts ||
+        surface.ts + surface.dur > c.ts || c.ts - surface.ts - surface.dur > 100 ||
+        overlays.some(e => e.ts >= resource.ts && e.ts <= end)) return;
+    return call;
+  };
+}
+
 export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '1280x720') {
   const full = e => e.args?.frame?.includes('range:FULL') && e.args.frame.includes('natural_size:' + size + ' ');
   assert.ok(!/lost|dropped events/i.test(log) && !run.delta.resets, 'Incomplete trace or playback discontinuity');
@@ -39,10 +65,9 @@ export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '12
   const within = t => t >= from && t < to;
   const seconds = (to - from) / 1e6;
   const renderer = events.filter(e => e.pid === mark.pid).sort((a, b) => a.ts - b.ts);
-  const commits = events.filter(e => e.pid === gpuPid && e.name === 'DCompPresenter::Present' && e.ph === 'X')
-    .sort((a, b) => a.ts - b.ts);
   const calls = parsePresents(csv, gpuPid);
-  assert.ok(seconds > 0 && commits.some(e => within(e.ts)) && calls.some(e => within(e.ts)),
+  assert.ok(seconds > 0 && events.some(e => e.pid === gpuPid && e.name === 'DCompPresenter::Present' &&
+    e.ph === 'X' && within(e.ts)) && calls.some(e => within(e.ts)),
     'No common QPC interval');
   const submits = renderer.filter(e => e.name === 'VideoFrameSubmitter::SubmitFrame' && full(e));
   const decoded = renderer.filter(e => e.name === 'MojoVideoDecoder::OnVideoFrameDecoded' && full(e));
@@ -55,6 +80,7 @@ export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '12
   const submitTimes = Object.groupBy(submits, frameStamp);
   const distinct = list => new Set(list.filter(e => within(e.ts)).map(frameStamp).filter(Number.isFinite)).size;
   const resources = renderer.filter(e => e.name === 'VideoResourceUpdater::ObtainFrameResource');
+  const matchPresent = createPresentMatcher(events, gpuPid, resources, calls);
   const frames = new Map();
   const cohort = new Set();
   // Include submissions lacking a corresponding resource as unknown. Use a
@@ -80,14 +106,7 @@ export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '12
     const decode = one(decodeTimes[stamp] ?? []);
     const select = one(selectionTimes[stamp] ?? []);
     if (!decode || !select || decode.ts > select.ts || select.ts > s.ts) continue;
-    const index = commits.findIndex(c => c.ts >= r.ts);
-    if (index < 1) continue;
-    const c = commits[index], prev = commits[index - 1];
-    if (r.ts < prev.ts + prev.dur || c.ts - r.ts > 5000 ||
-        one(resources.filter(e => e.ts > prev.ts && e.ts <= c.ts)) !== r) continue;
-    const call = one(calls.filter(p => p.ts >= c.ts && p.ts <= c.ts + c.dur));
-    if (!call || commits[index + 1]?.ts <= call.ts) continue;
-    frame.call = call;
+    frame.call = matchPresent(r);
   }
   const windowCalls = calls.filter(c => within(c.ts));
   const relevant = calls.filter(c => within(c.ts) || within(c.displayed));
@@ -123,7 +142,8 @@ export function displayFrames(run, { events, gpuPid, log = '' }, csv, size = '12
   const summary = { seconds: round(seconds), chains, modes, decoded: distinct(decoded), selected: distinct(selected),
     interiorTicks: cohort.size, ...counts, matchedDisplays: unique.size,
     presentCalls: windowCalls.length, droppedCalls: windowCalls.filter(c => c.dropped).length,
-    displayEvents: times.length, displayEventFps: stable ? round(times.length / seconds) : null,
+    // A stable Composed Flip chain can have no usable screen timestamps.
+    displayEvents: times.length, displayEventFps: stable && times.length ? round(times.length / seconds) : null,
     matchedDisplayFps: unique.size ? round(unique.size / seconds) : null,
     intervalP95: stable ? intervals[Math.ceil(.95 * intervals.length) - 1] : undefined,
     intervalP99: stable ? intervals[Math.ceil(.99 * intervals.length) - 1] : undefined,

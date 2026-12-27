@@ -2,12 +2,40 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { isSharedArrayBuffer } from 'node:util/types';
 import { sourceCallbackGaps, sourceTaskOverlap } from './source-task-overlap.mjs';
+import { summarizeReadback } from './summarize-readback.mjs';
 import { connection, direct, fixture, flush, script, startPage } from './frame-player-fixture.mjs';
 
 const probe = { port: 14200, ticket: 'permission-ticket', proof: 'permission-proof' };
 const fast = fixture();
 await import('./check-track-output.mjs');
 await import('./check-gap-reference.mjs');
+{
+  const profile = {
+    capture: [
+      { pts: 1000, sourceId: 0, format: 'NV12', sharedReadback: true },
+      { pts: 1200, format: 'I420' },
+      { pts: 1500, format: 'RGBA', sourceFormat: 'I420', rgbaReason: 'geometry' },
+      { pts: 2000, format: 'RGBA' }
+    ],
+    rgbaFallbacks: [{ pts: 1300 }, { pts: 1500 }, { pts: 2000 }]
+  };
+  const report = { generation: 1, settings: { inputWidth: 962, inputHeight: 542 }, profile };
+  const run = { url: 'https://video.example/watch', sourceWindow: [1, 2], timeOrigin: 1,
+    start: { pts: 0.5, report: { generation: 1 } }, finish: { pts: 2, report } };
+  const { groups, skipped } = await summarizeReadback([run, run, { ...run, url: 'http://localhost/test' },
+    { ...run, sourceWindow: [1, 3] }]);
+  const extraBytes = 962 * 542 * 2.5;
+  assert.deepEqual(skipped, { duplicate: 1, incomplete: 1, unrelated: 1 });
+  assert.deepEqual(groups['video.example playback 962x542'], {
+    runs: 1, sent: 3, NV12: 1, sharedNV12: 1, I420: 1, RGBA: 1, rgbaPercent: 100 / 3,
+    rgbaAttempts: 2, extraBytes, reasons: { 'geometry/I420': { sent: 1, extraBytes } }
+  });
+  const legacy = { ...report, profile: { capture: [{ pts: 1000, format: 'RGBA' }] } };
+  const mixed = await summarizeReadback([{ ...run, timeOrigin: 2, finish: { pts: 2, report: legacy } }, run]);
+  const group = mixed.groups['video.example playback 962x542'];
+  assert.equal(group.rgbaAttempts, null);
+  assert.equal(group.reasons['unknown/unknown'].sent, 1);
+}
 for (const [permission, expected] of [['prompt', 'prompt'], ['denied', 'denied'], ['unavailable', 'unsupported']]) {
   const page = fixture(permission);
   assert.equal(await page.loopbackState(), expected);
@@ -324,7 +352,15 @@ for (const [frame, capabilities, flags, reason] of [
   [{ format: 'I420', color: { ...color601, fullRange: true } }, {}, 0, 'trackColor'],
   [{ format: 'I420', color: { primaries: 'bt470bg', matrix: 'bt470bg' } }, {}, 0, 'trackColor'],
   [{ color: { fullRange: true } }, {}, 2 | 64],
-  [{ color: { matrix: 'smpte170m' } }, {}, 0, 'trackColor'],
+  [{ color: { matrix: 'smpte170m' } }, {}, 2 | 32],
+  [{ color: { matrix: 'smpte170m' }, crop: { x: 2, y: 4 } }, {}, 2 | 32],
+  [{ color: { matrix: 'smpte170m', fullRange: true } }, {}, 2 | 32 | 64],
+  [{ color: { matrix: 'smpte170m', fullRange: true } }, { yuvColorV1: false }, 0, 'hostColor'],
+  [{ color: { matrix: 'smpte170m', transfer: 'smpte170m' } }, {}, 0, 'trackColor'],
+  [{ color: { matrix: 'smpte170m', primaries: 'smpte170m' } }, {}, 0, 'trackColor'],
+  [{ color: { matrix: 'bt470bg' } }, {}, 0, 'trackColor'],
+  [{ color: { matrix: 'smpte170m' } }, { yuvColorV1: false }, 0, 'hostColor'],
+  [{ format: 'I420', color: { matrix: 'smpte170m' } }, {}, 0, 'trackColor'],
   [{ color: { ...color601, primaries: null } }, {}, 0, 'missingColor'],
   [{ color: { fullRange: null } }, {}, 0, 'missingColor'],
   [{ color: { matrix: 'bt2020-ncl' } }, {}, 0, 'matrix'],
@@ -372,6 +408,109 @@ for (const [frame, capabilities, flags, reason] of [
   page.frame(11);
   assert.equal(page.video.callbacks.size, 1);
   assert.equal(page.copies.length, 1);
+  assert.equal(page.openFrames, 0);
+}
+
+// A matrix-only NV12 source can still use the original canvas path if
+// neither destination works. Never start another copy after a seek.
+for (const scenario of ['ordinary', 'canvas', 'seek', 'failure']) {
+  const page = fixture('granted', { frame: { color: { matrix: 'smpte170m' } } });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload } = await configurePage(page);
+  await connected;
+  page.frame(10);
+  page.copies[0](new Error('shared unavailable'));
+  await flush();
+  assert.equal(page.copyTargets[1].byteLength, 24);
+  assert.ok(!isSharedArrayBuffer(page.copyTargets[1].buffer));
+  if (scenario === 'seek') page.video.dispatchEvent(new Event('seeking'));
+  page.copies[1](scenario === 'ordinary' ? undefined : new Error('native unavailable'));
+  await flush();
+  if (scenario === 'canvas' || scenario === 'failure') {
+    assert.equal(page.copyOptions[2].format, 'RGBA');
+    assert.equal(page.copyTargets[2].byteLength, 64);
+    page.copies[2](scenario === 'failure' ? new Error('canvas unavailable') : undefined);
+    await flush();
+  } else assert.equal(page.copies.length, 2);
+  if (scenario === 'seek' || scenario === 'failure') {
+    assert.equal(uploaded(upload).length, 0);
+    assert.equal(page.openFrames, 0);
+  } else {
+    const [packet] = uploaded(upload);
+    assert.equal(packet.byteLength, 12 + (scenario === 'canvas' ? 64 : 24));
+    assert.equal(new DataView(packet).getUint32(0, true), scenario === 'canvas' ? 1 : 35);
+    assert.equal(page.report().profile.rgbaFallbacks.length, Number(scenario === 'canvas'));
+    upload.receive({ accepted: timestamp(packet) });
+  }
+  session.stop();
+  assert.equal(page.openFrames, 0);
+}
+
+// A failed shared copy alone must not disable native reads. Once both
+// destinations fail, allow only one probe and preserve the submission order.
+for (const outcome of ['success', 'failure', 'range', 'reconfigure', 'seek']) {
+  const color = { matrix: 'smpte170m', fullRange: true };
+  const page = fixture('granted', { frame: { color }, fps: 30 });
+  const { session, connected } = startPage(page, undefined, 'detailed');
+  const { upload, output } = await configurePage(page);
+  await connected;
+  async function complete(format, fail = false) {
+    assert.equal(page.copyFormats.at(-1), format);
+    page.copies.at(-1)(fail ? new Error('readback unavailable') : undefined);
+    await flush();
+  }
+  page.frame(10, page.video, 400);
+  await complete('NV12', true);
+  assert.ok(!isSharedArrayBuffer(page.copyTargets.at(-1).buffer));
+  await complete('NV12', true);
+  await complete('RGBA');
+  const [first] = uploaded(upload);
+  assert.equal(new DataView(first).getUint32(0, true), 1);
+  upload.receive({ accepted: timestamp(first) });
+  page.frame(11, page.video, 450);
+  await complete('RGBA');
+  assert.equal(page.copies.length, 4);
+  const report = page.report().profile;
+  assert.deepEqual(report.capture.map(r => r.rgbaReason), ['readback', 'readback']);
+  upload.receive({ accepted: timestamp(uploaded(upload)[1]) });
+  if (outcome === 'range') {
+    color.fullRange = false;
+    page.frame(12, page.video, 500);
+    await complete('NV12');
+    assert.equal(new DataView(uploaded(upload)[2]).getUint32(0, true), 34);
+  } else if (outcome === 'reconfigure') {
+    page.video.videoWidth = 6;
+    page.frame(12, page.video, 500);
+    await replyConfiguration(upload, output);
+    page.frame(13, page.video, 550);
+    await complete('NV12');
+  } else {
+    page.frame(12, page.video, 2401);
+    assert.ok(isSharedArrayBuffer(page.copyTargets.at(-1).buffer));
+    const probe = page.copies.at(-1);
+    page.frame(13, page.video, 2402);
+    await complete('RGBA');
+    assert.equal(uploaded(upload).length, 2);
+    if (outcome === 'seek') page.video.dispatchEvent(new Event('seeking'));
+    probe(outcome === 'success' ? undefined : new Error('probe failed'));
+    await flush();
+    if (outcome === 'seek') {
+      assert.equal(uploaded(upload).length, 2);
+      for (let i = 14; i < 23; ++i) page.frame(i, page.video, 2500 + i);
+    } else {
+      if (outcome === 'failure') {
+        await complete('NV12', true);
+        await complete('RGBA');
+      }
+      const packets = uploaded(upload).slice(2);
+      assert.equal(packets.length, 2);
+      assert.ok(timestamp(packets[0]) < timestamp(packets[1]));
+      for (const packet of packets) upload.receive({ accepted: timestamp(packet) });
+    }
+    page.frame(23, page.video, 5500);
+    await complete(outcome === 'failure' ? 'RGBA' : 'NV12');
+  }
+  session.stop();
   assert.equal(page.openFrames, 0);
 }
 

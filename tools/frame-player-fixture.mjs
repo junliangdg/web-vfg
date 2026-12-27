@@ -11,7 +11,7 @@ export const connection = { sessionId: 'session', direct, limits: { longSide: 19
 export function fixture(permission = 'granted', { width = 4, height = 4, fps = 60, secure = true, policyAllowed = true,
   locale, slowMse = false, frame = {}, player = script, onWrap, timePack, PerformanceObserver, track, presentWrites = false,
   wallClock = Date } = {}) {
-  const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [], notifications = [];
+  const sockets = [], requests = [], copies = [], copyTargets = [], copyOptions = [], copyFormats = [], notifications = [];
   let messageHandler;
   let openFrames = 0;
   const autoTrack = track === undefined;
@@ -155,6 +155,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
         openFrames++;
       }
       copyTo(destination, options) {
+        copyFormats.push(this.format);
         copyOptions.push(options);
         copyTargets.push(destination);
         return new Promise((resolve, reject) => copies.push(error => error ? reject(error) : resolve()));
@@ -215,7 +216,7 @@ export function fixture(permission = 'granted', { width = 4, height = 4, fps = 6
   return { ...context.pipeline, sockets, requests, copies, copyTargets, video, addVideo, document, window,
     notifications,
     message(message) { return new Promise(resolve => messageHandler(message, {}, resolve)); },
-    copyOptions, get openFrames() { return openFrames; },
+    copyOptions, copyFormats, get openFrames() { return openFrames; },
     get panel() { return panel; },
     get outputVideo() { return outputVideo; },
     get sourceBuffer() { return sourceBuffer; },

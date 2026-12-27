@@ -23,6 +23,7 @@
   const rgbaCopy = { format: 'RGBA', colorSpace: 'srgb' };
   const nv12InputFlag = 2;
   const i420InputFlag = 8;
+  const bt601MatrixFlag = 32;
   const gapReferenceFlag = 1024;
 
   // Little-endian WebSocket headers, mirrored in native_host.cpp.
@@ -54,22 +55,31 @@
   }
 
   // Mirrors frame_input.h. A reason string selects the existing sRGB RGBA conversion.
-  function inputFormat(frame, rect, width, height, settings) {
-    if (rect.width !== width || rect.height !== height || rect.x % 2 || rect.y % 2) return 'geometry';
+  function inputFormat(frame, width, height, sourceWidth, sourceHeight, settings) {
+    const rect = frame.visibleRect;
+    if (rect.width !== width || rect.height !== height || rect.x % 2 || rect.y % 2 ||
+        frame.rotation || frame.flip || frame.displayWidth !== sourceWidth || frame.displayHeight !== sourceHeight) {
+      return 'geometry';
+    }
     const layout = frame.format === 'NV12' ? nv12InputFlag : frame.format === 'I420' ? i420InputFlag : 0;
     if (!layout) return 'format';
-    if ((layout === nv12InputFlag ? settings.nv12 : settings.i420Input) !== true) return 'hostLayout';
+    // The configuration handshake already requires NV12.
+    if (layout === i420InputFlag && settings.i420Input !== true) return 'hostLayout';
     const { matrix, transfer, primaries, fullRange } = frame.colorSpace;
     if (matrix === 'bt709' && transfer === 'bt709' && primaries === 'bt709' && fullRange === false) return layout;
     if (!matrix || !transfer || !primaries || typeof fullRange !== 'boolean') return 'missingColor';
     if (transfer !== 'bt709' && transfer !== 'smpte170m') return 'transfer';
     const bt601 = matrix === 'smpte170m' || matrix === 'bt470bg';
     if (!bt601 && matrix !== 'bt709') return 'matrix';
-    const primary = primaries === 'smpte170m' ? 128 : primaries === 'bt470bg' ? 256 : 0;
-    if (!primary && primaries !== 'bt709') return 'primaries';
+    if (primaries !== 'bt709' && primaries !== 'smpte170m' && primaries !== 'bt470bg') return 'primaries';
     if (settings.yuvColorV1 !== true) return 'hostColor';
-    if (bt601 || primary || transfer !== 'bt709') return 'trackColor';
-    return layout | (fullRange ? 64 : 0);
+    if (primaries !== 'bt709' || transfer !== 'bt709') return 'trackColor';
+    // Only the matrix changes. Other 601 combinations need browser conversion.
+    if (bt601) {
+      if (width !== sourceWidth || height !== sourceHeight) return 'geometry';
+      if (matrix !== 'smpte170m' || layout !== nv12InputFlag) return 'trackColor';
+    }
+    return layout | (bt601 ? bt601MatrixFlag : 0) | (fullRange ? 64 : 0);
   }
 
   let session;
@@ -920,6 +930,7 @@
     const nv12Slots = Array.from({ length: readbackConcurrency }, () => ({ busy: false, pixels: undefined }));
     // Zero allows normal reads. A finite deadline allows one probe, Infinity disables sharing.
     let sharedRetryAt = 0, sharedProbe;
+    let matrixReadback;
     function resetSharedReadback() {
       sharedRetryAt = 0;
       sharedProbe = undefined;
@@ -1420,6 +1431,7 @@
       stableSince = undefined;
       releasePendingFrames();
       sharedProbe = undefined;
+      matrixReadback = undefined;
       clearWaitingInput();
       discardReadbacks();
       statsEpochAt = performance.now();
@@ -1894,6 +1906,26 @@
       }
     }
 
+    function localSnapshot(decoded, inputWidth, inputHeight) {
+      if (!padding) padding = new OffscreenCanvas(inputWidth, inputHeight);
+      if (padding.width !== inputWidth) padding.width = inputWidth;
+      if (padding.height !== inputHeight) padding.height = inputHeight;
+      const context = padding.getContext('2d', { alpha: false });
+      context.drawImage(decoded, 0, 0, sourceWidth, sourceHeight);
+      if (sourceWidth < inputWidth) context.drawImage(padding, sourceWidth - 1, 0, 1, sourceHeight, sourceWidth, 0, 1, sourceHeight);
+      if (sourceHeight < inputHeight) context.drawImage(padding, 0, sourceHeight - 1, inputWidth, 1, 0, sourceHeight, inputWidth, 1);
+      return new VideoFrame(padding, { timestamp: decoded.timestamp });
+    }
+
+    function recordFallback(measure, decoded, now, pts, reason) {
+      const { matrix, primaries, transfer, fullRange } = decoded.colorSpace;
+      const { x, y, width, height } = decoded.visibleRect;
+      const fallback = { at: now, generation, epoch, pts, reason,
+        sourceFormat: decoded.format, matrix, primaries, transfer, fullRange, x, y, width, height };
+      record(measure.rgbaFallbacks, fallback);
+      return fallback;
+    }
+
     function submitFrame(now, metadata, decoded, wrapMs, retained, segment = pairSegment) {
       const pts = metadata.mediaTime * 1000;
       if (retained && (video.mediaKeys || (previous && pts <= previous.pts))) {
@@ -1925,44 +1957,29 @@
       readbacks.push(ready);
       const inputWidth = width, inputHeight = height;
       const { measure } = ready;
-      let frame = decoded, anchor = decoded;
+      let anchor = decoded;
       (async () => {
         const begin = measure && retained ? performance.now() : 0;
-        if (nativeHdr(frame)) throw new LocalizedError(t('sourceAlreadyHdr'));
-        const rect = frame.visibleRect;
-        // Normalize once before copyTo. Keep the same snapshot for the local
-        // picture so that both halves share geometry and colour conversion.
-        const geometry = rect.width !== inputWidth || rect.height !== inputHeight || frame.rotation || frame.flip ||
-          rect.x % 2 || rect.y % 2 || frame.displayWidth !== sourceWidth || frame.displayHeight !== sourceHeight;
-        const native = inputFormat(frame, rect, inputWidth, inputHeight, settings);
-        const normalize = typeof native !== 'number';
-        // Software I420 can render differently from a GPU-backed NV12 frame.
-        // Normalize its local presentation without inflating the planar upload.
-        if (geometry || normalize || decoded.format === 'I420') {
-          if (!padding) padding = new OffscreenCanvas(inputWidth, inputHeight);
-          if (padding.width !== inputWidth) padding.width = inputWidth;
-          if (padding.height !== inputHeight) padding.height = inputHeight;
-          const context = padding.getContext('2d', { alpha: false });
-          context.drawImage(decoded, 0, 0, sourceWidth, sourceHeight);
-          if (sourceWidth < inputWidth) context.drawImage(padding, sourceWidth - 1, 0, 1, sourceHeight, sourceWidth, 0, 1, sourceHeight);
-          if (sourceHeight < inputHeight) context.drawImage(padding, 0, sourceHeight - 1, inputWidth, 1, 0, sourceHeight, inputWidth, 1);
-          ready.anchor = anchor = new VideoFrame(padding, { timestamp: decoded.timestamp });
-          if (geometry || normalize) frame = anchor;
+        if (nativeHdr(decoded)) throw new LocalizedError(t('sourceAlreadyHdr'));
+        const choice = inputFormat(decoded, inputWidth, inputHeight, sourceWidth, sourceHeight, settings);
+        let flags = typeof choice === 'number' ? choice : 0;
+        // Only the matrix-only 601 path has a canvas fallback on native failure.
+        // Keep the state object local to one format so stale copies cannot
+        // disable a different range or a new playback epoch.
+        if (matrixReadback && matrixReadback.flags !== flags) matrixReadback = undefined;
+        const retry = flags & bt601MatrixFlag ? (matrixReadback ??= { flags, retryAt: 0 }) : undefined;
+        const probe = retry && retry.retryAt > 0;
+        if (probe) {
+          if (performance.now() < retry.retryAt) flags = 0;
+          else retry.retryAt = Infinity;
         }
-        const choice = geometry ? 'geometry' : native;
-        const flags = typeof choice === 'number' ? choice : 0;
-        let fallback;
-        if (measure && !flags) {
-          const { matrix, primaries, transfer, fullRange } = decoded.colorSpace;
-          const { x, y, width, height } = decoded.visibleRect;
-          fallback = { at: now, generation, epoch, pts, reason: choice,
-            sourceFormat: decoded.format, matrix, primaries, transfer, fullRange, x, y, width, height };
-          record(measure.rgbaFallbacks, fallback);
-        }
-        const nv12 = (flags & nv12InputFlag) !== 0;
-        const i420 = (flags & i420InputFlag) !== 0;
-        const pixelBytes = inputWidth * inputHeight * (nv12 || i420 ? 1.5 : 4);
-        const copyOptions = nv12 || i420 ? undefined : rgbaCopy;
+        let nv12 = (flags & nv12InputFlag) !== 0;
+        // Software I420 needs a local snapshot even when uploaded as native planes.
+        if (!nv12) ready.anchor = anchor = localSnapshot(decoded, inputWidth, inputHeight);
+        const frame = flags ? decoded : anchor;
+        let fallback = measure && !flags ? recordFallback(measure, decoded, now, pts, retry ? 'readback' : choice) : undefined;
+        const pixelBytes = inputWidth * inputHeight * (flags ? 1.5 : 4);
+        const copyOptions = flags ? undefined : rgbaCopy;
         const copyingAt = measure ? performance.now() : 0;
         let copiedAsync = false;
         const slot = nv12 && !sharedProbe && (!sharedRetryAt || performance.now() >= sharedRetryAt) &&
@@ -2003,18 +2020,32 @@
         }
         if (!copiedAsync) {
           ready.packet = inputPacket(inputHeader.size + pixelBytes);
-          await copyFrame(frame, new Uint8Array(ready.packet, inputHeader.size), copyOptions, ready);
+          try {
+            await copyFrame(frame, new Uint8Array(ready.packet, inputHeader.size), copyOptions, ready);
+          } catch (error) {
+            if (!active || input.epoch !== epoch) return;
+            if (!retry || !flags) throw error;
+            if (!retry.retryAt) retry.retryAt = performance.now() + 2000;
+            ready.anchor = anchor = localSnapshot(decoded, inputWidth, inputHeight);
+            flags = 0;
+            nv12 = false;
+            if (measure) fallback = recordFallback(measure, decoded, now, pts, 'readback');
+            recycleInput(ready.packet);
+            ready.packet = inputPacket(inputHeader.size + inputWidth * inputHeight * 4);
+            await copyFrame(anchor, new Uint8Array(ready.packet, inputHeader.size), rgbaCopy, ready);
+          }
         }
         const copiedAt = performance.now();
         if (fallback) fallback.copyCallMs = ready.copyCallMs;
         input.copyMs = copiedAt - now;
         if (!active || input.epoch !== epoch) return;
+        if (probe && flags) retry.retryAt = 0;
         ready.original = anchor.clone();
         ready.copiedAt = copiedAt;
         ready.formatFlags = flags;
         if (measure) ready.timings = { wrapMs, captureWaitMs: retained ? begin - now : 0,
           copyStartedAt: copyingAt, copyMs: copiedAt - copyingAt, copyCallMs: ready.copyCallMs, sharedReadback: copiedAsync,
-          format: nv12 ? 'NV12' : i420 ? 'I420' : 'RGBA', formatFlags: flags,
+          format: nv12 ? 'NV12' : flags ? 'I420' : 'RGBA', formatFlags: flags,
           sourceFormat: decoded.format, rgbaReason: fallback?.reason };
       })().catch(error => {
         if (input.epoch !== epoch) return;

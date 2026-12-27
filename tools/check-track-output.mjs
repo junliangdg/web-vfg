@@ -36,11 +36,20 @@ for (const [width,height,frame,flags] of [
   [1280,720,{ format: 'I420', color: { fullRange: true } },72], [2560,1440,{},2], [3840,2160,{},2], [960,540,{ color: { primaries: 'bt470bg', matrix: 'bt470bg' } },0],
   [961,541,{ format: 'I420' },0], [800,450,{ rotation: 180 },0], [800,450,{ flip: true },0], [450,800,{ rotation: 90 },0],
   [800,450,{ crop: { x: 1 } },0], [800,450,{ format: 'RGBA' },0],
+  [961,540,{ color: { matrix: 'smpte170m' }, crop: { width: 962 } },0],
+  [960,541,{ color: { matrix: 'smpte170m' }, crop: { height: 542 } },0],
+  [960,540,{ color: { matrix: 'smpte170m' } },34], [961,540,{},0], [960,541,{ format: 'I420' },0],
+  [960,540,{ color: { matrix: 'smpte170m', fullRange: true } },98],
+  [960,540,{ format: 'I420', color: { matrix: 'smpte170m' } },0],
+  [960,540,{ crop: { x: 2, y: 4 } },2], [960,540,{ crop: { width: 958 } },0],
 ]) {
-  const writes = [], probes = [];
+  const writes = [], probes = [], writtenFormats = [];
   const track = {
     async isConfigSupported(config) { probes.push(config); return { supported: true }; },
-    async write(f) { writes.push([f.timestamp, f.displayWidth, f.displayHeight]); },
+    async write(f) {
+      writes.push([f.timestamp, f.displayWidth, f.displayHeight]);
+      writtenFormats.push(f.format);
+    },
   };
   const page = fixture('granted', { player, track, width, height, fps: 30, frame });
   const { session, connected } = startPage(page, limits, 'detailed');
@@ -57,6 +66,12 @@ for (const [width,height,frame,flags] of [
   track.decoder.complete();
   for (const step of [92,17,17]) { page.advance(step); page.timeout(); await flush(); }
   assert.deepEqual(writes, [333333,350000,366667].map(t => [t,width,height]));
+  // Check actual copy sources separately from the two local pictures.
+  // Software I420 uploads its planes but presents the canvas snapshot.
+  const uploadFormat = flags & 2 ? 'NV12' : flags & 8 ? 'I420' : 'RGBA';
+  const localFormat = flags & 2 ? 'NV12' : 'RGBA';
+  assert.deepEqual(page.copyFormats, [uploadFormat, uploadFormat]);
+  assert.deepEqual([writtenFormats[0], writtenFormats[2]], [localFormat, localFormat]);
   assert.equal(page.openFrames, 0);
   assert.deepEqual(page.report().profile.transport.map(row => row.payloadBytes), [0, 6]);
   assert.equal(page.report().media.queued, 0);

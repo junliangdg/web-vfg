@@ -1044,6 +1044,7 @@
   "statsCaptureSync": { "message": "取帧同步耗时" },
   "statsCopyCall": { "message": "已发送帧 copyTo 同步耗时" },
   "rgba_trackColor": { "message": "统一生成轨色彩" },
+  "rgba_readback": { "message": "原生读回失败" },
   "rgba_geometry": { "message": "尺寸或裁剪不兼容" },
   "rgba_format": { "message": "源格式不支持" },
   "rgba_hostLayout": { "message": "Host 不支持源格式" },

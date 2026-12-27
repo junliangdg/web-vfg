@@ -1044,6 +1044,7 @@
   "statsCaptureSync": { "message": "Synchronous capture" },
   "statsCopyCall": { "message": "Sent frames · synchronous copyTo" },
   "rgba_trackColor": { "message": "Match track colors" },
+  "rgba_readback": { "message": "Native readback failed" },
   "rgba_geometry": { "message": "Size or crop mismatch" },
   "rgba_format": { "message": "Unsupported source format" },
   "rgba_hostLayout": { "message": "Host lacks source format" },

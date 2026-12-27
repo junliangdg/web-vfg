@@ -44,6 +44,23 @@ assert.equal(check(csv, [...events, { ...events[3], ts: from + 15000 }]).unknown
 assert.equal(check(csv, events.filter(e => e !== events[3])).unknown, 1);
 assert.equal(check(csv, events.filter(e => e !== events[5])).unknown, 1);
 assert.equal(check(csv, events.filter(e => e !== events[6])).unknown, 1);
+const backing = { ...commit(from + 10100), name: 'DXGISwapChainImageBacking::Present', tid: 7 };
+const composed = events.map(e => e === events[4] ? { ...commit(from + 10305), tid: 7 } : e);
+assert.equal(check(csv, composed).unknown, 1);
+assert.equal(check(csv, [...composed, backing]).shown, 2);
+for (const change of [{ tid: 8 }, { pid: 9 }, { dur: 101 }, { dur: 90 }, { dur: 210 }, { dur: undefined }]) {
+  assert.equal(check(csv, [...composed, { ...backing, ...change }]).unknown, 1);
+}
+assert.equal(check(csv, [...composed, backing, backing]).unknown, 1);
+assert.equal(check(csv, [...composed, backing, { ...backing, name: 'SwapChainPresenter::VideoProcessorBlt' }]).unknown, 1);
+assert.equal(check(csv + '\n1.0104,DXGI,3,0,0x1,42,Composed: Flip', [...composed, backing]).unknown, 1);
+assert.equal(check(csv.replace('1.0102,DXGI,3', '1.0102,DXGI,NA'), [...composed, backing]).unknown, 1);
+assert.equal(check(csv.replace('1.0102,DXGI,3,0', '1.0102,DXGI,0,1'), [...composed, backing]).dropped, 2);
+const noDisplay = check(csv.replaceAll('DXGI,3,0', 'DXGI,0,1'), [...composed, backing]);
+assert.equal(noDisplay.droppedCalls, 3);
+assert.equal(noDisplay.displayEventFps, null);
+assert.equal(noDisplay.matchedDisplayFps, null);
+assert.equal(noDisplay.intervalMax, undefined);
 assert.throws(() => check(csv, events.slice(1)), /clock/);
 assert.throws(() => displayFrames(run, { gpuPid, events, log: 'ETW events were lost' }, csv), /Incomplete/);
 console.log('Display mapping, ambiguity and loss checks passed.');

@@ -12,6 +12,8 @@
 
 ### 取帧与传输
 
+- [真实网页回退统计与原生读回扩展](experiments/capture-transport.md#真实网页回退统计与原生读回扩展)
+- [原生上行与本地显示分离](experiments/capture-transport.md#原生上行与本地显示分离)
 - <a name="http-post-上传与-websocket-续写"></a>[HTTP POST 上传与 WebSocket 续写](experiments/capture-transport.md#http-post-上传与-websocket-续写)
 - <a name="4k60-轻量回包移交与下行窗口"></a>[4K60 轻量回包移交与下行窗口](experiments/capture-transport.md#4k60-轻量回包移交与下行窗口)
   - <a name="同片两批各四轮"></a>[同片两批各四轮](experiments/capture-transport.md#同片两批各四轮)

@@ -26,7 +26,7 @@
 
 | 组件 | 职责 |
 | --- | --- |
-| [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。唯一帧链路是 ISOLATED 内容脚本到本机后台的双 WebSocket 直连。门槛采样和取帧共用一条 `requestVideoFrameCallback`。按 Host 能力原样上传标注完整的 BT.709 限范围或全范围 NV12 和 I420。NV12 优先使用两个共享读回槽，失败改用普通缓冲，冷却两秒后单次重试。孤立重复时间戳丢弃并断开帧对，保留帧率采样。BT.601、标注不全、布局不兼容或缺少对应能力的可读 SDR 帧走 RGBA。 |
+| [Chrome 扩展](../chrome-extension) | Service Worker 通过 Native Messaging 管理会话。唯一帧链路是 ISOLATED 内容脚本到本机后台的双 WebSocket 直连。门槛采样和取帧共用一条 `requestVideoFrameCallback`。按 Host 能力原样上传标注完整的 BT.709 限范围或全范围 NV12 和 I420。NV12 优先使用两个共享读回槽，失败改用普通缓冲，冷却两秒后单次重试。孤立重复时间戳丢弃并断开帧对，保留帧率采样。当原色与传递均为 BT.709，矩阵为 SMPTE 170M，且符合[直传条件](frame-pipeline.md#页面取帧与上行)时，偶数尺寸的限范围和全范围 NV12 原样上传并保留本地原帧。该组合原生读回失败时改用同帧画布，两秒后单帧探测，再次失败则等格式变化或播放段重置。其他 BT.601、标注不全、布局不兼容或缺少对应能力的可读 SDR 帧走 RGBA。 |
 | [C++ Host](../src/native_host.cpp) | `webvfg-native-host.exe` 在 IPv4 回环分别监听上行和 HEVC 下行 WebSocket。分配端口时排除 Chrome 默认限制的端口。两个握手各自校验当前视频文档的 Origin 和一次性短效票据。Host 校验帧头后优先将像素直接收进共享输入槽，遇到槽忙或前序屏障时先有界缓冲，按序写槽，经管道通知 GPU Worker，再从共享输出槽读取生成帧的 HEVC Annex B 码流。没有生成帧的组只返回完成头。 |
 | [C++ GPU Worker](../src/frames.cpp) | `vfg-frames.exe` 优先从 CUDA 注册的共享输入槽直接上传像素，注册失败时使用私有页锁定缓冲。在同一 CUDA 主上下文和 VFG 流上按[输入色彩位](frame-pipeline.md)转色、调用 NVIDIA Maxine VFG，输出全范围 BT.709 NV12。连续输入仅编码中间帧，画面间断时重置帧对，仅在[已确认连续的 4K60 短缺口](frame-pipeline.md#短缺口后的-hevc-参考延续)后允许延续参考，其他断点下次编码强制 IDR。单个 NVENC 会话使用同一上下文同步编码，将无损 HEVC 码流写入共享输出槽。 |
 | [网页回显](../chrome-extension/frame-player.js) | 所有合格尺寸统一使用[生成轨](frame-pipeline.md#回显选择与恢复)。本地保留原帧或归一化快照，VideoDecoder 解码插帧，按媒体时间交替写入 MediaStreamTrackGenerator。独立静音视频显示增强画面，原元素保留音频、控件和媒体时钟。 |
